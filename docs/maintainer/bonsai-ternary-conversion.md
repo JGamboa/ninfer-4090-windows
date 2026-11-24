@@ -304,3 +304,26 @@ Bonsai 2 retrained passes 43/45 and the 2.5 artifact 44/45, at 319 and 318 tok/s
 about 25 % more tokens (mean 153 against 122; 450 against 339 on `reasoning_math`). The suite is close to
 saturation and does not exercise the agentic coding tasks the 2.5 release targets, so it shows no
 regression but not the claimed improvement.
+
+Tuning of the 2.5 artifact (RTX 4090, 2026-11-24):
+
+- Three simultaneous ~260K-token requests (`--max-context 262144 --kv-capacity auto`, three lanes, no
+  `--vision`, MTP 3 + n-gram chain) give a 786,432-token KV pool and 1.7 GiB free after startup; all three
+  find the needle; the server reports 2.5k tok/s prefill and about 120 tok/s decode per request. The queue
+  needs `--max-pending-requests` and a `--pending-timeout-ms` above the 30 s default, because prefills run
+  one at a time. On this machine the default pinned host cache (8 GiB) failed at startup with
+  `cudaMallocHost` out of memory while 2 GiB (`--host-state-slots 4 --host-kv-mib 2048`) started.
+- Draft count and MTP format, eight prompts, greedy, thinking off, one run each: MTP 3 with the Q4/Q5
+  mix is the best point (287.4 tok/s). MTP 2 gives 263.8 (2.56 tokens per round), MTP 4 gives 255.9
+  (3.29 tokens per round but about 2.4 ms longer rounds); the Q5 and Q8 variants of the same layer
+  give 283.0 and 271.4 tok/s with the same acceptance within noise.
+- The Q4/Q5 kernels of the draft layer already read at 0.88-0.94 TB/s, and the ternary GEMV at about
+  0.92 TB/s (`nsys`, one decode round). The proposal shortlist is the main draft cost (356 MB read three
+  times per round, 11 % of a round); `--proposal-rows 65536` and `32768` convert but the engine's closed Q4
+  shape table rejects them (`q4 linear: unsupported shape`), and the ranking corpus covers 96.3 % and
+  91.2 % of the tokens against 99.4 % for 131,072 rows.
+- `reasoning_effort: medium` against the default (`xhigh`), thinking on, 45 tasks: 44/45 against 43/45 and
+  325 against 331 mean tokens. On five hard prompts (two seeds each, 20,000-token limit, no thinking
+  budget) three never finish in either mode; of the two that do, one is 36 % shorter with `medium` (1,440
+  against 2,268 tokens, same answer) and the other equal. The effort level is not a reliable latency
+  lever; `--default-thinking-budget` is.
