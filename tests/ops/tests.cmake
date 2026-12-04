@@ -8,6 +8,7 @@ set(ninfer_op_tests
   rmsnorm_pack_tail
   gated_rmsnorm
   l2norm
+  hyper_connection
   gated_delta_net
   causal_conv1d_silu
   layer_norm
