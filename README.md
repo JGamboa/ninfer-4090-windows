@@ -544,7 +544,7 @@ This repository descends from a chain of ports; each added what the next one bui
 - [sybrix/qwen3.8-flash-next-ninfer](https://github.com/sybrix/qwen3.8-flash-next-ninfer) 
   (Apache-2.0, pinned at `a2fd69b`) — the NInfer port of the Qwen4 `qwen4_exp` architecture. This
   branch adapts its hyper-connection, PLE and query-sparse-attention Ops, model reference and
-  converter recipe for Qwen4-35B-A3B on the RTX 4090. Adapted so far: the `hyper_connection` Op.
+  converter recipe for Qwen4-35B-A3B on the RTX 4090. Adapted so far: the `hyper_connection` and `ple` Ops.
   Every file derived from it carries a provenance line at the top.
 - This repository — the native Windows build, Ternary Bonsai 2 27B (converter, ternary format and
   kernels, vision), n-gram speculation, the concurrent-lane and prefill work, and the Qwen3.8
