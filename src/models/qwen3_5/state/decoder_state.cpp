@@ -1,3 +1,5 @@
+// Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): src/models/qwen3_5/state/decoder_state.cpp.
+// Changes: per-layer BF16 QSA index-key planes after the K/V planes (no RoPE-position plane); bytes_per_token_layer().
 #include "models/qwen3_5/state/decoder_state.h"
 
 #include <limits>
@@ -14,10 +16,11 @@ std::uint32_t page_count(std::uint32_t capacity) {
 
 PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
                               std::int32_t kv_heads, std::int32_t head_dim, KvCacheStorage storage,
-                              std::int32_t table_rows, std::uint32_t physical_page_groups) {
+                              std::int32_t table_rows, std::uint32_t physical_page_groups,
+                              std::int32_t index_head_dim) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
-        kv_heads <= 0 || head_dim <= 0 || table_rows <= 0) {
+        kv_heads <= 0 || head_dim <= 0 || table_rows <= 0 || index_head_dim < 0) {
         throw std::invalid_argument("Paged KV cache geometry is invalid");
     }
     const PagedKVStorageLayout layer_storage = paged_kv_storage_layout(storage, head_dim);
@@ -43,6 +46,11 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
                                        layer_storage.value.scale_leading_extent, kv_heads, 256});
         }
     }
+    // Index-key planes follow every layer's K/V planes, so the K/V plane ordinals of a layer do
+    // not depend on whether the model has an index.
+    for (std::uint32_t layer = 0; index_head_dim > 0 && layer < layers; ++layer) {
+        geometry.planes.push_back({DType::BF16, index_head_dim, 1, 256});
+    }
     return PagedKVCacheLayout{
         .pages = plan_device_kv_page_pool(
             builder, DeviceKVPagePoolSpec{.page_group_count = physical_page_groups,
@@ -52,22 +60,28 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
             KVExecutionTableSpec{.logical_page_capacity = logical_pages, .table_rows = table_rows}),
         .layers        = layers,
         .max_context   = capacity,
-        .kv_heads      = kv_heads,
-        .layer_storage = layer_storage,
+        .kv_heads       = kv_heads,
+        .layer_storage  = layer_storage,
+        .index_head_dim = index_head_dim,
     };
 }
 
 } // namespace
 
+std::size_t PagedKVCacheLayout::bytes_per_token_layer() const {
+    return layer_storage.physical_bytes_per_token_head() * static_cast<std::size_t>(kv_heads) +
+           static_cast<std::size_t>(index_head_dim) * dtype_size(DType::BF16);
+}
+
 DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderStateSpec& spec) {
     DecoderStateLayout layout;
     layout.text_kv = plan_cache(builder, spec.full_attention_layers, spec.capacity, spec.kv_heads,
                                 spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
-                                spec.text_physical_page_groups);
+                                spec.text_physical_page_groups, spec.index_head_dim);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_heads,
                                    spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
-                                   spec.mtp_physical_page_groups);
+                                   spec.mtp_physical_page_groups, spec.index_head_dim);
     }
     return layout;
 }
@@ -75,9 +89,10 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
 PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
     : pages_(backing, layout.pages), execution_tables_(backing, layout.execution_tables, pages_),
       layers_(layout.layers), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
-      layer_storage_(layout.layer_storage) {
+      layer_storage_(layout.layer_storage), index_head_dim_(layout.index_head_dim) {
     if (pages_.plane_count() !=
-        static_cast<std::size_t>(layers_) * layer_storage_.planes_per_layer()) {
+        static_cast<std::size_t>(layers_) *
+            (layer_storage_.planes_per_layer() + (index_head_dim_ > 0 ? 1U : 0U))) {
         throw std::invalid_argument("Paged KV layer plane inventory is inconsistent");
     }
 }
@@ -132,6 +147,14 @@ PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer) const 
         .num_kv_heads  = direct.num_kv_heads,
         .storage       = direct.storage,
     };
+}
+
+Tensor PagedKVCache::index_pages(std::uint32_t layer) const {
+    if (index_head_dim_ <= 0 || layer >= layers_) {
+        throw std::out_of_range("Paged KV has no index plane for this layer");
+    }
+    return pages_.plane(static_cast<std::size_t>(layers_) * layer_storage_.planes_per_layer() +
+                        layer);
 }
 
 std::size_t DecoderStateLayout::kv_payload_bytes() const noexcept {

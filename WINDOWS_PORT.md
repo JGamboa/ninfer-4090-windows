@@ -32,7 +32,7 @@ This is a downstream port. Full credit to the original authors:
   the E8-lattice KV modes cherry-picked into the sergiuszm fork.
 - **[sybrix/qwen3.8-flash-next-ninfer](https://github.com/sybrix/qwen3.8-flash-next-ninfer)** —
   Apache-2.0, pinned at `a2fd69b`: the NInfer port of Qwen4 (`qwen4_exp`) whose hyper-connection,
-  PLE and query-sparse-attention Ops this branch adapts for Qwen4-35B-A3B.
+  PLE and query-sparse-attention Ops, PLE host row gather, converter recipe and parameter names this branch adapts for Qwen4-35B-A3B.
 
 All original work remains under the Apache-2.0 license of the upstream projects. This
 port only adds Windows-compatibility shims; it does not change the engine's algorithms,

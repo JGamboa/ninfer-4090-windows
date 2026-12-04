@@ -8,6 +8,7 @@
 #include "ninfer/ops/prepare_ragged_prefix.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scatter.h"
+#include "models/qwen3_5/execution/ple_rows.h"
 
 #include <algorithm>
 #include <array>
@@ -31,13 +32,23 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         }
 
         qwen3_5::OrdinaryDecodeState& ordinary = state.frame;
-        kernel_copy_async(ordinary.ingress.data, &state.host_ingress,
-                          sizeof(qwen3_5::OrdinaryDecodeIngress), state.execution.device.stream);
+        kernel_copy_async(ordinary.ingress.data, &state.host_ingress, ordinary.ingress_bytes,
+                          state.execution.device.stream);
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                          {}, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
                          &state.text_cache);
+        // Qwen4: this round's PLE rows are ingress columns [0,B); the views are rebuilt for the
+        // exact batch size, so a captured graph bakes in its own B.
+        Qwen4Runtime qwen4;
+        Tensor ple_rows;
+        if (state.execution.qwen4 != nullptr) {
+            qwen4                 = *state.execution.qwen4;
+            ple_rows              = ordinary.ple_rows.slice(1, 0, batch_size);
+            qwen4.ple.decode_rows = &ple_rows;
+            card.set_qwen4_runtime(&qwen4);
+        }
 
         Tensor tokens             = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions    = ordinary.cache_positions.slice(0, 0, batch_size);
@@ -159,13 +170,30 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
 
 void ProgramImpl::copy_tail(SequenceState& sequence, const Tensor& source) {
     if (source.dtype != DType::BF16 ||
-        source.ne[0] != dimension(parameters.model.config().text.hidden_size) ||
+        source.ne[0] != dimension(parameters.model.config().text.carried_hidden_width()) ||
         source.ne[1] != 1) {
         throw std::logic_error("target tail hidden has an invalid shape");
     }
     CUDA_CHECK(cudaMemcpyAsync(sequence.tail_hidden.data, source.data, sequence.tail_hidden.bytes(),
                                cudaMemcpyDeviceToDevice, device.stream));
     sequence.tail_hidden_valid = true;
+}
+
+void ProgramImpl::gather_decode_ple_rows(const SequenceState& sequence, std::uint32_t frontier,
+                                         std::size_t row) {
+    // The row of the input token at position `frontier` hashes the n-1 tokens before it; the
+    // ledger holds every token through the input token (a new request has no earlier history).
+    const auto& text = parameters.model.config().text;
+    if (sequence.ledger.size() != static_cast<std::size_t>(frontier) + 1U) {
+        throw std::logic_error("Qwen4 decode ledger does not end at its execution frontier");
+    }
+    const std::size_t history = text.ple->history();
+    const std::size_t origin  = frontier > history ? frontier - history : 0;
+    const auto& ple = *parameters.text.layers[text.ple->layers.front().layer].hyper->ple;
+    execution::gather_ple_rows(
+        ple, *text.ple,
+        std::span<const int>(sequence.ledger.data() + origin, sequence.ledger.size() - origin),
+        origin, frontier, 1, ordinary_host_ingress->ple_rows.data() + row * qwen3_5::kPleRowBytes);
 }
 
 void ProgramImpl::copy_round_token() {
@@ -249,7 +277,7 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
 
     execution::DFlashAppendContext state{{device, parameters, work, state_images->linear(),
                                           replay_records ? &*replay_records : nullptr, io,
-                                          prefill_hidden, prefill_chunk, proposal_head},
+                                          prefill_hidden, prefill_chunk, proposal_head, qwen4_runtime.get()},
                                          *dflash};
     mark_workspace_usage(workspace_plan.dflash_context);
     execution::dflash_append_context(state, features, positions, device_counts,
@@ -332,13 +360,14 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             ordinary_host_ingress->state_source_slots[row]      = selectors.source;
             ordinary_host_ingress->state_destination_slots[row] = selectors.destination;
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
+            if (qwen4_runtime) { gather_decode_ple_rows(sequence, frontier, row); }
             ensure_sequence_kv_mapped(sequence, frontier + 1, 0);
         }
 
         execution::OrdinaryBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head},
+             proposal_head, qwen4_runtime.get()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -533,7 +562,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
 
         execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(),
                                                    round_replay_records(width), io,
-                                                   prefill_hidden, prefill_chunk, proposal_head},
+                                                   prefill_hidden, prefill_chunk, proposal_head, qwen4_runtime.get()},
                                                   decoder->text_kv,
                                                   *decoder->mtp_cache(),
                                                   *io.mtp_decode,
@@ -734,7 +763,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head},
+             proposal_head, qwen4_runtime.get()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,

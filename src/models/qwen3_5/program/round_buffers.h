@@ -2,6 +2,7 @@
 
 #include "core/layout.h"
 #include "core/tensor.h"
+#include "models/qwen3_5/state/qwen4_state.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/types.h"
 
@@ -31,6 +32,8 @@ struct RoundStateSpec {
     std::uint32_t verify_window = 0;
     SpeculativeBackend backend  = SpeculativeBackend::None;
     bool causal_scoring         = false;
+    // Qwen4 PLE: the ordinary decode ingress carries each lane's gathered n-gram row.
+    bool ple_rows = false;
 };
 
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied
@@ -43,7 +46,15 @@ struct OrdinaryDecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> state_source_slots{};
     std::array<std::int32_t, kMaximumConcurrency> state_destination_slots{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    // Qwen4 PLE only, and last so every other model copies the shorter prefix: FP8 rows,
+    // column-major [kPleRowBytes, kMaximumConcurrency]; lane b owns bytes [b*kPleRowBytes, ...).
+    std::array<std::uint8_t, kMaximumConcurrency * kPleRowBytes> ple_rows{};
 };
+
+// Bytes of OrdinaryDecodeIngress a round transfers (and the device region holds).
+[[nodiscard]] constexpr std::size_t ordinary_ingress_bytes(bool ple_rows) noexcept {
+    return ple_rows ? sizeof(OrdinaryDecodeIngress) : offsetof(OrdinaryDecodeIngress, ple_rows);
+}
 
 struct OrdinaryDecodeEgress {
     std::array<TokenId, kMaximumConcurrency> sampled_tokens{};
@@ -113,6 +124,7 @@ struct DFlashDecodeEgress {
 
 struct OrdinaryDecodeStateLayout {
     LayoutRegion ingress;
+    bool ple_rows = false;
     LayoutRegion egress;
     TensorRegion logits;
     TensorRegion hidden;
@@ -187,6 +199,7 @@ struct RoundStateLayout {
 
 struct OrdinaryDecodeState {
     DeviceSpan ingress;
+    std::size_t ingress_bytes = 0;
     DeviceSpan egress;
     Tensor tokens;
     Tensor cache_positions;
@@ -195,6 +208,7 @@ struct OrdinaryDecodeState {
     Tensor state_source_slots;
     Tensor state_destination_slots;
     const ops::SamplingConfig* sampling = nullptr;
+    Tensor ple_rows; // FP8 [kPleRowBytes, batch_capacity]; empty without PLE
     Tensor sampled_tokens;
     Tensor logits;
     Tensor hidden;

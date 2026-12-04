@@ -309,11 +309,14 @@ void ProgramImpl::prepare_graphs() {
                                         io,
                                         prefill_hidden,
                                         prefill_chunk,
-                                        proposal_head};
+                                        proposal_head,
+                                        qwen4_runtime.get()};
     };
 
     if (speculative_backend == SpeculativeBackend::None) {
-        const auto ordinary_profiles = ordinary_graph_profiles(capacity);
+        const auto& text_config      = parameters.model.config().text;
+        const auto ordinary_profiles = ordinary_graph_profiles(
+            capacity, text_config.qsa ? text_config.qsa->dense_equivalent_extent() : 0U);
         validate_graph_profiles(ordinary_profiles, capacity - 1, "ordinary");
         const std::uint32_t ordinary_batch_limit = max_concurrency;
         execution::OrdinaryBatchContext ordinary_state{
@@ -326,6 +329,17 @@ void ProgramImpl::prepare_graphs() {
         execution::ordinary_decode_batch(ordinary_state, 1, {code_warm.min + 1, code_warm.max + 1},
                                          nullptr);
         device.synchronize();
+        // A different topology class runs different kernels (Qwen4 query-sparse attention); load
+        // their modules before any capture of that class.
+        for (const GraphExecutionProfile planned : ordinary_profiles) {
+            if (planned.topology_class == code_warm.topology_class) { continue; }
+            prepare_representative(planned.min, 1);
+            device.synchronize();
+            execution::ordinary_decode_batch(ordinary_state, 1, {planned.min + 1, planned.max + 1},
+                                             nullptr);
+            device.synchronize();
+            break;
+        }
 
         ordinary_graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
         for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {

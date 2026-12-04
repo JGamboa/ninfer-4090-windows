@@ -141,6 +141,17 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         decoder->text_kv.execution_tables().logical_page_capacity());
     state_images =
         std::make_unique<qwen3_5::StateImageDevicePool>(backing, plan.persistent.state_images);
+    if (plan.persistent.qwen4) {
+        qwen4_state = std::make_unique<qwen3_5::Qwen4State>(
+            backing, *plan.persistent.qwen4, parameters.model.config().text, *state_images,
+            decoder->text_kv, device.stream);
+        qwen4_runtime = std::make_unique<execution::Qwen4Runtime>();
+        qwen4_runtime->ple.conv_states   = qwen4_state->ple_conv_states();
+        qwen4_runtime->ple.staging       = qwen4_state->ple_staging();
+        qwen4_runtime->ple.staging_bytes = qwen4_state->ple_staging_bytes();
+        qwen4_runtime->qsa.index_pages   = qwen4_state->index_pages();
+        qwen4_runtime->stream_ones       = qwen4_state->stream_ones();
+    }
     if (plan.context_cache.host_state_slots != 0) {
         const std::uint64_t host_state_bytes =
             static_cast<std::uint64_t>(state_images->host_layout().image_bytes) *
@@ -460,7 +471,7 @@ CausalScore ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
             const std::uint32_t nominal = std::min(prefill_chunk, predictor_count - cursor);
             execution::PrefillContext schedule_state{
                 {device, parameters, work, state_images->linear(), nullptr, io, prefill_hidden,
-                 prefill_chunk, proposal_head},
+                 prefill_chunk, proposal_head, qwen4_runtime.get()},
                 decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
                 {},
                 decoder->text_kv,

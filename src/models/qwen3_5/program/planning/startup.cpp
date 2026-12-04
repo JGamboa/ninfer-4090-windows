@@ -1,6 +1,7 @@
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/gdn.h"
+#include "models/qwen3_5/execution/hyper_workspace.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/internal.h"
@@ -136,6 +137,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .kv_table_rows             = static_cast<std::int32_t>(plan.max_concurrency),
                      .text_physical_page_groups = physical_pages,
                      .mtp_physical_page_groups  = mtp_physical_pages,
+                     .index_head_dim = config.qsa ? dimension(config.qsa->index_head_dim) : 0,
                  });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =
@@ -149,7 +151,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 .slot_count     = state_image_slots,
                 .conv_dtype     = DType::BF16,
             },
-        .hidden = dimension(config.hidden_size),
+        .hidden = dimension(config.carried_hidden_width()),
+        .ple    = qwen3_5::qwen4_ple_state_spec(config),
     };
     {
         const auto* draft =
@@ -239,7 +242,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     }
 
     out.round = qwen3_5::begin_round_state_layout(
-        builder, qwen3_5::RoundStateSpec{.hidden         = dimension(config.hidden_size),
+        builder, qwen3_5::RoundStateSpec{.hidden         = dimension(config.carried_hidden_width()),
                                          .output_rows    = dimension(config.vocab_size),
                                          .batch_capacity = plan.max_concurrency,
                                          .draft_window   = plan.draft_window,
@@ -248,10 +251,25 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                                                ? plan.verify_window
                                                                : 0U,
                                          .backend        = plan.speculative_backend,
-                                         .causal_scoring = plan.causal_scoring});
-    out.prefill_hidden =
-        add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
-                   "step prefill hidden");
+                                         .causal_scoring = plan.causal_scoring,
+                                         .ple_rows       = config.ple.has_value()});
+    // The latest chunk's hidden: the carried hidden (Qwen4: the S*H pre-mixer streams) of a
+    // generation Program; the output-head input of a scoring Program, which carries nothing.
+    out.prefill_hidden = add_tensor(
+        builder, DType::BF16,
+        {dimension(plan.causal_scoring ? config.hidden_size : config.carried_hidden_width()),
+         effective_prefill_chunk},
+        "step prefill hidden");
+    if (config.hyper_connection) {
+        // Streams of the latest Prefill chunk and the stream-broadcast ones; the broadcast width is
+        // a whole chunk or one decode round over all lanes, whichever is larger.
+        const std::uint32_t round_columns =
+            plan.max_concurrency *
+            (plan.speculative_backend == SpeculativeBackend::None ? 1U : plan.draft_window + 1U);
+        out.qwen4 = qwen3_5::plan_qwen4_state(
+            builder, config, static_cast<std::uint32_t>(effective_prefill_chunk),
+            std::max(static_cast<std::uint32_t>(effective_prefill_chunk), round_columns));
+    }
     if (plan.causal_scoring) {
         out.score_hidden =
             add_tensor(builder, DType::BF16,
@@ -323,6 +341,36 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                  std::int32_t batch_size, std::int32_t min_width,
                                  std::int32_t max_width,
                                  ops::CausalAttentionExecutionEnvelope envelope) {
+        if (config.hyper_connection) {
+            // Qwen4: execution/hyper_workspace.h walks each block's allocations (PLE stage, mixer
+            // and MoE branches) above the roots the caller keeps live: the Prefill roots, or the
+            // decode streams.
+            execution::HyperWorkspaceQuery query;
+            query.first     = first;
+            query.last      = last;
+            query.batch     = batch_size;
+            query.min_width = min_width;
+            query.max_width = max_width;
+            if (path == GdnWorkspacePath::ReplayRecord) {
+                throw std::logic_error("Qwen4 has no ReplaySSM verify workspace");
+            }
+            query.gdn_path   = path == GdnWorkspacePath::Snapshot ? execution::HyperGdnPath::Snapshot
+                                                                  : execution::HyperGdnPath::Prefill;
+            query.kv_storage = plan.kv_storage;
+            query.envelope   = envelope;
+            for (std::size_t index = 0; index < parameters.text.layers.size(); ++index) {
+                auto stage = layout.scope();
+                scratch(layout, execution::hyper_layer_workspace_bytes(parameters, index, query));
+            }
+            {
+                auto stage = layout.scope();
+                scratch(layout, execution::hyper_final_workspace_bytes(parameters, first, last));
+                if (!plan.causal_scoring) {
+                    linear_scratch(layout, parameters.text.output_head, first, last);
+                }
+            }
+            return;
+        }
         for (const auto& block : parameters.text.layers) {
             {
                 auto stage = layout.scope();
@@ -480,7 +528,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
              ++batch) {
             WorkspaceLayoutBuilder ordinary;
-            matrix(ordinary, DType::BF16, dimension(config.hidden_size), batch);
+            if (config.hyper_connection) {
+                (void)workspace::hyper_decode_roots(ordinary, config, batch);
+            } else {
+                matrix(ordinary, DType::BF16, dimension(config.hidden_size), batch);
+            }
             target_body(ordinary, batch, batch, qwen3_5::TextPhase::Verify,
                         GdnWorkspacePath::Snapshot, batch, 1, 1, text_envelope);
             scratch(ordinary,
@@ -769,6 +821,20 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         options.max_context > parameters.model.config().text.max_position_embeddings) {
         throw std::invalid_argument("max_context exceeds the configured position capacity");
     }
+    if (const auto& text = parameters.model.config().text; text.qsa) {
+        // Contexts beyond the dense-equivalent extent run query-sparse attention, which reads the
+        // Main KV as BF16 or FP8 rows.
+        if (options.max_context > text.qsa->dense_equivalent_extent() &&
+            options.kv_cache != KvCacheStorage::BFloat16 &&
+            options.kv_cache != KvCacheStorage::Fp8E4M3Row256) {
+            throw std::invalid_argument("Qwen4 contexts beyond " +
+                                        std::to_string(text.qsa->dense_equivalent_extent()) +
+                                        " tokens require bf16 or fp8 KV");
+        }
+        if (options.speculative.backend != SpeculativeBackend::None) {
+            throw std::invalid_argument("Qwen4 does not support speculative decoding yet");
+        }
+    }
     if (options.prefill_chunk == 0 || options.prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("prefill_chunk must be a nonzero multiple of 128");
     }
@@ -894,8 +960,15 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         // each reachable node-topology class. These bounds cover the largest profile installed in
         // each class and the driver/module state materialized while qualifying all definitions.
         if (impl->speculative_backend == SpeculativeBackend::None) {
-            impl->graph_allowance_bytes = checked_mul(12ULL * kMiB, impl->max_concurrency,
-                                                      "ordinary exact-b graph allowance");
+            // One executable per topology class: dense, plus query-sparse attention for Qwen4.
+            const auto& text_config = impl->parameters->model.config().text;
+            const std::size_t per_batch = graph_topology_allowance(
+                ordinary_graph_profiles(
+                    impl->capacity,
+                    text_config.qsa ? text_config.qsa->dense_equivalent_extent() : 0U),
+                [](GraphExecutionProfile) { return 12ULL * kMiB; }, "ordinary graph allowance");
+            impl->graph_allowance_bytes =
+                checked_mul(per_batch, impl->max_concurrency, "ordinary exact-b graph allowance");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             // One graph set per round width: K+1, and V+1 when n-gram drafts widen the window.
             const auto width_allowance = [&](std::uint32_t verify_drafts,

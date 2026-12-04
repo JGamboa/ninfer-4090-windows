@@ -14,6 +14,7 @@
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
+#include "models/qwen3_5/execution/ple_state.h"
 
 #include <array>
 #include <cstddef>
@@ -98,6 +99,10 @@ public:
 
     void set_mtp_proposal_extent(std::uint32_t extent) noexcept { mtp_proposal_extent_ = extent; }
 
+    // Qwen4: PLE state/staging/rows, QSA index planes and the stream broadcast operand. Required
+    // (and only used) when the model has hyper-connections; borrowed for the context's life.
+    void set_qwen4_runtime(const Qwen4Runtime* runtime) noexcept { qwen4_ = runtime; }
+
     void set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot);
     void set_gdn_state_action(GdnStateAction action, const GdnReplayRecords* replay_records);
 
@@ -160,12 +165,37 @@ private:
         return mtp_kv_.valid() || batch_mtp_kv_ != nullptr;
     }
 
+    // Causal attention over the dense route (append + attend) for [D,Hq,T] operands.
+    void dense_causal_attention(const Tensor& qn, const Tensor& kn, const Tensor& v, Tensor& a,
+                                int fidx);
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
     void gdn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
+    // Convolution, recurrence and gated output norm of one GDN layer from its (normalized or
+    // mixed) input `h` and gating controls; returns the normalized output [value_width,T].
+    [[nodiscard]] Tensor gdn_core(const GdnParameters& p, const Tensor& h, const Tensor& g,
+                                  const Tensor& beta, int gidx, Phase phase);
     void mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
                   const ops::SparseMoeHints& hints);
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
     void run_layers(Tensor& x, Phase phase);
+
+    // Qwen4 hyper-connection path (text_hyper.cpp); `x` is the [S*H,T] residual stream state.
+    [[nodiscard]] bool hyper() const noexcept { return config_.hyper_connection.has_value(); }
+    void hyper_embed(const Tensor& ids, Tensor& x, Tensor& embedded);
+    void hyper_layers(Tensor& x, Phase phase);
+    void hyper_block(const BlockParameters& block, Tensor& x, Phase phase, std::size_t layer,
+                     int compact, std::uint32_t& ple_index);
+    void hyper_attention(const AttentionParameters& p, const Tensor& u, Tensor& y, int fidx);
+    void hyper_gdn(const GdnParameters& p, const Tensor& u, Tensor& y, int gidx, Phase phase);
+    // Hashes the PLE rows of prompt columns [begin, begin+len) on the host and uploads them to
+    // `rows` (FP8 [embed_dim,len]) through the pinned staging buffer.
+    void hyper_stage_ple_rows(std::span<const int> prompt, std::uint32_t begin, std::int32_t len,
+                              Tensor& rows);
+    void hyper_ple(const PleParameters& p, std::uint32_t ple_index, Tensor& x, Phase phase);
+    // Final stream mixer of the carried streams: mixed [H,T] feeds the output head.
+    void hyper_final(const Tensor& streams, Tensor& mixed);
+    // Publishes the carried (pre-mixer) streams of x into `destination` [S*H,T].
+    void hyper_publish_carried(const Tensor& x, Tensor& destination);
     template <class Tap>
     void run_layers(Tensor& x, Phase phase, Tap& tap);
     template <class Tap>
@@ -248,6 +278,8 @@ private:
     int proposal_head_n_                        = 0;
     const ops::SamplingConfig* sampling_config_ = nullptr;
     const MtpParameters* mtp_                   = nullptr;
+    const Qwen4Runtime* qwen4_                  = nullptr;
+    const Tensor* active_ple_rows_              = nullptr;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

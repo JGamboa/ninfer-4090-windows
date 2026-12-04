@@ -1,3 +1,5 @@
+// Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): src/models/qwen3_5/state/state_image.cpp.
+// Changes: PleStateSpec and the PLE convolution window as a StateImage component (zero/copy/host transfer).
 #include "models/qwen3_5/state/state_image.h"
 
 #include "core/device.h"
@@ -55,6 +57,13 @@ bool same_dflash_spec(const std::optional<DFlashLocalStateSpec>& left,
            left->kv_heads == right->kv_heads && left->head_dim == right->head_dim;
 }
 
+bool same_ple_spec(const std::optional<PleStateSpec>& left,
+                   const std::optional<PleStateSpec>& right) noexcept {
+    if (left.has_value() != right.has_value()) { return false; }
+    return !left || (left->layers == right->layers && left->channels == right->channels &&
+                     left->window == right->window);
+}
+
 bool same_region(const LayoutRegion& left, const LayoutRegion& right) noexcept {
     return left.offset == right.offset && left.bytes == right.bytes &&
            left.alignment == right.alignment;
@@ -78,6 +87,9 @@ bool same_host_layout(const StateImageHostLayout& left,
            same_optional_region(left.dflash_local_k, right.dflash_local_k) &&
            same_optional_region(left.dflash_local_v, right.dflash_local_v) &&
            left.dflash_local_layer_bytes == right.dflash_local_layer_bytes &&
+           same_ple_spec(left.spec.ple, right.spec.ple) &&
+           same_optional_region(left.ple_conv, right.ple_conv) &&
+           left.ple_conv_layer_bytes == right.ple_conv_layer_bytes &&
            left.image_bytes == right.image_bytes;
 }
 
@@ -92,6 +104,9 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
     if (spec.dflash_local && (spec.dflash_local->layers == 0 || spec.dflash_local->kv_heads <= 0 ||
                               spec.dflash_local->head_dim <= 0)) {
         throw std::invalid_argument("StateImage host DFlash geometry is invalid");
+    }
+    if (spec.ple && (spec.ple->layers == 0 || spec.ple->channels <= 0 || spec.ple->window <= 0)) {
+        throw std::invalid_argument("StateImage host PLE geometry is invalid");
     }
 
     LayoutBuilder builder;
@@ -129,6 +144,13 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
         host.dflash_local_v =
             builder.add(component_bytes, kStateImageAlignment, "StateImage host DFlash local V");
     }
+    if (spec.ple) {
+        const Tensor ple_slot(nullptr, DType::BF16, {spec.ple->channels, spec.ple->window});
+        host.ple_conv_layer_bytes = ple_slot.bytes();
+        host.ple_conv = builder.add(checked_mul(host.ple_conv_layer_bytes, spec.ple->layers,
+                                                "StateImage host PLE bytes overflow"),
+                                    kStateImageAlignment, "StateImage host PLE convolution");
+    }
     host.image_bytes = builder.finish(kStateImageAlignment, "StateImage host image");
     return host;
 }
@@ -162,6 +184,13 @@ StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
             plan_cyclic_kv_cache(builder, dflash.layers, dflash.capacity, dflash.kv_heads,
                                  dflash.head_dim, spec.linear.slot_count);
     }
+    if (spec.ple) {
+        out.ple_conv = builder.add_tensor(
+            DType::BF16,
+            {spec.ple->channels, spec.ple->window, spec.linear.slot_count,
+             static_cast<std::int32_t>(spec.ple->layers)},
+            kStateImageAlignment, "StateImage PLE convolution");
+    }
 
     out.host = plan_host_state_image(spec);
     return out;
@@ -183,9 +212,13 @@ TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
             payload, checked_mul(component_bytes, 2U, "StateImage transfer payload overflow"),
             "StateImage transfer payload overflow");
     }
+    if (layout.ple_conv) {
+        payload = checked_add(payload, layout.ple_conv->bytes, "StateImage transfer payload overflow");
+    }
     const std::uint64_t operations =
         2ULL * layout.spec.linear.layers + 1ULL +
-        (layout.spec.dflash_local ? 2ULL * layout.spec.dflash_local->layers : 0ULL);
+        (layout.spec.dflash_local ? 2ULL * layout.spec.dflash_local->layers : 0ULL) +
+        (layout.spec.ple ? layout.spec.ple->layers : 0ULL);
     if (operations > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("StateImage transfer operation count exceeds uint32");
     }
@@ -276,7 +309,20 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing, const StateImageD
     if (layout.dflash_local.has_value() != host_layout_.spec.dflash_local.has_value()) {
         throw std::invalid_argument("StateImage DFlash layout is inconsistent");
     }
+    if (layout.ple_conv.has_value() != host_layout_.spec.ple.has_value()) {
+        throw std::invalid_argument("StateImage PLE layout is inconsistent");
+    }
     StateImageSpec device_spec{.linear = layout.linear.spec, .hidden = continuation_hidden_.ne[0]};
+    if (layout.ple_conv) {
+        ple_conv_.emplace(layout.ple_conv->bind(backing));
+        if (ple_conv_->dtype != DType::BF16 || !ple_conv_->is_contiguous() ||
+            ple_conv_->ne[2] != linear_.slot_count()) {
+            throw std::invalid_argument("StateImage PLE layout is inconsistent");
+        }
+        device_spec.ple = PleStateSpec{.layers   = static_cast<std::uint32_t>(ple_conv_->ne[3]),
+                                       .channels = ple_conv_->ne[0],
+                                       .window   = ple_conv_->ne[1]};
+    }
     if (layout.dflash_local) {
         device_spec.dflash_local = DFlashLocalStateSpec{
             .layers   = static_cast<std::uint32_t>(layout.dflash_local->k.size()),
@@ -310,6 +356,23 @@ Tensor StateImageDevicePool::continuation_hidden_slot(std::int32_t slot) const {
     return continuation_hidden_.slice(1, slot, 1).view({host_layout_.spec.hidden});
 }
 
+std::uint32_t StateImageDevicePool::ple_layers() const noexcept {
+    return ple_conv_ ? static_cast<std::uint32_t>(ple_conv_->ne[3]) : 0U;
+}
+
+Tensor StateImageDevicePool::ple_conv_layer(std::uint32_t layer) const {
+    if (!ple_conv_ || layer >= static_cast<std::uint32_t>(ple_conv_->ne[3])) {
+        throw std::out_of_range("StateImage PLE layer is out of range");
+    }
+    return ple_conv_->slice(3, static_cast<std::int32_t>(layer), 1)
+        .view({ple_conv_->ne[0], ple_conv_->ne[1], ple_conv_->ne[2]});
+}
+
+Tensor StateImageDevicePool::ple_conv_slot(std::uint32_t layer, std::int32_t slot) const {
+    validate_slot(slot, slot_count(), "StateImage PLE slot is out of range");
+    return ple_conv_layer(layer).slice(2, slot, 1).view({ple_conv_->ne[0], ple_conv_->ne[1]});
+}
+
 CyclicKVCache* StateImageDevicePool::dflash_local() noexcept {
     return dflash_local_ ? &*dflash_local_ : nullptr;
 }
@@ -323,6 +386,10 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
     linear_.zero_slot(slot, stream);
     const Tensor hidden = continuation_hidden_slot(slot);
     CUDA_CHECK(cudaMemsetAsync(hidden.data, 0, hidden.bytes(), stream));
+    for (std::uint32_t layer = 0; layer < ple_layers(); ++layer) {
+        const Tensor ple = ple_conv_slot(layer, slot);
+        CUDA_CHECK(cudaMemsetAsync(ple.data, 0, ple.bytes(), stream));
+    }
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
@@ -337,6 +404,7 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
 void StateImageDevicePool::zero_all(cudaStream_t stream) {
     linear_.zero_all(stream);
     CUDA_CHECK(cudaMemsetAsync(continuation_hidden_.data, 0, continuation_hidden_.bytes(), stream));
+    if (ple_conv_) { CUDA_CHECK(cudaMemsetAsync(ple_conv_->data, 0, ple_conv_->bytes(), stream)); }
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
@@ -356,6 +424,12 @@ void StateImageDevicePool::copy_slot(std::int32_t source, std::int32_t destinati
     const Tensor destination_hidden = continuation_hidden_slot(destination);
     CUDA_CHECK(cudaMemcpyAsync(destination_hidden.data, source_hidden.data,
                                destination_hidden.bytes(), cudaMemcpyDeviceToDevice, stream));
+    for (std::uint32_t layer = 0; layer < ple_layers(); ++layer) {
+        const Tensor from = ple_conv_slot(layer, source);
+        const Tensor to   = ple_conv_slot(layer, destination);
+        CUDA_CHECK(
+            cudaMemcpyAsync(to.data, from.data, to.bytes(), cudaMemcpyDeviceToDevice, stream));
+    }
     if (dflash_local_) {
         dflash_local_->copy_slot_from(*dflash_local_, source, destination, stream);
     }
@@ -398,6 +472,13 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
     CUDA_CHECK(
         cudaMemcpyAsync(byte_offset(destination.data, host_layout_.continuation_hidden.offset),
                         hidden.data, hidden.bytes(), cudaMemcpyDeviceToHost, stream));
+    for (std::uint32_t layer = 0; layer < ple_layers(); ++layer) {
+        const Tensor ple = ple_conv_slot(layer, source);
+        CUDA_CHECK(cudaMemcpyAsync(
+            byte_offset(destination.data,
+                        host_layout_.ple_conv->offset + layer * host_layout_.ple_conv_layer_bytes),
+            ple.data, ple.bytes(), cudaMemcpyDeviceToHost, stream));
+    }
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
@@ -438,6 +519,14 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
     CUDA_CHECK(cudaMemcpyAsync(hidden.data,
                                byte_offset(source.data, host_layout_.continuation_hidden.offset),
                                hidden.bytes(), cudaMemcpyHostToDevice, stream));
+    for (std::uint32_t layer = 0; layer < ple_layers(); ++layer) {
+        const Tensor ple = ple_conv_slot(layer, destination);
+        CUDA_CHECK(cudaMemcpyAsync(
+            ple.data,
+            byte_offset(source.data,
+                        host_layout_.ple_conv->offset + layer * host_layout_.ple_conv_layer_bytes),
+            ple.bytes(), cudaMemcpyHostToDevice, stream));
+    }
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);

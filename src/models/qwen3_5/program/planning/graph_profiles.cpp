@@ -54,10 +54,22 @@ bool dflash_target_uses_chunked_small_t(std::uint32_t draft_window, std::uint32_
 
 } // namespace
 
-std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacity) {
+std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacity,
+                                                           std::uint32_t sparse_visible_threshold) {
     // E+1 is the one-token visible window. Early ranges limit empty producer CTAs; later ranges
     // follow measured split-policy transitions until the producer grid reaches its fixed cap.
-    return graph_profiles_through(capacity - 1, {127, 511, 2047, 4095, 8197, 16389, 32767});
+    auto profiles =
+        graph_profiles_through(capacity - 1, {127, 511, 2047, 4095, 8197, 16389, 32767});
+    // Query-sparse attention selects tokens (qsa_select + sparse attention) in place of dense
+    // attention once the visible extent exceeds the threshold; those profiles are a different node
+    // topology and share no executable with the dense ones. Every range ending at or below the
+    // threshold is dense; a range reaching past it runs the sparse route, which is exact there.
+    for (GraphExecutionProfile& profile : profiles) {
+        profile.topology_class =
+            sparse_visible_threshold != 0 && profile.max + 1ULL > sparse_visible_threshold ? 1U
+                                                                                            : 0U;
+    }
+    return profiles;
 }
 
 namespace {

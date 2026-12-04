@@ -20,6 +20,13 @@ void gdn_projection(const Tensor& hidden, const GdnParameters& parameters, Tenso
 void gdn_norm_control(const Tensor& residual, const Tensor& norm, float epsilon,
                       const GdnParameters& parameters, Tensor& hidden, Tensor& g, Tensor& beta,
                       WorkspaceArena& workspace, DeviceExecutionView execution);
+// Control projection of an already normalized (or mixed) hidden state; the Qwen4 form of
+// gdn_norm_control, which has no input norm.
+[[nodiscard]] std::size_t gdn_control_workspace_bytes(const GdnConfig& config,
+                                                      std::int32_t input_rows, std::int32_t first,
+                                                      std::int32_t last);
+void gdn_control(const Tensor& hidden, const GdnParameters& parameters, Tensor& g, Tensor& beta,
+                 WorkspaceArena& workspace, DeviceExecutionView execution);
 void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& parameters,
                              const GdnConfig& config, Tensor& conv_states,
                              const Tensor& valid_columns, const Tensor& initial_slots,

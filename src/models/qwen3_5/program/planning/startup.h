@@ -8,6 +8,7 @@
 #include "core/tensor.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/program/round_buffers.h"
+#include "models/qwen3_5/state/qwen4_state.h"
 #include "models/qwen3_5/state/state_image.h"
 #include "models/load_options.h"
 
@@ -37,6 +38,7 @@ struct PersistentLayout {
     qwen3_5::StateImageDeviceLayout state_images;
     std::optional<GdnReplayRecordLayout> replay_records;
     std::optional<DFlashPersistentLayout> dflash;
+    std::optional<qwen3_5::Qwen4StateLayout> qwen4;
     qwen3_5::RoundStateLayout round;
     TensorLayout prefill_hidden;
     std::optional<TensorLayout> score_hidden;

@@ -1,0 +1,48 @@
+#pragma once
+
+#include "core/tensor.h"
+#include "models/qwen3_5/execution/qsa_cache.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace ninfer::models::qwen3_5::execution {
+
+/**
+ * PLE inputs the Program (state owner) provides to the text execution. Qwen4 has one PLE layer
+ * (config.ple->layers.size() == 1); its hashed rows are gathered on the host and its convolution
+ * window is request state.
+ */
+struct PleRuntime {
+    // BF16 [S*H, 9, slots] convolution-window pool (9 = ops::kPleConvState) of each PLE layer, in
+    // PleConfig::layers order. A window is addressed by the same Linear Attention state slot ids
+    // as the GDN states: prefill reads linear_state_source_slot and writes
+    // linear_state_destination_slot; ordinary decode (width 1) reads
+    // linear_state_source_slots[b] and writes linear_state_destination_slots[b]. A new request
+    // starts from an all-zero window.
+    std::span<const Tensor> conv_states;
+
+    // Pinned host staging for the rows gathered by a prefill chunk: at least
+    // chunk_tokens * PleConfig::embed_dim bytes (one FP8 byte per element). Prefill hashes from
+    // the full prompt it is handed, so it needs no token state.
+    std::uint8_t* staging       = nullptr;
+    std::size_t staging_bytes   = 0;
+
+    // Ordinary decode: device FP8_E4M3FN [embed_dim, batch], column b the rows of lane b's input
+    // token, hashed by the Program's ingress with gather_ple_rows (ple_rows.h) from that lane's
+    // last PleConfig::history() committed tokens plus the input token (a new request's history is
+    // EOS) and uploaded before the round, outside the captured Graph.
+    const Tensor* decode_rows = nullptr;
+};
+
+struct Qwen4Runtime {
+    PleRuntime ple;
+    QsaCacheView qsa;
+    // FP32 [S, max_columns] filled with 1.0f. When present the stream broadcast of the embedding
+    // is a kernel (zero, then a unit injection) so CUDA Graph updates stay legal across
+    // workspace layouts; absent, it is a strided copy (prefill, eager decode).
+    Tensor stream_ones;
+};
+
+} // namespace ninfer::models::qwen3_5::execution

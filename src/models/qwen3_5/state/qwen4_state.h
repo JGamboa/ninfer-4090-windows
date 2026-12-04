@@ -1,0 +1,102 @@
+#pragma once
+
+// Qwen4 (qwen4_moe, qwen4_exp) request state and the persistent buffers a Program owns for it.
+//
+// Ownership of every piece of Qwen4-specific request state:
+//
+//   PLE convolution window   StateImage component (state_image.h, PleStateSpec): BF16
+//                            [S*H, 9] per PLE layer and absolute slot. It lives and dies with the
+//                            GDN state of the same slot: zeroed with it at request start (a new
+//                            request's history is zero), copied on fork/restore and transferred to
+//                            and from host images with it, so checkpoints, prefix reuse and
+//                            replica copies carry it without further bookkeeping.
+//   PLE token history        none on the device. The n-gram hash of position p reads the tokens
+//                            [p-2, p-1], i.e. the sequence ledger, with EOS substituted before
+//                            the start of the EOS-delimited segment (a new request therefore
+//                            hashes against [EOS, EOS]). The host gathers the FP8 table rows from
+//                            the ledger (execution/ple_rows.h), so nothing extra is checkpointed.
+//   Hyper-connection streams per-token residual [S*H]: workspace inside a phase, never state;
+//                            only the last token's pre-mixer streams survive a phase, as the
+//                            carried hidden (StateImageSpec::hidden = carried_hidden_width()).
+//   QSA index keys           BF16 plane per attention layer of the paged KV pool
+//                            (decoder_state.h): shares the layer's pages and block tables.
+//
+// Qwen4State holds the views and the few small buffers execution reads; nothing is allocated
+// lazily and nothing here is replaced after construction, so CUDA Graph captures stay valid.
+
+#include "core/arena.h"
+#include "core/layout.h"
+#include "core/tensor.h"
+#include "models/qwen3_5/config.h"
+#include "models/qwen3_5/state/decoder_state.h"
+#include "models/qwen3_5/state/state_image.h"
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace ninfer::models::qwen3_5 {
+
+// FP8 bytes of one PLE n-gram row (PleConfig::embed_dim: heads * head width) one decode column
+// carries in its round ingress. Fixed so the ingress is one stable transfer object; a model with
+// another row width is rejected at planning.
+inline constexpr std::uint32_t kPleRowBytes = 2048;
+
+// StateImage PLE component of a text config; nullopt when the model has no PLE.
+[[nodiscard]] std::optional<PleStateSpec> qwen4_ple_state_spec(const TextConfig& config);
+
+// Per-token Main KV bytes of one attention layer: K/V planes with scales plus the index key.
+// Qwen4 35B-A3B (2 KV heads x 256, 128-wide index): BF16 2304 B, FP8 row 1288 B per layer, i.e.
+// 22.5 / 12.6 KiB per token over its 10 attention layers (BF16 without the index: 20 KiB).
+[[nodiscard]] std::size_t qwen4_kv_bytes_per_token_layer(const TextConfig& config,
+                                                         KvCacheStorage storage);
+
+struct Qwen4StateLayout {
+    TensorRegion stream_ones; // FP32 [S, ones_columns]
+    std::int32_t ones_columns     = 0;
+    std::size_t ple_staging_bytes = 0;
+};
+
+// Plans the persistent buffers. `ones_columns` is the widest column count broadcast into the
+// streams in one call: a Prefill chunk or one decode round over all lanes.
+[[nodiscard]] Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& config,
+                                                std::uint32_t prefill_chunk,
+                                                std::uint32_t ones_columns);
+
+class Qwen4State {
+public:
+    // Binds the views and uploads the constant stream-ones tensor on `stream` (synchronizes it).
+    Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout, const TextConfig& config,
+               const StateImageDevicePool& states, const PagedKVCache& text_kv,
+               cudaStream_t stream);
+
+    Qwen4State(const Qwen4State&)            = delete;
+    Qwen4State& operator=(const Qwen4State&) = delete;
+
+    // Per PLE layer, in PleConfig::layers order: BF16 [S*H, 9, slots] window pool, addressed by
+    // the same absolute slot ids as the GDN state.
+    [[nodiscard]] const std::vector<Tensor>& ple_conv_states() const noexcept {
+        return ple_conv_states_;
+    }
+    // Per Main attention layer in compact order: BF16 [Di, 64, 1, pages] index-key planes.
+    [[nodiscard]] const std::vector<Tensor>& index_pages() const noexcept { return index_pages_; }
+    // FP32 [S, ones_columns] of ones.
+    [[nodiscard]] const Tensor& stream_ones() const noexcept { return stream_ones_; }
+    // Pinned host staging for the FP8 rows one Prefill chunk gathers: at least
+    // prefill_chunk * PleConfig::embed_dim bytes; null without PLE.
+    [[nodiscard]] std::uint8_t* ple_staging() const noexcept { return ple_staging_pointer_; }
+    [[nodiscard]] std::size_t ple_staging_bytes() const noexcept { return ple_staging_bytes_; }
+
+private:
+    std::vector<Tensor> ple_conv_states_;
+    std::vector<Tensor> index_pages_;
+    Tensor stream_ones_;
+    std::optional<PinnedHostBuffer> ple_staging_;
+    std::uint8_t* ple_staging_pointer_ = nullptr;
+    std::size_t ple_staging_bytes_     = 0;
+};
+
+} // namespace ninfer::models::qwen3_5

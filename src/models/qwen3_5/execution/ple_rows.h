@@ -1,0 +1,28 @@
+// Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): src/models/qwen3_5/execution/ple_rows.h.
+// Changes: the token history is a window with an explicit absolute origin (decode needs only the last
+// n-1 tokens, not the whole sequence); hashing uses unsigned wrapping arithmetic.
+#pragma once
+
+#include "models/qwen3_5/execution/parameters.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace ninfer::models::qwen3_5::execution {
+
+/**
+ * Host half of Qwen4 PLE: hashes the n-grams ending at `count` consecutive absolute positions
+ * [begin, begin+count) of one sequence and copies their FP8 table rows.
+ *
+ * `window` holds the sequence tokens from absolute position `origin` through at least
+ * begin+count-1. It must reach back to max(0, begin - history) so every token a hash reads is
+ * present (history = ngram_size-1). Positions before the start of the token's EOS-delimited
+ * segment, or before position 0, read as EOS. `out` receives `count` columns of
+ * heads*row_bytes bytes, head-major within each column. Throws on a short window.
+ */
+void gather_ple_rows(const PleParameters& ple, const PleConfig& config,
+                     std::span<const int> window, std::size_t origin, std::size_t begin,
+                     std::size_t count, std::uint8_t* out);
+
+} // namespace ninfer::models::qwen3_5::execution

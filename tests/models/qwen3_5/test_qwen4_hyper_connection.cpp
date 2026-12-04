@@ -1,0 +1,315 @@
+// Composition of the Qwen4 gated residual and PLE layer (execution/hyper_connection.cpp) at the
+// real Qwen4-35B-A3B shapes (H=2048, S=4, R=256, PLE width 2048), checked against FP64 evaluations
+// of the transformers formulas from the represented BF16/FP8 inputs and weights. The Ops they
+// compose have their own oracles (tests/ops); this checks the wiring: grouped norm -> low-rank
+// projections -> gates -> stream mix, and the PLE stage including the convolution window carried
+// across calls.
+#include "models/qwen3_5/execution/hyper_connection.h"
+#include "ops/direct_bf16_weight.h"
+#include "ops/op_tester.h"
+
+#include "ninfer/ops/ple.h"
+
+#include <cuda_fp8.h>
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace ninfer;
+using namespace ninfer::test;
+using namespace ninfer::models::qwen3_5;
+using namespace ninfer::models::qwen3_5::execution;
+using direct_bf16_weight::DeviceWeight;
+using direct_bf16_weight::HostWeight;
+
+namespace {
+
+constexpr std::int32_t kHidden  = 2048;
+constexpr std::int32_t kStreams = 4;
+constexpr std::int32_t kRank    = 256;
+constexpr std::int32_t kWidth   = kStreams * kHidden;
+constexpr float kEps            = 1.0e-6F;
+
+// Intermediates (normalized rows, projections, gates) round to BF16 several times in the Ops, so
+// the composition is compared with the reduction criterion rather than pointwise.
+constexpr ReductionCriterion composition_criterion() {
+    return {/*relative_l2*/ 1.5e-2, /*gross_absolute*/ 1.0e-3,
+            /*gross_relative_to_max_reference*/ 6.0e-2};
+}
+
+double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+double silu(double x) { return x * sigmoid(x); }
+
+std::vector<float> random_bf16(std::size_t n, std::uint32_t seed, float lo, float hi) {
+    std::vector<float> v(n);
+    fill_uniform(v, seed, lo, hi);
+    round_to_bf16(v);
+    return v;
+}
+
+GuardedDeviceBuffer upload_bf16(const std::vector<float>& values) {
+    std::vector<std::uint16_t> encoded(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) { encoded[i] = f32_to_bf16(values[i]); }
+    GuardedDeviceBuffer buffer(encoded.size() * sizeof(std::uint16_t));
+    buffer.copy_from_host(encoded.data(), buffer.bytes());
+    return buffer;
+}
+
+Tensor bf16_tensor(const GuardedDeviceBuffer& buffer, std::initializer_list<std::int32_t> shape) {
+    return Tensor(const_cast<void*>(buffer.data()), DType::BF16, shape);
+}
+
+std::vector<double> bf16_values(const std::vector<float>& v) {
+    return std::vector<double>(v.begin(), v.end());
+}
+
+// Grouped zero-centred RMSNorm of one column of `groups` groups of `d`.
+std::vector<double> grouped_norm(const double* x, const float* weight, int groups, int d) {
+    std::vector<double> out(static_cast<std::size_t>(groups) * d);
+    for (int g = 0; g < groups; ++g) {
+        double sum = 0.0;
+        for (int i = 0; i < d; ++i) { sum += x[g * d + i] * x[g * d + i]; }
+        const double inv = 1.0 / std::sqrt(sum / d + static_cast<double>(kEps));
+        for (int i = 0; i < d; ++i) {
+            out[static_cast<std::size_t>(g) * d + i] = x[g * d + i] * inv * (1.0 + weight[g * d + i]);
+        }
+    }
+    return out;
+}
+
+// out[r] = sum_k W[r,k] * v[k]
+std::vector<double> matvec(const HostWeight& w, const std::vector<double>& v) {
+    std::vector<double> out(static_cast<std::size_t>(w.n), 0.0);
+    for (int r = 0; r < w.n; ++r) {
+        double sum = 0.0;
+        for (int k = 0; k < w.k; ++k) {
+            sum += static_cast<double>(bf16_to_f32(w.bits[static_cast<std::size_t>(r) * w.k + k])) *
+                   v[static_cast<std::size_t>(k)];
+        }
+        out[static_cast<std::size_t>(r)] = sum;
+    }
+    return out;
+}
+
+TextConfig make_config() {
+    TextConfig config;
+    config.hidden_size      = kHidden;
+    config.rms_norm_eps     = kEps;
+    config.hyper_connection = HyperConnectionConfig{kStreams, kRank};
+    PleConfig ple;
+    ple.ngram_size      = 3;
+    ple.heads_per_ngram = 8;
+    ple.embed_dim       = 2048;
+    ple.conv_kernel     = 4;
+    config.ple          = ple;
+    return config;
+}
+
+int gated_residual_case(std::int32_t t, bool with_inject, std::uint32_t seed) {
+    const std::string label = std::string("gated_residual ") + (with_inject ? "mixer" : "final") +
+                              " T=" + std::to_string(t);
+    const TextConfig config = make_config();
+    const auto x_host       = random_bf16(static_cast<std::size_t>(kWidth) * t, seed, -3.0F, 3.0F);
+    const auto norm_host    = random_bf16(kWidth, seed + 1, -0.5F, 0.5F);
+    DeviceWeight down(direct_bf16_weight::make_patterned(kRank, kWidth, seed + 2));
+    DeviceWeight up(direct_bf16_weight::make_patterned(kWidth, kRank, seed + 3));
+    DeviceWeight inject(direct_bf16_weight::make_patterned(kStreams, kWidth, seed + 4));
+
+    auto dx    = upload_bf16(x_host);
+    auto dnorm = upload_bf16(norm_host);
+    GatedResidualParameters parameters;
+    parameters.norm        = bf16_tensor(dnorm, {kWidth});
+    parameters.down.weight = down.view();
+    parameters.up.weight   = up.view();
+    if (with_inject) { parameters.inject = LinearParameters{inject.view(), {}}; }
+
+    GuardedDeviceBuffer dmixed(static_cast<std::size_t>(kHidden) * t * sizeof(std::uint16_t));
+    DeviceBuffer dinject(static_cast<std::size_t>(kStreams) * t * sizeof(float));
+    Tensor x     = bf16_tensor(dx, {kWidth, t});
+    Tensor mixed = bf16_tensor(dmixed, {kHidden, t});
+    Tensor inject_out(dinject.p, DType::FP32, {kStreams, t});
+    WorkspaceArena workspace(256ULL << 20);
+    gated_residual(config, parameters, x, mixed, with_inject ? &inject_out : nullptr, workspace,
+                   nullptr);
+    cuda_synchronize();
+
+    std::vector<double> expected_mixed(static_cast<std::size_t>(kHidden) * t);
+    std::vector<double> expected_inject(static_cast<std::size_t>(kStreams) * t);
+    const auto x_double = bf16_values(x_host);
+    for (int c = 0; c < t; ++c) {
+        const auto n = grouped_norm(&x_double[static_cast<std::size_t>(c) * kWidth],
+                                    norm_host.data(), kStreams, kHidden);
+        auto d = matvec(down.host, n);
+        for (auto& value : d) { value = silu(value / kStreams); }
+        const auto logits = matvec(up.host, d);
+        for (int h = 0; h < kHidden; ++h) {
+            double sum = 0.0;
+            for (int s = 0; s < kStreams; ++s) {
+                sum += sigmoid(logits[static_cast<std::size_t>(s) * kHidden + h]) *
+                       n[static_cast<std::size_t>(s) * kHidden + h];
+            }
+            expected_mixed[static_cast<std::size_t>(c) * kHidden + h] = sum / kStreams;
+        }
+        if (with_inject) {
+            const auto b = matvec(inject.host, n);
+            for (int s = 0; s < kStreams; ++s) {
+                expected_inject[static_cast<std::size_t>(c) * kStreams + s] =
+                    2.0 * sigmoid(b[static_cast<std::size_t>(s)] / kStreams);
+            }
+        }
+    }
+    int failures = verify_reduction(label + " mixed",
+                                    from_device_bf16(dmixed.data(), expected_mixed.size()),
+                                    expected_mixed, composition_criterion());
+    failures += dmixed.verify_guards(label);
+    if (with_inject) {
+        failures += verify_reduction(label + " inject",
+                                     from_device_f32(dinject, expected_inject.size()),
+                                     expected_inject, composition_criterion());
+    }
+    return failures;
+}
+
+int ple_case(std::int32_t first, std::int32_t second, std::uint32_t seed) {
+    const std::int32_t t    = first + second;
+    const std::string label = "ple_layer " + std::to_string(first) + "+" + std::to_string(second);
+    const TextConfig config = make_config();
+    const std::int32_t e    = 2048;
+    constexpr float table_scale = 1.0F / 64.0F;
+
+    const auto x_host = random_bf16(static_cast<std::size_t>(kWidth) * t, seed, -2.0F, 2.0F);
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(e) * t);
+    std::uint32_t state = seed;
+    for (auto& c : codes) {
+        state = state * 1664525U + 1013904223U;
+        c     = static_cast<std::uint8_t>(state >> 24);
+        if ((c & 0x7F) == 0x7F) { c ^= 0x01; } // no NaN encodings
+    }
+    const auto key_norm   = random_bf16(kWidth, seed + 1, -0.5F, 0.5F);
+    const auto query_norm = random_bf16(kWidth, seed + 2, -0.5F, 0.5F);
+    const auto conv_norm  = random_bf16(kWidth, seed + 3, -0.5F, 0.5F);
+    const auto conv_host  = random_bf16(static_cast<std::size_t>(4) * kWidth, seed + 4, -0.6F, 0.6F);
+    DeviceWeight key_projection(direct_bf16_weight::make_patterned(kWidth, e, seed + 5));
+    DeviceWeight value_projection(direct_bf16_weight::make_patterned(kHidden, e, seed + 6));
+
+    auto dx     = upload_bf16(x_host);
+    auto dkn    = upload_bf16(key_norm);
+    auto dqn    = upload_bf16(query_norm);
+    auto dcn    = upload_bf16(conv_norm);
+    auto dconv  = upload_bf16(conv_host);
+    auto dscale = upload_bf16({table_scale});
+    GuardedDeviceBuffer dcodes(codes.size());
+    dcodes.copy_from_host(codes.data(), codes.size());
+    PleParameters parameters;
+    parameters.key_norm              = bf16_tensor(dkn, {kWidth});
+    parameters.query_norm            = bf16_tensor(dqn, {kWidth});
+    parameters.conv_norm             = bf16_tensor(dcn, {kWidth});
+    parameters.convolution           = bf16_tensor(dconv, {kWidth, 4});
+    parameters.table_scale           = bf16_tensor(dscale, {1});
+    parameters.key_projection.weight   = key_projection.view();
+    parameters.value_projection.weight = value_projection.view();
+
+    // Two consecutive calls over [0,first) and [first,t): the second continues from the window
+    // the first wrote.
+    const std::size_t window_bytes = static_cast<std::size_t>(kWidth) * ops::kPleConvState * 2;
+    DeviceBuffer zero_window(window_bytes);
+    zero_window.fill(0);
+    DeviceBuffer window(window_bytes);
+    WorkspaceArena workspace(512ULL << 20);
+    Tensor x_all = bf16_tensor(dx, {kWidth, t});
+    for (int part = 0; part < 2; ++part) {
+        const std::int32_t begin = part == 0 ? 0 : first;
+        const std::int32_t count = part == 0 ? first : second;
+        Tensor x_part = x_all.slice(1, begin, count);
+        Tensor rows(static_cast<std::uint8_t*>(dcodes.data()) + static_cast<std::size_t>(begin) * e,
+                    DType::FP8_E4M3FN, {e, count});
+        PleSequenceState window_state{
+            Tensor(part == 0 ? zero_window.p : window.p, DType::BF16, {kWidth, ops::kPleConvState}),
+            Tensor(window.p, DType::BF16, {kWidth, ops::kPleConvState})};
+        ple_layer(config, parameters, rows, x_part, window_state, workspace, nullptr);
+        cuda_synchronize();
+        workspace.reset();
+    }
+
+    // FP64 oracle over the whole sequence.
+    std::vector<double> expected(x_host.size());
+    std::vector<std::vector<double>> normalized_history; // gn per column
+    std::vector<std::vector<double>> gated_history;
+    const auto x_double = bf16_values(x_host);
+    for (int c = 0; c < t; ++c) {
+        std::vector<double> emb(static_cast<std::size_t>(e));
+        for (int i = 0; i < e; ++i) {
+            __nv_fp8_e4m3 fp8;
+            fp8.__x = codes[static_cast<std::size_t>(c) * e + i];
+            emb[static_cast<std::size_t>(i)] =
+                static_cast<double>(static_cast<float>(fp8)) * static_cast<double>(table_scale);
+        }
+        const auto key_raw = matvec(key_projection.host, emb);
+        const auto key = grouped_norm(key_raw.data(), key_norm.data(), kStreams, kHidden);
+        const auto value = matvec(value_projection.host, emb);
+        const auto query = grouped_norm(&x_double[static_cast<std::size_t>(c) * kWidth],
+                                        query_norm.data(), kStreams, kHidden);
+        std::vector<double> gated(static_cast<std::size_t>(kWidth));
+        for (int s = 0; s < kStreams; ++s) {
+            double dot = 0.0;
+            for (int i = 0; i < kHidden; ++i) {
+                dot += key[static_cast<std::size_t>(s) * kHidden + i] *
+                       query[static_cast<std::size_t>(s) * kHidden + i];
+            }
+            double gamma = dot / std::sqrt(static_cast<double>(kHidden));
+            gamma        = std::copysign(std::sqrt(std::max(std::abs(gamma), 1.0e-6)), gamma);
+            for (int i = 0; i < kHidden; ++i) {
+                gated[static_cast<std::size_t>(s) * kHidden + i] =
+                    sigmoid(gamma) * value[static_cast<std::size_t>(i)];
+            }
+        }
+        gated_history.push_back(gated);
+        normalized_history.push_back(grouped_norm(gated.data(), conv_norm.data(), kStreams, kHidden));
+    }
+    for (int c = 0; c < t; ++c) {
+        for (int ch = 0; ch < kWidth; ++ch) {
+            double conv = 0.0;
+            for (int k = 0; k < ops::kPleConvTaps; ++k) {
+                const int source = c - (ops::kPleConvTaps - 1 - k) * ops::kPleConvDilation;
+                if (source < 0) { continue; } // the initial window is zero
+                conv += static_cast<double>(conv_host[static_cast<std::size_t>(k) * kWidth + ch]) *
+                        normalized_history[static_cast<std::size_t>(source)][static_cast<std::size_t>(ch)];
+            }
+            expected[static_cast<std::size_t>(c) * kWidth + ch] =
+                x_double[static_cast<std::size_t>(c) * kWidth + ch] +
+                gated_history[static_cast<std::size_t>(c)][static_cast<std::size_t>(ch)] + silu(conv);
+        }
+    }
+    int failures = verify_reduction(label, from_device_bf16(dx.data(), expected.size()), expected,
+                                    composition_criterion());
+    return failures + dx.verify_guards(label);
+}
+
+} // namespace
+
+int main() {
+    if (cuda_unavailable()) {
+        std::cout << "SKIP: no usable CUDA device\n";
+        return 77;
+    }
+    int failures = 0;
+    try {
+        for (const std::int32_t t : {1, 3, 130}) {
+            failures += gated_residual_case(t, true, 100 + static_cast<std::uint32_t>(t));
+        }
+        failures += gated_residual_case(7, false, 300);
+        // Splits well inside the 9-column window, exactly on it, and past it.
+        failures += ple_case(4, 6, 500);
+        failures += ple_case(9, 14, 600);
+        failures += ple_case(1, 1, 700);
+    } catch (const std::exception& error) {
+        std::cerr << "exception: " << error.what() << "\n";
+        return 1;
+    }
+    if (failures != 0) { return 1; }
+    std::cout << "PASS: qwen4 hyper connection composition\n";
+    return 0;
+}

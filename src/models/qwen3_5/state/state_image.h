@@ -1,3 +1,5 @@
+// Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): src/models/qwen3_5/state/state_image.h.
+// Changes: PleStateSpec and the PLE convolution window as a StateImage component (zero/copy/host transfer).
 #pragma once
 
 #include "core/arena.h"
@@ -23,10 +25,20 @@ struct DFlashLocalStateSpec {
     std::int32_t head_dim  = 0;
 };
 
+// Qwen4 PLE: per PLE layer, the last `window` normalized gated values of `channels` width (the
+// causal depthwise convolution window, S*H channels by 9 columns for Qwen4).
+struct PleStateSpec {
+    std::uint32_t layers  = 0;
+    std::int32_t channels = 0;
+    std::int32_t window   = 0;
+};
+
 struct StateImageSpec {
     LinearAttentionStatePoolSpec linear;
+    // Width of the carried hidden: hidden_size, or S*H pre-mixer streams for Qwen4.
     std::int32_t hidden = 0;
     std::optional<DFlashLocalStateSpec> dflash_local;
+    std::optional<PleStateSpec> ple;
 };
 
 struct StateImageHostLayout {
@@ -39,13 +51,17 @@ struct StateImageHostLayout {
     std::optional<LayoutRegion> dflash_local_k;
     std::optional<LayoutRegion> dflash_local_v;
     std::size_t dflash_local_layer_bytes = 0;
-    std::size_t image_bytes              = 0;
+    std::optional<LayoutRegion> ple_conv;
+    std::size_t ple_conv_layer_bytes = 0;
+    std::size_t image_bytes          = 0;
 };
 
 struct StateImageDeviceLayout {
     LinearAttentionStatePoolLayout linear;
     TensorRegion continuation_hidden;
     std::optional<CyclicKVCacheLayout> dflash_local;
+    // BF16 [channels, window, slots, layers]: each layer is a contiguous [C,window,slots] pool.
+    std::optional<TensorRegion> ple_conv;
     StateImageHostLayout host;
 };
 
@@ -146,6 +162,13 @@ public:
         return continuation_hidden_;
     }
 
+    // PLE convolution windows of one PLE layer, BF16 [C,window,slots], and of one slot,
+    // BF16 [C,window]; require a PLE spec. Slot indices are the same absolute slots as the GDN
+    // state, so a PLE window always moves, forks and checkpoints with its linear-attention state.
+    [[nodiscard]] Tensor ple_conv_layer(std::uint32_t layer) const;
+    [[nodiscard]] Tensor ple_conv_slot(std::uint32_t layer, std::int32_t slot) const;
+    [[nodiscard]] std::uint32_t ple_layers() const noexcept;
+
     [[nodiscard]] CyclicKVCache* dflash_local() noexcept;
     [[nodiscard]] const CyclicKVCache* dflash_local() const noexcept;
 
@@ -167,6 +190,7 @@ private:
     LinearAttentionStatePool linear_;
     Tensor continuation_hidden_;
     std::optional<CyclicKVCache> dflash_local_;
+    std::optional<Tensor> ple_conv_;
     StateImageHostLayout host_layout_;
 };
 

@@ -606,6 +606,9 @@ public:
     std::size_t text_host_kv_page_stride    = 0;
     std::size_t backend_host_kv_page_stride = 0;
     std::unique_ptr<qwen3_5::StateImageDevicePool> state_images;
+    // Qwen4 only: its persistent state buffers and the execution view built on them.
+    std::unique_ptr<qwen3_5::Qwen4State> qwen4_state;
+    std::unique_ptr<execution::Qwen4Runtime> qwen4_runtime;
     std::unique_ptr<qwen3_5::HostStatePool> host_state_images;
     std::unique_ptr<StateImageStore> state_store;
     std::optional<GdnReplayRecords> replay_records;
@@ -1204,6 +1207,9 @@ private:
                           const ops::SamplingConfig& config);
     void set_device_i32(Tensor& tensor, std::int32_t value);
     void copy_tail(SequenceState& sequence, const Tensor& source);
+    // Qwen4: hashes the PLE n-gram row of lane `row`'s input token into the ordinary ingress.
+    void gather_decode_ple_rows(const SequenceState& sequence, std::uint32_t frontier,
+                                std::size_t row);
     void copy_round_token();
     void
     commit_generated_prefix_identity(SequenceState& sequence, std::uint32_t base_ledger_frontier,

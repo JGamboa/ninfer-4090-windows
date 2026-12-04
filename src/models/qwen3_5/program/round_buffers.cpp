@@ -64,8 +64,9 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
     layout.spec = spec;
     if (!spec.causal_scoring && spec.backend == SpeculativeBackend::None) {
         OrdinaryDecodeStateLayout& ordinary = layout.ordinary.emplace();
+        ordinary.ple_rows = spec.ple_rows;
         ordinary.ingress =
-            builder.add(sizeof(OrdinaryDecodeIngress), 256, "ordinary decode ingress");
+            builder.add(ordinary_ingress_bytes(spec.ple_rows), 256, "ordinary decode ingress");
         ordinary.egress = builder.add(sizeof(OrdinaryDecodeEgress), 256, "ordinary decode egress");
         ordinary.logits = add_tensor(
             builder, DType::BF16,
@@ -103,6 +104,7 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     static_assert(std::is_standard_layout_v<OrdinaryDecodeEgress>);
 
     ingress                   = layout.ingress.bind(backing);
+    ingress_bytes             = ordinary_ingress_bytes(layout.ple_rows);
     egress                    = layout.egress.bind(backing);
     const auto count          = static_cast<std::int32_t>(batch_capacity);
     const auto ingress_tensor = [&](std::size_t offset, DType dtype) {
@@ -120,6 +122,11 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     sampling = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const unsigned char*>(ingress.data) +
         offsetof(OrdinaryDecodeIngress, sampling));
+    if (layout.ple_rows) {
+        ple_rows = Tensor(static_cast<unsigned char*>(ingress.data) +
+                              offsetof(OrdinaryDecodeIngress, ple_rows),
+                          DType::FP8_E4M3FN, {static_cast<std::int32_t>(kPleRowBytes), count});
+    }
     sampled_tokens = Tensor(static_cast<unsigned char*>(egress.data) +
                                 offsetof(OrdinaryDecodeEgress, sampled_tokens),
                             DType::I32, {count});

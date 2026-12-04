@@ -85,6 +85,24 @@ void gdn_norm_control(const Tensor& residual, const Tensor& norm, float epsilon,
     }
 }
 
+std::size_t gdn_control_workspace_bytes(const GdnConfig& config, std::int32_t input_rows,
+                                        std::int32_t first, std::int32_t last) {
+    return ops::gdn_gating_proj_workspace_capacity_bytes(
+        static_cast<std::int32_t>(config.linear_num_value_heads), input_rows, first, last);
+}
+
+void gdn_control(const Tensor& hidden, const GdnParameters& parameters, Tensor& g, Tensor& beta,
+                 WorkspaceArena& workspace, DeviceExecutionView execution) {
+    if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.control)) {
+        ops::gdn_gating_proj(hidden, pair->first, pair->second, parameters.a_log,
+                             parameters.dt_bias, workspace, g, beta, execution);
+    } else {
+        const auto& single = std::get<LinearParameters>(parameters.control);
+        ops::gdn_gating_proj(hidden, single.weight, parameters.a_log, parameters.dt_bias,
+                             workspace, g, beta, execution);
+    }
+}
+
 void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& parameters,
                              const GdnConfig& config, Tensor& conv_states,
                              const Tensor& valid_columns, const Tensor& initial_slots,

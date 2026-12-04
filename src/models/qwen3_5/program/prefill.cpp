@@ -3,6 +3,7 @@
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/execution/linear.h"
 #include "core/device.h"
+#include "models/qwen3_5/execution/hyper_connection.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scalar.h"
@@ -55,6 +56,7 @@ void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent) {
     card.set_sampling(sampling);
     card.set_linear_state_slots(state_source_slot, state_destination_slot);
+    card.set_qwen4_runtime(execution.qwen4);
     card.set_gdn_state_action(GdnStateAction::UpdateInPlace, nullptr);
     card.set_mtp_proposal_extent(mtp_proposal_extent);
     if (execution.proposal_head == ProposalHead::Full) {
@@ -149,15 +151,27 @@ void mtp_bridge_multimodal(PrefillContext& state, const PreparedPromptData& prom
 
 void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_t absolute_position,
                         std::int32_t purpose) {
-    if (hidden.dtype != DType::BF16 ||
-        hidden.ne[0] != dimension(state.execution.parameters.model.config().text.hidden_size) ||
+    const auto& text = state.execution.parameters.model.config().text;
+    if (hidden.dtype != DType::BF16 || hidden.ne[0] != dimension(text.carried_hidden_width()) ||
         hidden.ne[1] != 1 || hidden.ne[2] != 1 || hidden.ne[3] != 1 || hidden.data == nullptr) {
-        throw std::invalid_argument("sample_from_hidden requires BF16 [hidden,1]");
+        throw std::invalid_argument("sample_from_hidden requires BF16 [carried hidden,1]");
     }
     state.execution.work.reset();
     Tensor logits = state.execution.io.logits.slice(1, 0, 1);
-    project(hidden, state.execution.parameters.text.output_head, logits,
-                 state.execution.work, state.execution.device.stream);
+    if (text.hyper_connection) {
+        // The carried hidden is the pre-mixer stream state; the final stream mixer yields the
+        // output-head input.
+        auto scope = state.execution.work.scope();
+        Tensor mixed =
+            state.execution.work.alloc(DType::BF16, {dimension(text.hidden_size), 1});
+        gated_residual(text, *state.execution.parameters.text.final_residual, hidden, mixed,
+                       nullptr, state.execution.work, state.execution.device.stream);
+        project(mixed, state.execution.parameters.text.output_head, logits, state.execution.work,
+                state.execution.device.stream);
+    } else {
+        project(hidden, state.execution.parameters.text.output_head, logits,
+                state.execution.work, state.execution.device.stream);
+    }
     CUDA_CHECK(cudaMemcpyAsync(state.execution.io.pos.data, &absolute_position,
                                sizeof(absolute_position), cudaMemcpyHostToDevice,
                                state.execution.device.stream));
@@ -1007,7 +1021,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         execution::PrefillContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head},
+             proposal_head, qwen4_runtime.get()},
             text_kv_view(sequence),
             mtp_kv_view(sequence),
             decoder->text_kv,

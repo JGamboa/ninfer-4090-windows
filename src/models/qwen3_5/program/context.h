@@ -38,6 +38,8 @@ struct ExecutionCore {
     Tensor& prefill_hidden;
     std::uint32_t prefill_chunk;
     ProposalHead proposal_head;
+    // Qwen4 PLE windows/staging, QSA index planes and stream operand; null for every other model.
+    const Qwen4Runtime* qwen4 = nullptr;
 };
 
 struct PrefillContext {

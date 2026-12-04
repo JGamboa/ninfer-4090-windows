@@ -103,17 +103,68 @@ public:
         });
     }
 
-    BlockParameters block(const BlockWeights& w) const {
+    GatedResidualParameters gated_residual(const GatedResidualWeights& w) const {
+        GatedResidualParameters out{tensor(w.norm), linear(w.down), linear(w.up), std::nullopt};
+        if (w.inject) { out.inject = linear(*w.inject); }
+        return out;
+    }
+
+    PleParameters ple(const PleWeights& w, const PleLayerConfig& config) const {
+        PleParameters out;
+        out.config           = &config;
+        out.key_projection   = linear(w.key_projection);
+        out.value_projection = linear(w.value_projection);
+        out.key_norm         = tensor(w.key_norm);
+        out.query_norm       = tensor(w.query_norm);
+        out.conv_norm        = tensor(w.conv_norm);
+        out.convolution      = tensor(w.convolution);
+        out.table_scale      = tensor(w.table_scale);
+        for (const auto id : w.table) {
+            const auto& view  = model_.weight(id).view;
+            const auto region = contiguous_weight_region(view);
+            if (region.parent == nullptr || region.parent->data == nullptr) {
+                throw std::invalid_argument("PLE table shard has no host storage");
+            }
+            // Shards are equal-sized except the last, which may be shorter.
+            if (out.table.empty()) {
+                out.shard_rows = view.shape.at(0);
+                out.row_bytes  = static_cast<std::uint32_t>(view.shape.at(1));
+            } else if (view.shape.at(1) != out.row_bytes || view.shape.at(0) > out.shard_rows) {
+                throw std::invalid_argument("PLE table shards disagree in geometry");
+            }
+            out.table.push_back(reinterpret_cast<const std::uint8_t*>(region.parent->data) +
+                                region.begin);
+        }
+        if (out.table.empty()) { throw std::invalid_argument("PLE has no table shards"); }
+        return out;
+    }
+
+    BlockParameters block(const BlockWeights& w, std::uint32_t layer) const {
         BlockParameters out;
-        out.input_norm          = tensor(w.input_norm);
-        out.post_attention_norm = tensor(w.post_attention_norm);
-        out.ffn                 = ffn(w);
+        const auto& text = model_.config().text;
+        if (text.hyper_connection) {
+            HyperBlockParameters hyper;
+            hyper.mixer_residual = gated_residual(w.mixer_residual.value());
+            hyper.ffn_residual   = gated_residual(w.ffn_residual.value());
+            if (w.ple) { hyper.ple = ple(*w.ple, *text.ple_layer(layer)); }
+            out.hyper = std::move(hyper);
+        } else {
+            out.input_norm          = tensor(w.input_norm);
+            out.post_attention_norm = tensor(w.post_attention_norm);
+        }
+        out.ffn = ffn(w);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
             out.mixer = AttentionParameters{
                 ops::prepare_attn_input_proj_weights(model_.input(a->query), model_.input(a->key),
                                                      model_.input(a->gate), model_.input(a->value)),
                 tensor(a->query_norm), tensor(a->key_norm), linear(a->output)};
             auto& attention               = std::get<AttentionParameters>(out.mixer);
+            if (a->indexer) {
+                const auto& index = *a->indexer;
+                attention.indexer = IndexerParameters{linear(index.query), linear(index.key),
+                                                      tensor(index.query_norm),
+                                                      tensor(index.key_norm)};
+            }
             rotate(attention.projection);
             rotate(attention.output.weight);
             out.projection_prefetch       = prefetch(attention.projection, a->query);
@@ -302,11 +353,18 @@ Parameters::Parameters(const Model& source) : model(source) {
     prepare.rotate(text.token_embedding);
     text.output_head     = prepare.linear(w.text.output_head_use);
     prepare.rotate(text.output_head.weight);
-    text.final_norm      = prepare.tensor(w.text.final_norm);
+    if (w.text.final_residual) {
+        text.final_residual = with_context("text/final_residual", [&] {
+            return prepare.gated_residual(*w.text.final_residual);
+        });
+    } else {
+        text.final_norm = prepare.tensor(w.text.final_norm);
+    }
     text.layers.reserve(w.text.layers.size());
     for (std::size_t i = 0; i < w.text.layers.size(); ++i) {
-        text.layers.push_back(with_context("text/layers/" + std::to_string(i),
-                                           [&] { return prepare.block(w.text.layers[i]); }));
+        text.layers.push_back(with_context("text/layers/" + std::to_string(i), [&] {
+            return prepare.block(w.text.layers[i], static_cast<std::uint32_t>(i));
+        }));
     }
     if (w.mtp) {
         mtp = with_context("mtp", [&] { return prepare.mtp(*w.mtp); });

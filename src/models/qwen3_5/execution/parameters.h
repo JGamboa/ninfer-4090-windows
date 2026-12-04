@@ -31,10 +31,18 @@ struct DenseParameters {
 
 using FfnParameters = std::variant<DenseParameters, ops::SparseMoeWeights>;
 
+// Qwen4 QSA indexer of one full-attention layer: the [heads*Di,H] query and [Di,H] key projections
+// of the block input and their zero-centred Di norms.
+struct IndexerParameters {
+    LinearParameters query, key;
+    Tensor query_norm, key_norm;
+};
+
 struct AttentionParameters {
     ops::ProjectionWeights projection;
     Tensor query_norm, key_norm;
     LinearParameters output;
+    std::optional<IndexerParameters> indexer; // Qwen4 only
 };
 
 struct GdnParameters {
@@ -44,18 +52,47 @@ struct GdnParameters {
     LinearParameters output;
 };
 
+// Qwen4 gated residual (hyper-connection mixer) over S streams of width H. `norm` is the
+// zero-centred [S*H] grouped norm weight, `down` [R,S*H], `up` [S*H,R] and `inject` [S,S*H]
+// (absent on the final mixer).
+struct GatedResidualParameters {
+    Tensor norm;
+    LinearParameters down, up;
+    std::optional<LinearParameters> inject;
+};
+
+// Qwen4 per-layer n-gram embedding. `table` holds the host addresses of the FP8 row shards
+// (shard_rows rows of row_bytes bytes each, last shard possibly shorter); rows are gathered on
+// the host (ple_rows.h), never uploaded whole.
+struct PleParameters {
+    const PleLayerConfig* config = nullptr;
+    LinearParameters key_projection, value_projection;
+    Tensor key_norm, query_norm, conv_norm, convolution, table_scale;
+    std::vector<const std::uint8_t*> table;
+    std::uint64_t shard_rows = 0;
+    std::uint32_t row_bytes  = 0; // one head's row
+};
+
+struct HyperBlockParameters {
+    GatedResidualParameters mixer_residual, ffn_residual;
+    std::optional<PleParameters> ple;
+};
+
 struct BlockParameters {
+    // Qwen4 replaces both norms by the gated residuals in `hyper`; the tensors are then empty.
     Tensor input_norm, post_attention_norm;
     std::variant<AttentionParameters, GdnParameters> mixer;
     FfnParameters ffn;
     ops::SparseMoeHints projection_prefetch;
+    std::optional<HyperBlockParameters> hyper;
 };
 
 struct TextParameters {
     Weight token_embedding;
     LinearParameters output_head;
-    Tensor final_norm;
+    Tensor final_norm; // empty for Qwen4
     std::vector<BlockParameters> layers;
+    std::optional<GatedResidualParameters> final_residual; // Qwen4 only
 };
 
 // The MTP layer's Q/K/gate/V projection. `complete` is the whole projection of the decode
