@@ -207,6 +207,87 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
     }
 }
 
+void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
+                     const Tensor& valid_columns, const Tensor& rows, PagedKVBatchLayerView cache,
+                     cudaStream_t stream) {
+    constexpr const char* op = "kv_cache_append (rows)";
+    if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
+        throw std::invalid_argument(std::string(op) + ": k/v must be BF16");
+    }
+    if (positions.dtype != DType::I32 || rows.dtype != DType::I32 ||
+        (valid_columns.data != nullptr && valid_columns.dtype != DType::I32)) {
+        throw std::invalid_argument(std::string(op) + ": positions/rows/valid_columns must be I32");
+    }
+    const std::int32_t kv_heads = k.ne[1];
+    const std::int32_t width    = k.ne[2];
+    const std::int32_t batch    = k.ne[3];
+    if (kv_heads != 4 && kv_heads != 2) {
+        throw std::invalid_argument(std::string(op) + ": unsupported KV head geometry");
+    }
+    if (width < 1) { throw std::invalid_argument(std::string(op) + ": W must be positive"); }
+    if (batch < 1 || batch > 8) { throw std::invalid_argument(std::string(op) + ": B must be 1..8"); }
+    require_shape(k, kFullHeadDim, kv_heads, width, batch, op, "k");
+    require_shape(v, kFullHeadDim, kv_heads, width, batch, op, "v");
+    require_shape(positions, width, batch, 1, 1, op, "positions");
+    require_shape(rows, batch, 1, 1, 1, op, "rows");
+    require_contiguous_nonnull(k, op, "k");
+    require_contiguous_nonnull(v, op, "v");
+    require_contiguous_nonnull(positions, op, "positions");
+    require_contiguous_nonnull(rows, op, "rows");
+    if (valid_columns.data != nullptr) {
+        require_shape(valid_columns, batch, 1, 1, 1, op, "valid_columns");
+        require_contiguous_nonnull(valid_columns, op, "valid_columns");
+    }
+    if (cache.storage != KvCacheStorage::BFloat16 &&
+        cache.storage != KvCacheStorage::Fp8E4M3Row256) {
+        throw std::invalid_argument(std::string(op) + ": unsupported cache storage");
+    }
+    PagedKVStorageLayout layout{};
+    try {
+        layout = paged_kv_storage_layout(cache.storage, kFullHeadDim);
+    } catch (const std::invalid_argument&) {
+        throw std::invalid_argument(std::string(op) + ": invalid cache geometry or storage");
+    }
+    if (cache.num_kv_heads != kv_heads || cache.head_dim != kFullHeadDim) {
+        throw std::invalid_argument(std::string(op) + ": invalid cache geometry or storage");
+    }
+    const std::int32_t physical_pages = cache.k_pages.ne[3];
+    if (physical_pages <= 0 || cache.block_tables.ne[0] <= 0 || cache.block_tables.ne[1] <= 0 ||
+        cache.block_tables.ne[2] != 1 || cache.block_tables.ne[3] != 1 ||
+        cache.block_tables.dtype != DType::I32) {
+        throw std::invalid_argument(std::string(op) + ": invalid block tables");
+    }
+    if (cache.k_pages.dtype != layout.key.data_dtype ||
+        cache.v_pages.dtype != layout.value.data_dtype) {
+        throw std::invalid_argument(std::string(op) + ": invalid cache data dtype");
+    }
+    require_shape(cache.k_pages, layout.key.data_leading_extent, kPagedKVPageSize, kv_heads,
+                  physical_pages, op, "cache k pages");
+    require_shape(cache.v_pages, layout.value.data_leading_extent, kPagedKVPageSize, kv_heads,
+                  physical_pages, op, "cache v pages");
+    require_contiguous_nonnull(cache.k_pages, op, "cache k pages");
+    require_contiguous_nonnull(cache.v_pages, op, "cache v pages");
+    require_contiguous_nonnull(cache.block_tables, op, "cache block tables");
+    const auto validate_scale = [&](const Tensor& tensor, const PagedKVVectorLayout& vector,
+                                    const char* name) {
+        if (!vector.has_scale()) {
+            if (tensor.data != nullptr) {
+                throw std::invalid_argument(std::string(op) + ": unscaled cache must not have scales");
+            }
+            return;
+        }
+        if (tensor.dtype != vector.scale_dtype) {
+            throw std::invalid_argument(std::string(op) + ": invalid cache scale dtype");
+        }
+        require_shape(tensor, vector.scale_leading_extent, kPagedKVPageSize, kv_heads,
+                      physical_pages, op, name);
+        require_contiguous_nonnull(tensor, op, name);
+    };
+    validate_scale(cache.k_scale_pages, layout.key, "cache k scale pages");
+    validate_scale(cache.v_scale_pages, layout.value, "cache v scale pages");
+    detail::kv_cache_append_rows_launch(k, v, positions, valid_columns, rows, cache, stream);
+}
+
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, const Tensor& table_rows,
                             KVCacheAppendPrefixExecutionEnvelope envelope,

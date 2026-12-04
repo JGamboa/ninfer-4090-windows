@@ -445,6 +445,85 @@ __launch_bounds__(256) __global__ void kv_cache_append_full_i8_page_kernel(
     }
 }
 
+// Row-batched D256 append: k/v are [256,Hkv,W,B]; the column of sequence b at local index c is the
+// aggregate token c + W*b, whose position is positions[c + W*b] and whose block table is row
+// rows[b]. Columns c >= valid[b] (when valid != nullptr) write nothing.
+__device__ __forceinline__ bool kv_cache_append_rows_column(
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ valid,
+    const std::int32_t* __restrict__ rows, const std::int32_t* __restrict__ tables,
+    std::int32_t table_stride, std::int32_t width, std::int32_t token, std::int32_t& position,
+    const std::int32_t*& block_table) {
+    const std::int32_t b = token / width;
+    const std::int32_t c = token - b * width;
+    if (valid != nullptr && c >= valid[b]) { return false; }
+    position = positions[token];
+    if (position < 0) { return false; }
+    block_table = tables + static_cast<std::int64_t>(rows[b]) * table_stride;
+    return true;
+}
+
+template <typename Geometry>
+__global__ void kv_cache_append_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ valid,
+    const std::int32_t* __restrict__ rows, const std::int32_t* __restrict__ tables,
+    std::int32_t table_stride, __nv_bfloat16* __restrict__ cache_k, __half* __restrict__ cache_v,
+    std::int32_t width, std::int32_t tokens) {
+    constexpr int VecElems   = 8;
+    constexpr int VecPerHead = kKVCacheAppendFullHeadDim / VecElems;
+    const std::int64_t idx   = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= static_cast<std::int64_t>(tokens) * Geometry::KVHeads * VecPerHead) { return; }
+
+    const int vec     = static_cast<int>(idx % VecPerHead);
+    const int tmp     = static_cast<int>(idx / VecPerHead);
+    const int kv_head = tmp % Geometry::KVHeads;
+    const int token   = tmp / Geometry::KVHeads;
+    std::int32_t position = 0;
+    const std::int32_t* block_table = nullptr;
+    if (!kv_cache_append_rows_column(positions, valid, rows, tables, table_stride, width, token,
+                                     position, block_table)) {
+        return;
+    }
+    const int d = vec * VecElems;
+    const std::int64_t src_off =
+        static_cast<std::int64_t>(d) + static_cast<std::int64_t>(kKVCacheAppendFullHeadDim) *
+                                           (kv_head + Geometry::KVHeads * token);
+    const int4 k_value = load_vec<int4>(&k[src_off]);
+    const int4 v_value = bf16x8_bits_to_f16x8_bits(load_vec<int4>(&v[src_off]));
+    const std::int64_t cache_off =
+        paged_kv_element_offset<kKVCacheAppendFullHeadDim, Geometry::KVHeads>(
+            block_table, kv_head, position, d);
+    store_vec(&cache_k[cache_off], k_value);
+    store_vec(&cache_v[cache_off], v_value);
+}
+
+template <typename Geometry>
+__launch_bounds__(256) __global__ void kv_cache_append_rows_fp8_kernel(
+    const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ valid,
+    const std::int32_t* __restrict__ rows, const std::int32_t* __restrict__ tables,
+    std::int32_t table_stride, std::uint8_t* __restrict__ cache_k,
+    std::uint8_t* __restrict__ cache_v, __half* __restrict__ scale_k, __half* __restrict__ scale_v,
+    std::int32_t width, std::int32_t tokens) {
+    constexpr int Warps = 8;
+    const int warp      = static_cast<int>(threadIdx.x) >> 5;
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    const std::int64_t unit = static_cast<std::int64_t>(blockIdx.x) * Warps + warp;
+    if (unit >= static_cast<std::int64_t>(tokens) * Geometry::KVHeads) { return; }
+
+    const int kv_head = static_cast<int>(unit % Geometry::KVHeads);
+    const int token   = static_cast<int>(unit / Geometry::KVHeads);
+    std::int32_t position = 0;
+    const std::int32_t* block_table = nullptr;
+    if (!kv_cache_append_rows_column(positions, valid, rows, tables, table_stride, width, token,
+                                     position, block_table)) {
+        return;
+    }
+    const int physical_page = paged_kv_physical_page(block_table, position);
+    kv_cache_append_full_fp8_row<Geometry>(k, v, cache_k, cache_v, scale_k, scale_v, token, kv_head,
+                                           physical_page, position & kPagedKVPageMask, lane);
+}
+
 inline constexpr int kKVCacheAppendPrefixHeadDim = 128;
 inline constexpr int kKVCacheAppendPrefixHeads   = 8;
 inline constexpr int kKVCacheAppendPrefixPage    = 64;

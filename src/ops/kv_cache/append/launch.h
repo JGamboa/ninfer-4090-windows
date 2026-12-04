@@ -25,6 +25,11 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
                                   const Tensor& valid_columns, const Tensor& table_rows,
                                   PagedKVBatchLayerView cache, cudaStream_t stream);
 
+// Row-batched D256 append (BF16 or Fp8E4M3Row256); validated by the public wrapper.
+void kv_cache_append_rows_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
+                                 const Tensor& valid_columns, const Tensor& rows,
+                                 PagedKVBatchLayerView cache, cudaStream_t stream);
+
 struct KVCacheAppendPrefixPlan {
     std::int32_t tokens;
     std::int32_t min_count;

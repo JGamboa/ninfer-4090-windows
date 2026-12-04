@@ -238,6 +238,51 @@ void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor
     }
 }
 
+template <typename Geometry>
+void launch_rows(const Tensor& k, const Tensor& v, const Tensor& positions,
+                 const Tensor& valid_columns, const Tensor& rows, PagedKVBatchLayerView cache,
+                 cudaStream_t stream) {
+    const auto width  = static_cast<std::int32_t>(k.ne[2]);
+    const auto tokens = static_cast<std::int32_t>(k.ne[2] * k.ne[3]);
+    const auto* pos   = static_cast<const std::int32_t*>(positions.data);
+    const auto* valid = static_cast<const std::int32_t*>(valid_columns.data);
+    const auto* row   = static_cast<const std::int32_t*>(rows.data);
+    const auto* table = static_cast<const std::int32_t*>(cache.block_tables.data);
+    const auto stride = static_cast<std::int32_t>(cache.block_tables.ne[0]);
+    if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
+        constexpr int Warps    = kBlock / 32;
+        const std::int64_t units = static_cast<std::int64_t>(tokens) * Geometry::KVHeads;
+        const int grid = static_cast<int>(div_up(units, static_cast<std::int64_t>(Warps)));
+        kv_cache_append_rows_fp8_kernel<Geometry><<<grid, kBlock, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
+            pos, valid, row, table, stride, static_cast<std::uint8_t*>(cache.k_pages.data),
+            static_cast<std::uint8_t*>(cache.v_pages.data),
+            static_cast<__half*>(cache.k_scale_pages.data),
+            static_cast<__half*>(cache.v_scale_pages.data), width, tokens);
+    } else {
+        constexpr int Block      = 128;
+        constexpr int VecPerHead = kKVCacheAppendFullHeadDim / 8;
+        const std::int64_t elements =
+            static_cast<std::int64_t>(tokens) * Geometry::KVHeads * VecPerHead;
+        const int grid = static_cast<int>(div_up(elements, static_cast<std::int64_t>(Block)));
+        kv_cache_append_rows_bf16_kernel<Geometry><<<grid, Block, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
+            pos, valid, row, table, stride, static_cast<__nv_bfloat16*>(cache.k_pages.data),
+            static_cast<__half*>(cache.v_pages.data), width, tokens);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_cache_append_rows_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
+                                 const Tensor& valid_columns, const Tensor& rows,
+                                 PagedKVBatchLayerView cache, cudaStream_t stream) {
+    if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads) {
+        launch_rows<KVCacheAppendD256Kv4>(k, v, positions, valid_columns, rows, cache, stream);
+        return;
+    }
+    launch_rows<KVCacheAppendD256Kv2>(k, v, positions, valid_columns, rows, cache, stream);
+}
+
 KVCacheAppendPrefixPlan
 kv_cache_append_prefix_resolve_plan(std::int32_t tokens,
                                     KVCacheAppendPrefixExecutionEnvelope envelope) {

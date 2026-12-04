@@ -1364,6 +1364,263 @@ int cyclic_variable_prefix_tests() {
     return failures;
 }
 
+// Row-batched D256 append [256,Hkv,W,B] with per-sequence block-table rows. The oracle writes each
+// live column's encoded row (BF16: K bits, V FP16_RNE; FP8: Hadamard-rotated row-scaled K,
+// row-scaled V) into a pattern-prefilled cache, so every unaddressed byte (tail columns, other
+// rows, other pages) is checked to be unchanged.
+enum class RowsPositions { Sequential, Scattered };
+
+int rows_append_case(KvCacheStorage storage, int kv_heads, int batch, int width, bool masked,
+                     RowsPositions mode) {
+    const bool fp8               = storage == KvCacheStorage::Fp8E4M3Row256;
+    const TestCacheLayout layout = test_cache_layout(storage);
+    const int logical_pages      = 5;
+    const int table_rows         = batch + 2;
+    const int physical_pages     = table_rows * logical_pages + 3;
+    const int tokens             = width * batch;
+
+    // Non-contiguous, shuffled physical pages; table row of sequence b is a reversed row.
+    std::vector<std::int32_t> tables(static_cast<std::size_t>(logical_pages) * table_rows);
+    {
+        std::vector<std::int32_t> perm(static_cast<std::size_t>(physical_pages));
+        for (int i = 0; i < physical_pages; ++i) perm[static_cast<std::size_t>(i)] = i;
+        std::uint32_t state = 0x9e3779b9u + static_cast<std::uint32_t>(batch * 131 + width);
+        for (int i = physical_pages - 1; i > 0; --i) {
+            state = state * 1664525u + 1013904223u;
+            std::swap(perm[static_cast<std::size_t>(i)],
+                      perm[static_cast<std::size_t>(state % static_cast<std::uint32_t>(i + 1))]);
+        }
+        for (std::size_t i = 0; i < tables.size(); ++i) tables[i] = perm[i];
+    }
+    std::vector<std::int32_t> rows(static_cast<std::size_t>(batch));
+    for (int b = 0; b < batch; ++b) rows[static_cast<std::size_t>(b)] = table_rows - 1 - b;
+
+    std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
+    std::vector<std::int32_t> positions(static_cast<std::size_t>(tokens));
+    for (int b = 0; b < batch; ++b) {
+        // Live prefix: cycles through 0 (empty row), partial, and full widths.
+        const int live = !masked ? width : (b % 4 == 0 ? width : b % 4 == 1 ? 0 : (width + 1) / 2);
+        valid[static_cast<std::size_t>(b)] = live;
+        // Sequences start just before a page boundary so the window crosses one (or several).
+        const int base = kPage * (1 + b % 3) - 1 - (b % 2) * (width / 2);
+        for (int c = 0; c < width; ++c) {
+            int position = base + c;
+            if (mode == RowsPositions::Scattered) {
+                // Distinct non-monotonic positions inside the 5-page table row.
+                position = (base + 37 * c + 11 * c * c) % (logical_pages * kPage);
+            }
+            // Tail columns carry arbitrary (in-range) positions: they must write nothing.
+            if (masked && c >= live) position = (c * 29 + b * 7 + 3) % (logical_pages * kPage);
+            positions[static_cast<std::size_t>(c + width * b)] = position;
+        }
+    }
+    if (mode == RowsPositions::Scattered) {
+        // Scattered positions must be unique per sequence so the oracle has one writer per row.
+        for (int b = 0; b < batch; ++b) {
+            std::vector<bool> seen(static_cast<std::size_t>(logical_pages) * kPage, false);
+            for (int c = 0; c < valid[static_cast<std::size_t>(b)]; ++c) {
+                int p = positions[static_cast<std::size_t>(c + width * b)];
+                while (seen[static_cast<std::size_t>(p)]) p = (p + 1) % (logical_pages * kPage);
+                seen[static_cast<std::size_t>(p)]                  = true;
+                positions[static_cast<std::size_t>(c + width * b)] = p;
+            }
+        }
+    }
+
+    const std::size_t input_count = static_cast<std::size_t>(kFullHeadDim) * kv_heads * tokens;
+    const auto plane_count        = [=](int leading_extent) {
+        return static_cast<std::size_t>(leading_extent) * kPage * kv_heads * physical_pages;
+    };
+    const std::size_t k_code_count  = plane_count(layout.key.code_extent);
+    const std::size_t v_code_count  = plane_count(layout.value.code_extent);
+    const std::size_t k_scale_count = plane_count(layout.key.scale_extent);
+    const std::size_t v_scale_count = plane_count(layout.value.scale_extent);
+
+    std::vector<float> host_k(input_count);
+    std::vector<float> host_v(input_count);
+    fill_uniform(host_k, 0x2468au + static_cast<std::uint32_t>(batch * 17 + width), -3.0f, 3.0f);
+    fill_uniform(host_v, 0x1357bu + static_cast<std::uint32_t>(batch * 19 + width), -1.5f, 1.5f);
+    round_to_bf16(host_k);
+    round_to_bf16(host_v);
+    // An all-zero K/V row (FP8 scale 0) and a large-magnitude row (scale clamp/saturation).
+    for (int d = 0; d < kFullHeadDim; ++d) {
+        host_k[full_input_index(d, 0, 0, kv_heads)] = 0.0f;
+        host_v[full_input_index(d, 0, 0, kv_heads)] = 0.0f;
+    }
+    host_k[full_input_index(5, kv_heads - 1, width - 1, kv_heads)] = 300.0f;
+    host_v[full_input_index(9, kv_heads - 1, width - 1, kv_heads)] = 448.0f;
+    std::vector<std::uint16_t> input_k(input_count);
+    std::vector<std::uint16_t> input_v(input_count);
+    for (std::size_t i = 0; i < input_count; ++i) {
+        input_k[i] = f32_to_bf16(host_k[i]);
+        input_v[i] = f32_to_bf16(host_v[i]);
+    }
+
+    DeviceBuffer d_k         = to_device(input_k);
+    DeviceBuffer d_v         = to_device(input_v);
+    DeviceBuffer d_positions = to_device(positions);
+    DeviceBuffer d_rows      = to_device(rows);
+    DeviceBuffer d_valid     = to_device(valid);
+    DeviceBuffer d_tables    = to_device(tables);
+    Tensor k(d_k.p, DType::BF16, {kFullHeadDim, kv_heads, width, batch});
+    Tensor v(d_v.p, DType::BF16, {kFullHeadDim, kv_heads, width, batch});
+    Tensor position_tensor(d_positions.p, DType::I32, {width, batch});
+    Tensor rows_tensor(d_rows.p, DType::I32, {batch});
+    Tensor valid_tensor(d_valid.p, DType::I32, {batch});
+
+    GuardedDeviceBuffer cache_k(k_code_count * dtype_size(layout.key.code_dtype));
+    GuardedDeviceBuffer cache_v(v_code_count * dtype_size(layout.value.code_dtype));
+    GuardedDeviceBuffer scale_k(
+        layout.key.scale_extent == 0 ? 1 : k_scale_count * dtype_size(layout.key.scale_dtype));
+    GuardedDeviceBuffer scale_v(
+        layout.value.scale_extent == 0 ? 1 : v_scale_count * dtype_size(layout.value.scale_dtype));
+    PagedKVBatchLayerView cache{
+        .k_pages      = Tensor(cache_k.data(), layout.key.code_dtype,
+                               {layout.key.code_extent, kPage, kv_heads, physical_pages}),
+        .v_pages      = Tensor(cache_v.data(), layout.value.code_dtype,
+                               {layout.value.code_extent, kPage, kv_heads, physical_pages}),
+        .block_tables = Tensor(d_tables.p, DType::I32, {logical_pages, table_rows}),
+        .head_dim     = kFullHeadDim,
+        .num_kv_heads = kv_heads,
+        .storage      = storage,
+    };
+
+    const std::string label = std::string("kv_cache_append rows ") +
+                              (fp8 ? "fp8" : "bf16") + " Hkv=" + std::to_string(kv_heads) +
+                              " B=" + std::to_string(batch) + " W=" + std::to_string(width) +
+                              (masked ? " masked" : " dense") +
+                              (mode == RowsPositions::Scattered ? " scattered" : " sequential");
+    const auto live_columns = [&](auto&& body) {
+        for (int b = 0; b < batch; ++b) {
+            for (int c = 0; c < valid[static_cast<std::size_t>(b)]; ++c) {
+                const int token    = c + width * b;
+                const int position = positions[static_cast<std::size_t>(token)];
+                const int page =
+                    tables[static_cast<std::size_t>(position / kPage + logical_pages * rows[b])];
+                body(token, position, page);
+            }
+        }
+    };
+
+    int failures = 0;
+    if (!fp8) {
+        auto expected_k = patterned_bits(k_code_count, 0xabcdef01u);
+        auto expected_v = patterned_bits(v_code_count, 0x10fedcbau);
+        cache_k.copy_from_host(expected_k.data(), expected_k.size() * sizeof(std::uint16_t));
+        cache_v.copy_from_host(expected_v.data(), expected_v.size() * sizeof(std::uint16_t));
+        live_columns([&](int token, int position, int page) {
+            for (int head = 0; head < kv_heads; ++head) {
+                for (int d = 0; d < kFullHeadDim; ++d) {
+                    const auto source = full_input_index(d, head, token, kv_heads);
+                    const auto target =
+                        full_cache_index(kFullHeadDim, d, head, position, page, kv_heads);
+                    expected_k[target] = input_k[source];
+                    expected_v[target] = bf16_bits_to_f16_bits(input_v[source]);
+                }
+            }
+        });
+        ops::kv_cache_append(k, v, position_tensor, masked ? valid_tensor : Tensor{}, rows_tensor,
+                             cache, nullptr);
+        cuda_synchronize();
+        failures += verify_exact((label + " k").c_str(),
+                                 from_device<std::uint16_t>(cache_k.data(), k_code_count),
+                                 expected_k);
+        failures += verify_exact((label + " v").c_str(),
+                                 from_device<std::uint16_t>(cache_v.data(), v_code_count),
+                                 expected_v);
+    } else {
+        std::vector<std::uint8_t> expected_k(k_code_count, 0x55U);
+        std::vector<std::uint8_t> expected_v(v_code_count, 0xaaU);
+        auto expected_scale_k = patterned_bits(k_scale_count, 0x01234567u);
+        auto expected_scale_v = patterned_bits(v_scale_count, 0x89abcdefu);
+        cache_k.copy_from_host(expected_k.data(), expected_k.size());
+        cache_v.copy_from_host(expected_v.data(), expected_v.size());
+        scale_k.copy_from_host(expected_scale_k.data(),
+                               expected_scale_k.size() * sizeof(std::uint16_t));
+        scale_v.copy_from_host(expected_scale_v.data(),
+                               expected_scale_v.size() * sizeof(std::uint16_t));
+        cache.k_scale_pages =
+            Tensor(scale_k.data(), DType::FP16, {kFullFp8Groups, kPage, kv_heads, physical_pages});
+        cache.v_scale_pages =
+            Tensor(scale_v.data(), DType::FP16, {kFullFp8Groups, kPage, kv_heads, physical_pages});
+        live_columns([&](int token, int position, int page) {
+            for (int head = 0; head < kv_heads; ++head) {
+                std::array<float, kFullHeadDim> k_row{};
+                std::array<float, kFullHeadDim> v_row{};
+                for (int d = 0; d < kFullHeadDim; ++d) {
+                    const auto source                  = full_input_index(d, head, token, kv_heads);
+                    k_row[static_cast<std::size_t>(d)] = host_k[source];
+                    v_row[static_cast<std::size_t>(d)] = host_v[source];
+                }
+                normalized_hadamard_d256_host(k_row);
+                encode_full_fp8_row(k_row, expected_k, head, position, page, kv_heads,
+                                    expected_scale_k);
+                encode_full_fp8_row(v_row, expected_v, head, position, page, kv_heads,
+                                    expected_scale_v);
+            }
+        });
+        ops::kv_cache_append(k, v, position_tensor, masked ? valid_tensor : Tensor{}, rows_tensor,
+                             cache, nullptr);
+        cuda_synchronize();
+        failures += verify_exact((label + " k codes").c_str(),
+                                 from_device<std::uint8_t>(cache_k.data(), k_code_count),
+                                 expected_k);
+        failures += verify_exact((label + " v codes").c_str(),
+                                 from_device<std::uint8_t>(cache_v.data(), v_code_count),
+                                 expected_v);
+        failures += verify_exact((label + " k scales").c_str(),
+                                 from_device<std::uint16_t>(scale_k.data(), k_scale_count),
+                                 expected_scale_k);
+        failures += verify_exact((label + " v scales").c_str(),
+                                 from_device<std::uint16_t>(scale_v.data(), v_scale_count),
+                                 expected_scale_v);
+        failures += scale_k.verify_guards((label + " k scale guards").c_str());
+        failures += scale_v.verify_guards((label + " v scale guards").c_str());
+    }
+    failures += cache_k.verify_guards((label + " k guards").c_str());
+    failures += cache_v.verify_guards((label + " v guards").c_str());
+    return failures;
+}
+
+int rows_append_tests() {
+    int failures = 0;
+    for (const KvCacheStorage storage : {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4M3Row256}) {
+        for (const int kv_heads : {2, 4}) {
+            for (const int batch : {1, 3, 8}) {
+                for (const int width : {1, 2, 5, 16}) {
+                    failures += rows_append_case(storage, kv_heads, batch, width, false,
+                                                 RowsPositions::Sequential);
+                    failures += rows_append_case(storage, kv_heads, batch, width, true,
+                                                 RowsPositions::Sequential);
+                }
+            }
+        }
+        failures += rows_append_case(storage, 2, 8, 1, true, RowsPositions::Sequential);
+        failures += rows_append_case(storage, 2, 4, 16, true, RowsPositions::Scattered);
+        failures += rows_append_case(storage, 2, 2, 70, false, RowsPositions::Sequential);
+        failures += rows_append_case(storage, 2, 2, 70, true, RowsPositions::Scattered);
+    }
+    // Contract errors: unsupported storage, bad batch and bad shapes throw before launching.
+    {
+        GuardedDeviceBuffer buf(1 << 12);
+        Tensor k(buf.data(), DType::BF16, {kFullHeadDim, 2, 1, 9});
+        Tensor v = k;
+        Tensor p(buf.data(), DType::I32, {1, 9});
+        Tensor r(buf.data(), DType::I32, {9});
+        PagedKVBatchLayerView cache{};
+        cache.storage = KvCacheStorage::BFloat16;
+        bool threw    = false;
+        try {
+            ops::kv_cache_append(k, v, p, Tensor{}, r, cache, nullptr);
+        } catch (const std::invalid_argument&) { threw = true; }
+        if (!threw) {
+            std::cerr << "kv_cache_append rows: B=9 must be rejected\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 
 } // namespace
 
@@ -1436,6 +1693,7 @@ int main(int argc, char** argv) {
     failures += cyclic_decode_batch_case(kDFlashWindow);
     failures += cyclic_decode_batch_case(kDFlash2Window);
     failures += cyclic_variable_prefix_tests();
+    failures += rows_append_tests();
 
     if (failures != 0) {
         std::cerr << "kv_cache_append failures=" << failures << '\n';

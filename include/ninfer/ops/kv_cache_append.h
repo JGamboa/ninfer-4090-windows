@@ -65,6 +65,28 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      PagedKVLayerView cache, cudaStream_t stream);
 
 /**
+ * Append K/V for B independent sequences (W columns each) to batched paged D256 storage.
+ *
+ * k/v are contiguous BF16 [256,Hkv,W,B] with Hkv in {2,4}, positions is contiguous device I32
+ * [W,B], rows is contiguous device I32 [B] selecting each sequence's row of cache.block_tables
+ * (I32 [logical_pages, table_rows]), and valid_columns is either contiguous device I32 [B] or an
+ * empty Tensor meaning all W columns are live. B is 1..8 and W is positive. The cache storage is
+ * BF16 (K bit-for-bit, V as FP16_RNE(BF16)) or Fp8E4M3Row256 (K normalized-Hadamard rotated, then
+ * row-scaled FP8; V row-scaled FP8 unrotated), with exactly the per-row encodings of the
+ * single-sequence overload; other storages throw. Column c of sequence b is live when
+ * c < valid_columns[b] (always when dense); its K/V row is written at logical position
+ * positions[c,b] through table row rows[b], so positions need not be sequential and may cross
+ * page boundaries. Tail columns and negative positions write nothing.
+ *
+ * The caller guarantees materialized table entries for every live position and pairwise
+ * non-aliasing of inputs and cache storage. Every addressed code/value and scale is overwritten
+ * and no other cache row is touched. The Op owns no frontier or commit authority.
+ */
+void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
+                     const Tensor& valid_columns, const Tensor& rows, PagedKVBatchLayerView cache,
+                     cudaStream_t stream);
+
+/**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.
  *
  * k/v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and counts and
