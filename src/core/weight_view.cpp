@@ -34,18 +34,22 @@ std::int32_t dimension(std::uint64_t n) {
 
 std::uint64_t word_bytes(QType format) {
     switch (format) {
+    case QType::FP8_E4M3FN:
+        return 1;
     case QType::BF16:
         return 2;
     case QType::FP32:
     case QType::INT32:
         return 4;
     default:
-        throw std::invalid_argument("direct weight requires BF16, FP32 or INT32");
+        throw std::invalid_argument("direct weight requires FP8_E4M3FN, BF16, FP32 or INT32");
     }
 }
 
 DType direct_dtype(QType format) {
     switch (format) {
+    case QType::FP8_E4M3FN:
+        return DType::FP8_E4M3FN;
     case QType::BF16:
         return DType::BF16;
     case QType::FP32:

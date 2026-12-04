@@ -25,6 +25,8 @@ from tools.artifact.schema import TensorSpec
 from tools.artifact.tensor_output import TensorOutput
 
 from .quantization.fp8_row import quantize_bf16_rows
+from .quantization import fp8_tensor
+from .quantization.fp8_tensor import SharedScale, quantize_fp8_scaled
 from .quantization.groupwise import quantize_matrix
 from .sources.logical import EncodedRows, LogicalSource
 
@@ -145,7 +147,12 @@ class PrepareRequest:
 
 
 Method = Callable[[PrepareRequest], PreparedMethod]
-_DIRECT_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32, "int32": torch.int32}
+_DIRECT_DTYPES = {
+    "bf16": torch.bfloat16,
+    "fp32": torch.float32,
+    "int32": torch.int32,
+    "fp8_e4m3fn": torch.float8_e4m3fn,
+}
 
 
 def _preflight(request: PrepareRequest, *, values: bool = True) -> None:
@@ -167,7 +174,10 @@ def _preflight(request: PrepareRequest, *, values: bool = True) -> None:
 
 
 def cast_direct(request: PrepareRequest) -> PreparedMethod:
-    """Convert values at the explicit target BF16/FP32/INT32 boundary."""
+    """Convert values at the explicit target BF16/FP32/INT32 boundary.
+
+    A raw ``fp8_e4m3fn`` target accepts only values that are already E4M3FN words (a source
+    that carries its own multiplier separately); BF16 values need `fp8_shared_scale_words`."""
     if not isinstance(get_format(request.target.format), DirectFormat):
         raise ValueError("cast_direct requires a direct target format")
     _preflight(request)
@@ -180,6 +190,11 @@ def cast_direct(request: PrepareRequest) -> PreparedMethod:
     def produce(output):
         for begin in range(0, elements, chunk):
             values = request.values(begin, min(elements, begin + chunk))
+            if dtype == torch.float8_e4m3fn and values.dtype != dtype:
+                raise TypeError(
+                    "raw fp8_e4m3fn needs E4M3FN source words; scale BF16 values with "
+                    "fp8_shared_scale_words"
+                )
             if dtype == torch.int32 and (
                 bool((values < -(1 << 31)).any())
                 or bool((values > (1 << 31) - 1).any())
@@ -238,6 +253,49 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
             output.write_codes(begin, encoded.codes, encoded.scales)
 
     return request.job(produce=produce)
+
+
+def fp8_shared_scale_words(shared: SharedScale) -> Method:
+    """Raw ``fp8_e4m3fn`` words of BF16/FP32 values divided by the group's shared BF16 scale.
+
+    The scale is the group max-abs over every source of ``shared`` divided by 448, rounded up
+    to BF16; the first job to run streams all sources once to find it. Pair with
+    `fp8_shared_scale_value`, which stores the scale itself."""
+
+    def fp8_shared_scale(request: PrepareRequest) -> PreparedMethod:
+        if request.target.format != "fp8_e4m3fn":
+            raise ValueError("fp8_shared_scale requires the raw fp8_e4m3fn target")
+        _preflight(request)
+        elements = prod(request.target.shape)
+        width = request.target.shape[-1] if len(request.target.shape) > 1 else 1
+        chunk = max(request.rows_per_chunk * width, fp8_tensor.CHUNK_ELEMENTS)
+
+        def produce(output):
+            scale = shared.value(request.device)
+            for begin in range(0, elements, chunk):
+                values = request.values(begin, min(elements, begin + chunk))
+                output.write_values(
+                    begin, quantize_fp8_scaled(values, scale, request.device)
+                )
+
+        return request.job(produce=produce)
+
+    return fp8_shared_scale
+
+
+def fp8_shared_scale_value(shared: SharedScale) -> Method:
+    """The shared scale of `fp8_shared_scale_words` as one BF16 value."""
+
+    def fp8_shared_scale_value_method(request: PrepareRequest) -> PreparedMethod:
+        if request.target.format != "bf16" or request.target.shape != (1,):
+            raise ValueError("the shared FP8 scale is one BF16 value")
+
+        def produce(output):
+            output.write_values(0, shared.value(request.device))
+
+        return request.job(produce=produce)
+
+    return fp8_shared_scale_value_method
 
 
 def import_encoded(request: PrepareRequest) -> PreparedMethod:

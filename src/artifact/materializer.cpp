@@ -1,3 +1,5 @@
+// Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/materializer.cpp.
+// Changes: mapped_parent and the mapped placement loop only.
 #include "artifact/materializer.h"
 
 #include "artifact/framing.h"
@@ -114,6 +116,13 @@ const WeightParent& MaterializedArtifact::host_parent(ObjectHandle handle) const
     return *objects_[handle.index].host;
 }
 
+const WeightParent& MaterializedArtifact::mapped_parent(ObjectHandle handle) const {
+    if (handle.index >= objects_.size() || !objects_[handle.index].mapped) {
+        throw ArtifactError("object has no mapped weight backing");
+    }
+    return *objects_[handle.index].mapped;
+}
+
 std::span<const std::byte> MaterializedArtifact::host_bytes(ObjectHandle handle) const {
     if (handle.index >= objects_.size() || objects_[handle.index].host_data.empty()) {
         throw ArtifactError("object has no retained Host bytes");
@@ -175,6 +184,14 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 read_divisor(reader, placement.object, geometry, storage.host_data, out.stats_);
             storage.host = WeightParent{geometry, storage.host_data.data(), divisor};
         }
+    }
+    for (const auto handle : plan.mapped_objects) {
+        auto& storage = out.objects_.at(handle.index);
+        if (storage.mapped) { throw ArtifactError("duplicate mapped placement"); }
+        storage.mapping = reader.map_object(handle);
+        storage.mapped  = WeightParent{reader.geometry(handle), storage.mapping.data(), 0.0F};
+        out.stats_.mapped_bytes =
+            checked_add(out.stats_.mapped_bytes, storage.mapping.bytes(), "mapped bytes");
     }
     std::vector<CopyRange> ranges;
     for (const auto& placement : plan.device_objects) {

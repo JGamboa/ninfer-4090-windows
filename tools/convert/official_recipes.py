@@ -14,6 +14,7 @@ from .sources.ninfer_artifact import NInferArtifactStore
 from .sources.mmproj import MmprojCheckpoint
 from .sources.prism_checkpoint import PrismCheckpoint
 from .sources.prism_gguf import text_layer_count
+from .qwen4 import RUNTIME_ARCHITECTURE, quantize_ple_tables
 
 Q4 = "q4_g64_fp16"
 Q5 = "q5_g64_fp16"
@@ -236,6 +237,57 @@ def qwen3_6_35b_a3b(model, recipe, sources):
         else:
             format = Q8
         _assign(recipe, name, format)
+
+
+# Qwen4 parameters that stay BF16: the hyper-connection mixers, the QSA indexer projections (their
+# scores select tokens), the PLE projections, and the router/gate/GDN-gate projections that the
+# Qwen3.6 MoE recipe also leaves unquantized.
+_QWEN4_BF16 = (
+    "/gdn/a_projection",
+    "/gdn/b_projection",
+    "/moe/router",
+    "/moe/shared_score",
+    "/attention/index_query",
+    "/attention/index_key",
+)
+
+
+def _qwen4_format(name):
+    """Format of a Qwen4 text/MTP projection, or None to keep it BF16."""
+    if name.endswith(_QWEN4_BF16) or "_residual/" in name or "/ple/" in name:
+        return None
+    if "/moe/experts/" in name:
+        if not name.endswith("/down"):
+            return Q4
+        layer = int(name.split("/")[2]) if name.startswith("text/") else -1
+        return Q6 if layer in (34, 38, 39) else Q5
+    return Q8
+
+
+def qwen4_35b_a3b(model, recipe, sources):
+    """Qwen4-35B-A3B: the Qwen3.6-35B-A3B groupwise mix on the Qwen4 parameters.
+
+    Routed experts Q4 (down Q5, Q6 in layers 34, 38 and 39), embedding Q8, output head Q6, every
+    other projection Q8; hyper-connection mixers, QSA indexer, PLE projections, routers, norms
+    and convolutions BF16. The MTP layer, when selected, takes the same assignments, with Q8
+    fusion projections. The PLE table is FP8 with one BF16 scale per layer (`quantize_ple_tables`).
+    """
+    if model.config.get("architectures") != [RUNTIME_ARCHITECTURE]:
+        raise ValueError("this official recipe requires Qwen4 mathematics")
+    _optional(model, recipe)
+    _assign(recipe, "text/token_embedding", Q8)
+    _assign(recipe, "text/output_head", Q6)
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or not name.startswith(("text/layers/", "mtp/")):
+            continue
+        format = _qwen4_format(name)
+        if format is None:
+            recipe.assign(name, format="bf16", method=cast_direct)
+        else:
+            _assign(recipe, name, format)
+    quantize_ple_tables(
+        model, recipe, progress=lambda message: print(message, flush=True)
+    )
 
 
 def qwen3_6_27b_nvfp4(model, recipe, sources):
@@ -522,6 +574,7 @@ RECIPES = {
     "qwen3_8_27b_a8_mtp_q4q5": qwen3_8_27b_a8_mtp_q4q5,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
+    "qwen4_35b_a3b": qwen4_35b_a3b,
     "bonsai2_27b": bonsai2_27b,
     **{f"bonsai2_27b_mtp_{layer}": _bonsai2_27b_mtp(layer) for layer in BONSAI_MTP_LAYER_FORMATS},
 }

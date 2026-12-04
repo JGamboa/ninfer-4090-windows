@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
+from . import qwen4
 from .qwen3_5 import build_model
 from .recipe import Recipe
 from .sources.ninfer_artifact import NInferArtifactStore
@@ -163,7 +164,8 @@ def main(argv=None):
         companions = {
             key: sources[key] for key in ("dflash", "dflash2") if key in components
         }
-        model = build_model(
+        build = qwen4.build_model if qwen4.is_qwen4(base) else build_model
+        model = build(
             base,
             components=components,
             companions=companions,

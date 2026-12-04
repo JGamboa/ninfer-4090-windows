@@ -1,3 +1,5 @@
+// Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/reader.cpp.
+// Changes: map_object only.
 #include "artifact/reader.h"
 
 #include "artifact/file_io.h"
@@ -167,6 +169,16 @@ std::vector<std::byte> Reader::read_object(ObjectHandle handle) const {
     validate_object(handle);
     const auto& object = directory().object(handle);
     return read_range(object_offset(object), object_bytes(object));
+}
+
+MappedRegion Reader::map_object(ObjectHandle handle) const {
+    validate_object(handle);
+    const auto& object = impl_->directory.tensor(handle);
+    const auto parts   = segments(object.offset, object.bytes);
+    if (parts.size() != 1) {
+        throw ArtifactError(object.id + ": a mapped object must lie within one container file");
+    }
+    return impl_->file(parts.front().file_index).map(parts.front().file_offset, object.bytes);
 }
 
 std::size_t Reader::read_direct(std::size_t file_index, std::uint64_t file_offset,

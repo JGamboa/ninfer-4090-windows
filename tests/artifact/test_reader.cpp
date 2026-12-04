@@ -24,6 +24,17 @@ void file_set_and_bindings() {
                 std::equal(bytes.begin(), bytes.end(), fixture.payload.begin() + 256),
             "cross-file parent bytes changed");
     require(reader.read_range(1344, 0).empty(), "empty terminal range failed");
+    {
+        // A mapped object is the file bytes themselves; read_object is the independent oracle.
+        const auto handle = reader.find("divisors");
+        const auto expected = reader.read_object(handle);
+        const auto region   = reader.map_object(handle);
+        require(region.bytes() == expected.size() && region.data() != nullptr &&
+                    std::equal(expected.begin(), expected.end(), region.data()),
+                "mapped object bytes differ from the file bytes");
+        rejects([&] { (void)reader.map_object(reader.find("q5")); },
+                "an object spanning two files was mapped");
+    }
     rejects([&] { (void)reader.read_range(1344, 1); }, "out-of-range read accepted");
     rejects([&] { (void)reader.geometry(reader.find("unused")); },
             "unknown selected encoding accepted");

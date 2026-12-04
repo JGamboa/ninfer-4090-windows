@@ -1,5 +1,8 @@
+// Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/materializer.h.
+// Changes: mapped_objects, mapped_bytes, mapped_parent and the mapping storage.
 #pragma once
 
+#include "artifact/file_io.h"
 #include "artifact/schema.h"
 #include "core/arena.h"
 #include "core/device.h"
@@ -35,6 +38,7 @@ struct MaterializationPlan {
     std::uint64_t owned_value_bytes     = 0;
     std::vector<DevicePlacement> device_objects;
     std::vector<HostPlacement> host_objects;
+    std::vector<ObjectHandle> mapped_objects;
 };
 
 struct MaterializationStats {
@@ -43,6 +47,7 @@ struct MaterializationStats {
     std::uint64_t h2d_bytes  = 0;
     std::uint64_t device_capacity_bytes = 0;
     std::uint64_t retained_host_bytes   = 0;
+    std::uint64_t mapped_bytes          = 0;
     std::uint64_t owned_value_bytes     = 0;
     std::uint64_t peak_staging_bytes    = 0;
     std::size_t device_object_count     = 0;
@@ -61,6 +66,7 @@ public:
 
     [[nodiscard]] const WeightParent& device_parent(ObjectHandle handle) const;
     [[nodiscard]] const WeightParent& host_parent(ObjectHandle handle) const;
+    [[nodiscard]] const WeightParent& mapped_parent(ObjectHandle handle) const;
     [[nodiscard]] std::span<const std::byte> host_bytes(ObjectHandle handle) const;
     [[nodiscard]] bool has_device(ObjectHandle handle) const noexcept;
 
@@ -74,6 +80,8 @@ private:
         std::optional<WeightParent> device;
         std::optional<WeightParent> host;
         std::vector<std::byte> host_data;
+        std::optional<WeightParent> mapped;
+        MappedRegion mapping;
     };
 
     std::unique_ptr<DeviceArena> arena_;

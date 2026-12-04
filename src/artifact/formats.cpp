@@ -1,3 +1,5 @@
+// Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/formats.cpp.
+// Changes: the fp8_e4m3fn spelling only (no NVFP4 bank layout; the T5 entries are kept).
 #include "artifact/formats.h"
 
 #include "artifact/schema.h"
@@ -18,6 +20,7 @@ constexpr std::array kFormats = {
     std::pair{QType::NVFP4, std::string_view{"nvfp4"}},
     std::pair{QType::FP8_E4M3FN_ROW_BF16, std::string_view{"fp8_e4m3fn_row_bf16"}},
     std::pair{QType::T5_G128_FP16, std::string_view{"t5_g128_fp16"}},
+    std::pair{QType::FP8_E4M3FN, std::string_view{"fp8_e4m3fn"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 import json
 from pathlib import Path
@@ -22,6 +23,28 @@ def _json_default(value):
     if isinstance(value, Path):
         return str(value)
     raise TypeError(f"conversion report cannot serialize {type(value).__name__}")
+
+
+def _check_mapped(model: Model, bindings: dict, writer: ArtifactWriter) -> None:
+    """A mapped parameter's objects must not cross a container-file boundary."""
+    prefixes = [0]
+    for file in writer.directory.files:
+        prefixes.append(prefixes[-1] + file.payload_bytes)
+    for name, parameter in model.parameters.items():
+        if not parameter.mapped:
+            continue
+        binding = bindings[name]
+        parts = binding["parts"] if "parts" in binding else (binding,)
+        for part in parts:
+            obj = writer.by_id[part["object"]]
+            first = bisect_right(prefixes, obj.offset) - 1
+            last = bisect_right(prefixes, obj.offset + obj.bytes - 1) - 1
+            if first != last:
+                raise ValueError(
+                    f"{name}: the runtime maps this parameter in place, but its object "
+                    f"{obj.id} ({obj.bytes} bytes) crosses a container-file boundary; "
+                    "raise --max-file-bytes"
+                )
 
 
 def convert(
@@ -97,6 +120,7 @@ def convert(
         provenance=provenance,
         max_file_bytes=max_file_bytes,
     ) as writer:
+        _check_mapped(model, prepared.bindings, writer)
         for object_id, data in model.resources.items():
             writer.write_object(object_id, data)
         for index, job in enumerate(prepared.weights):

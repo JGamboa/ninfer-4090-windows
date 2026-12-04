@@ -11,7 +11,7 @@ The storage registry contains exactly these identities:
 
 | Identity | Kind | Compatible numeric formats | Logical shape | Object alignment |
 |---|---|---|---|---:|
-| `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32` | rank `0..16` | 256 bytes |
+| `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32`, `fp8_e4m3fn` | rank `0..16` | 256 bytes |
 | `row_split_k128_v1` | tensor layout | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
@@ -60,6 +60,7 @@ Words are serialized least-significant byte first:
 | Format | Bytes per element | Stored word |
 |---|---:|---|
 | `bf16` | 2 | the exact 16-bit bfloat16 logical word, little-endian |
+| `fp8_e4m3fn` | 1 | the exact 8-bit E4M3FN word |
 | `fp32` | 4 | the exact 32-bit IEEE-754 binary32 logical word, little-endian |
 | `int32` | 4 | the exact 32-bit two's-complement logical word, little-endian |
 
@@ -340,7 +341,7 @@ bytes; the common encoding does not infer that meaning from the name.
 
 Layout decoding yields only persistent logical words:
 
-- `contiguous_le_v1` yields the direct BF16, FP32, or I32 words in logical coordinate order;
+- `contiguous_le_v1` yields the direct BF16, FP32, I32, or raw E4M3FN words in logical coordinate order;
 - `row_split_k128_v1` yields the grouped signed codes and binary16 scales for logical columns
   `0..K-1`, discarding physical columns `K..K_pad-1`;
 - `block_scale_k16_m128x4_v1` yields the packed E2M1 words, natural E4M3FN group-scale words, and

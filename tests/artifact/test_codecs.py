@@ -17,6 +17,21 @@ def _signed_word(word: int, bits: int) -> int:
     return word if word < 1 << (bits - 1) else word - (1 << bits)
 
 
+def test_raw_fp8_direct_layout_preserves_every_word_and_sizes_one_byte_per_element():
+    from tools.artifact.layouts import encoded_size
+
+    words = torch.arange(256, dtype=torch.uint8)
+    tensor = words.view(torch.float8_e4m3fn).reshape(16, 16)
+    payload = encode_direct(tensor, "fp8_e4m3fn")
+    assert payload == bytes(range(256))
+    assert encoded_size("contiguous_le_v1", "fp8_e4m3fn", (16, 16)) == 256
+    decoded = decode_direct(payload, "fp8_e4m3fn", (16, 16))
+    assert decoded.dtype == torch.float8_e4m3fn
+    assert torch.equal(decoded.view(torch.uint8).reshape(-1), words)
+    with pytest.raises(TypeError):
+        encode_direct(tensor.to(torch.bfloat16), "fp8_e4m3fn")
+
+
 @pytest.mark.parametrize(
     ("format_name", "tensor", "words", "word_format", "word_view"),
     [

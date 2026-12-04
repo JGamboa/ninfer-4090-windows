@@ -16,6 +16,7 @@ enum class QType : std::uint16_t {
     INT32               = 6,
     NVFP4               = 7,
     FP8_E4M3FN_ROW_BF16 = 8,
+    FP8_E4M3FN          = 9,  // raw E4M3FN words; any multiplier is bound separately
     T5_G128_FP16        = 10, // Prism ternary codes, scaled base-3 (TernaryRowK128)
 };
 

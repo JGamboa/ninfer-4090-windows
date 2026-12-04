@@ -120,6 +120,52 @@ as `--source dflash=PATH` or `--source dflash2=PATH`. An artifact may contain se
 components; the Engine loads only the ones selected at startup, including at most one speculative
 backend. Component availability and startup selection are independent.
 
+## Qwen4-35B-A3B
+
+`Qwen/Qwen4-35B-A3B` (`Qwen4MoeForConditionalGeneration`, `model_type` `qwen4_moe`) converts with
+the `qwen4_35b_a3b` recipe. The text component and the MTP draft layer are converted today; the
+Vision tower maps with Q4/Q5 and is not yet qualified. Logical parameter names are the ones the
+Qwen4Exp model binds (the artifact declares `Qwen4ExpForCausalLM`).
+
+```bash
+python3 -m tools.convert   --model /path/to/Qwen4-35B-A3B   --recipe qwen4_35b_a3b   --components text,mtp   --name qwen4-35b-a3b   --out models/qwen4_35b_a3b.ninfer
+```
+
+Formats: the embedding is Q8, the LM head Q6, attention, Gated DeltaNet, shared-expert and routed
+expert projections follow the Qwen3.6-35B-A3B mix (routed gate/up Q4, down Q5, the rest Q8), router,
+norms and hyper-connection mixers stay BF16.
+
+The checkpoint's fused expert tensors and the query/gate and indexer packings are split into the
+logical projections by the recipe's mapping; the indexer's `index_qk_proj` is split into four
+128-wide query heads and one key head.
+
+**PLE n-gram table.** The table of the PLE layer is 128 BF16 row shards (about 41 GB). The recipe
+quantizes it to raw `fp8_e4m3fn` words with one per-table BF16 scale (`table_scale`):
+
+1. A first streaming pass reads every shard in bounded chunks to find the table max-abs. The scale is
+   the smallest BF16 value with `max_abs / scale <= 448`, so nothing saturates.
+2. Each shard is then streamed again and rounded to nearest even E4M3FN words of `value / scale`.
+
+No shard is held in full, so conversion memory does not grow with the table. The scale is stored as
+a BF16 scalar; the logical value is `decode_e4m3fn(word) * scale`.
+
+The table is the only object that needs a read-only file mapping at load time (`Residency::Mapped`),
+and a mapped object must lie within a single file. The recipe therefore emits the table shards
+first; with the default 32 GB `--max-file-bytes` the 20.5 GB table fills the head of the first file.
+The converter fails before writing if any mapped object would cross a file boundary.
+
+The PLE hash buffers (`layer_multipliers`, `ngram_heads_vocab_sizes`, `ngram_heads_offsets`) are
+derived from the configuration (seed, `ngram_vocab_size_base`, `ngram_size`, `heads_per_ngram`,
+`split_ngram_parts`, `ple_embed_dim`) and compared with the checkpoint's buffers when they are
+present; a mismatch stops the conversion. The table's shard count and row count must match the
+runtime shard rule.
+
+Expected output for the real checkpoint (from tensor shapes, not yet measured): about 42 GB in two
+files (20.5 GB FP8 table, about 18.9 GB routed experts including the MTP layer, about 2 GB for
+attention, Gated DeltaNet, shared experts, mixers, embedding and head). Conversion streams, so peak
+host memory is bounded by one fused expert tensor (about 1 GB BF16 per layer) plus a few chunks;
+time is dominated by reading the 41 GB table twice and quantizing the experts.
+
 ## Change part of a recipe
 
 Save the following as `my_recipe.py`:

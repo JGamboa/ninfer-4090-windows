@@ -1,5 +1,8 @@
+// Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/reader.h.
+// Changes: map_object declaration only.
 #pragma once
 
+#include "artifact/file_io.h"
 #include "artifact/framing.h"
 #include "artifact/schema.h"
 #include "core/weight_view.h"
@@ -43,6 +46,8 @@ public:
     [[nodiscard]] std::vector<std::byte> read_object(ObjectHandle handle) const;
     [[nodiscard]] std::size_t read_direct(std::size_t file_index, std::uint64_t file_offset,
                                           std::span<std::byte> destination) const;
+    // Maps one complete object; the object must lie within a single container file.
+    [[nodiscard]] MappedRegion map_object(ObjectHandle handle) const;
 
 private:
     struct Impl;

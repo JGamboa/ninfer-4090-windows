@@ -1,3 +1,7 @@
+// Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/file_io.cpp.
+// Changes: the POSIX InputFile::map and MappedRegion are taken as is; the Windows map() uses
+// CreateFileMappingW/MapViewOfFile with granularity-aligned views; the shared release() keeps
+// move and destruction identical on both platforms.
 #include "artifact/file_io.h"
 
 #include "artifact/framing.h"
@@ -22,6 +26,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -74,6 +79,11 @@ off_t file_offset(std::uint64_t offset) {
 } // namespace
 
 #ifdef _WIN32
+
+void MappedRegion::release() noexcept {
+    if (mapping_ != nullptr) { ::UnmapViewOfFile(mapping_); }
+    mapping_ = nullptr;
+}
 
 InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
     HANDLE opened = ::CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -181,7 +191,37 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
     return total;
 }
 
+MappedRegion InputFile::map(std::uint64_t offset, std::uint64_t bytes) const {
+    if (!bytes || offset > bytes_ || bytes > bytes_ - offset ||
+        bytes > std::numeric_limits<std::size_t>::max() / 2) {
+        throw ArtifactError(path_.string() + ": mapping exceeds file length");
+    }
+    // A view must start at a multiple of the allocation granularity; the requested range
+    // begins `delta` bytes into it.
+    SYSTEM_INFO system{};
+    ::GetSystemInfo(&system);
+    const std::uint64_t granularity = system.dwAllocationGranularity;
+    const std::uint64_t begin       = offset / granularity * granularity;
+    const auto length               = static_cast<std::size_t>(offset - begin + bytes);
+    HANDLE section = ::CreateFileMappingW(static_cast<HANDLE>(handle_), nullptr, PAGE_READONLY,
+                                          0, 0, nullptr);
+    if (section == nullptr) { fail(path_, "CreateFileMappingW"); }
+    void* view = ::MapViewOfFile(section, FILE_MAP_READ, static_cast<DWORD>(begin >> 32U),
+                                 static_cast<DWORD>(begin & 0xffffffffULL), length);
+    const DWORD error = ::GetLastError();
+    // The view keeps the section alive.
+    ::CloseHandle(section);
+    if (view == nullptr) { fail(path_, "MapViewOfFile", error); }
+    return MappedRegion(view, length, static_cast<const std::byte*>(view) + (offset - begin),
+                        bytes);
+}
+
 #else
+
+void MappedRegion::release() noexcept {
+    if (mapping_ != nullptr) { ::munmap(mapping_, length_); }
+    mapping_ = nullptr;
+}
 
 InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
     fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
@@ -245,6 +285,38 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
     return static_cast<std::size_t>(read);
 }
 
+MappedRegion InputFile::map(std::uint64_t offset, std::uint64_t bytes) const {
+    if (!bytes || offset > bytes_ || bytes > bytes_ - offset ||
+        bytes > std::numeric_limits<std::size_t>::max() / 2) {
+        throw ArtifactError(path_.string() + ": mapping exceeds file length");
+    }
+    const auto page   = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+    const auto begin  = offset / page * page;
+    const auto length = static_cast<std::size_t>(offset - begin + bytes);
+    void* mapping     = ::mmap(nullptr, length, PROT_READ, MAP_SHARED, fd_, file_offset(begin));
+    if (mapping == MAP_FAILED) { fail(path_, "mmap"); }
+    (void)::madvise(mapping, length, MADV_RANDOM);
+    return MappedRegion(mapping, length,
+                        static_cast<const std::byte*>(mapping) + (offset - begin), bytes);
+}
+
 #endif
+
+MappedRegion::~MappedRegion() { release(); }
+
+MappedRegion::MappedRegion(MappedRegion&& other) noexcept
+    : mapping_(std::exchange(other.mapping_, nullptr)), length_(std::exchange(other.length_, 0)),
+      data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)) {}
+
+MappedRegion& MappedRegion::operator=(MappedRegion&& other) noexcept {
+    if (this != &other) {
+        release();
+        mapping_ = std::exchange(other.mapping_, nullptr);
+        length_  = std::exchange(other.length_, 0);
+        data_    = std::exchange(other.data_, nullptr);
+        bytes_   = std::exchange(other.bytes_, 0);
+    }
+    return *this;
+}
 
 } // namespace ninfer::artifact

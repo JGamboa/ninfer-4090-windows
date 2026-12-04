@@ -1,6 +1,6 @@
 # NInfer Persistent Tensor Numeric Formats
 
-This reference defines the nine persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the ten persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. [Container framing](artifact-container.md),
 [physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer has exactly nine persistent numeric tensor formats in four categories.
+NInfer has exactly ten persistent numeric tensor formats in four categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -17,6 +17,11 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | `bf16` | direct floating point | 16 | bfloat16 bit encoding |
 | `fp32` | direct floating point | 32 | IEEE-754 binary32 |
 | `int32` | direct signed integer | 32 | 32-bit two's-complement integer |
+| `fp8_e4m3fn` | direct floating point | 8 | raw E4M3FN bit pattern; all 256 words are preserved |
+
+`fp8_e4m3fn` carries no scale. A multiplier that applies to the words (for example the per-tensor
+BF16 scale of a large embedding table) is a separate `bf16` parameter bound next to it; the
+logical value is `decode_e4m3fn(word) * multiplier`.
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
@@ -121,7 +126,7 @@ exactly the same direct words or logical codes and scales. The currently registe
 `contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
 `block_scale_k16_m128x4_v1` for `nvfp4`, and `row_scale_v1` for
 `fp8_e4m3fn_row_bf16`. Their byte order, plane packing, padding, swizzle, divisor placement, and
-alignment rules belong to the layout registry, not to these nine numeric formats.
+alignment rules belong to the layout registry, not to these ten numeric formats.
 
 ### 2.7 Compute profile and kernel support
 

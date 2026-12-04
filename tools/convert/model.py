@@ -20,6 +20,9 @@ class Parameter:
     inputs: tuple[str, ...] = ()
     direct_format: str = "bf16"
     residency: str = "text"
+    # The runtime maps the stored object in place (Mapped residency), so each parent object of
+    # this parameter must lie within one container file.
+    mapped: bool = False
 
     @property
     def projection(self) -> bool:
