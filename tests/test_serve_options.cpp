@@ -191,6 +191,27 @@ int main() {
     } catch (const std::invalid_argument&) { zero_thinking_budget_rejected = true; }
     failures += check(zero_thinking_budget_rejected, "zero --default-thinking-budget was accepted");
 
+    // --decode-rounds-per-prefill: one round per prefill chunk by default, [1,1024] otherwise.
+    failures += check(defaults.decode_rounds_per_prefill == 1U,
+                      "decode rounds per prefill chunk are not one by default");
+    const ServeOptions rounds =
+        parse({"ninfer-serve", "model.ninfer", "--decode-rounds-per-prefill", "16"});
+    failures += check(rounds.decode_rounds_per_prefill == 16U,
+                      "--decode-rounds-per-prefill was not applied");
+    for (const char* value : {"0", "1025", "-1", "abc"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--decode-rounds-per-prefill", value});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "invalid --decode-rounds-per-prefill value was accepted");
+    }
+    bool missing_rounds_value_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--decode-rounds-per-prefill"});
+    } catch (const std::invalid_argument&) { missing_rounds_value_rejected = true; }
+    failures += check(missing_rounds_value_rejected,
+                      "--decode-rounds-per-prefill was accepted without a value");
+
     bool empty_model_id_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--model-id", ""});

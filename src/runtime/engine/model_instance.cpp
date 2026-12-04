@@ -50,6 +50,10 @@ void validate_options(const EngineOptions& options) {
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
     }
+    if (options.decode_rounds_per_prefill == 0 ||
+        options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {
+        throw std::invalid_argument("Engine decode_rounds_per_prefill must be in [1,1024]");
+    }
     if (options.enable_vision && options.media_live_bytes == 0) {
         throw std::invalid_argument(
             "Engine media_live_bytes must be nonzero when Vision is enabled");
@@ -76,6 +80,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.max_concurrency      = 1;
         options.max_pending_requests = 1;
         options.prefill_chunk        = 1024;
+        options.decode_rounds_per_prefill = 1;
         options.kv_capacity          = KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
         options.enable_vision        = false;

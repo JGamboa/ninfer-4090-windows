@@ -75,7 +75,8 @@ std::string serve_usage_text(const char* argv0) {
            " <model.ninfer> [--host H] [--port N] [--api-key KEY] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
-           "[--prefill-chunk N] [--turn-checkpoints N (retired)] [--log-stats-interval-ms N] "
+           "[--prefill-chunk N] [--decode-rounds-per-prefill N] "
+           "[--turn-checkpoints N (retired)] [--log-stats-interval-ms N] "
            "[--device N] "
            "[--context-cost-presets FILE] "
            "[--max-request-mib N] [--media-cache-mib N] [--media-live-mib N] "
@@ -201,6 +202,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
+        } else if (arg == "--decode-rounds-per-prefill") {
+            options.decode_rounds_per_prefill = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--decode-rounds-per-prefill"), "decode-rounds-per-prefill"));
         } else if (arg == "--turn-checkpoints") {
             // Retired, but still accepted: the deployed container line passes it, and an
             // unknown argument is fatal below. The value is validated and dropped; main()
@@ -417,6 +421,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
+    }
+    if (options.decode_rounds_per_prefill == 0 ||
+        options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {
+        throw std::invalid_argument("--decode-rounds-per-prefill must be in [1,1024]");
     }
     product::validate_speculative_cli_options(options.speculative);
     if (default_max_tokens_explicit) {

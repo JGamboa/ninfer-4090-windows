@@ -35,6 +35,7 @@ struct ServeOptions {
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 1024;
+    std::uint32_t decode_rounds_per_prefill = 1; // see EngineOptions::decode_rounds_per_prefill
     // Retired with the upstream merge: per-sequence rewrite checkpoints and long anchors
     // supersede the host turn-checkpoint ring. The field is dead everywhere and goes away
     // with the flag one release after the deprecation warning ships.
