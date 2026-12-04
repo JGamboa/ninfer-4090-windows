@@ -1,6 +1,6 @@
 #pragma once
 
-// Small-output BF16 x BF16 MMA for the exact [256,5120] matrix. A CTA computes one
+// Small-output BF16 x BF16 MMA for a compiled [Rows,Hidden] matrix. A CTA computes one
 // 16-row by 8/16-token tile. Sixteen/eight warps split K, double-buffer global-to-shared staging,
 // and reduce FP32 fragments in shared memory before the final BF16 store.
 
@@ -15,8 +15,10 @@
 
 namespace ninfer::ops::detail {
 
-template <int KWarps, int TileTokens>
-struct Bf16N256K5120MmaSchedule {
+template <int Rows, int Hidden, int KWarps, int TileTokens>
+struct Bf16SmallRowsMmaSchedule {
+    static constexpr int kRows              = Rows;
+    static constexpr int kHidden            = Hidden;
     static constexpr int kOutputRowsPerCta  = 16;
     static constexpr int kKWarps            = KWarps;
     static constexpr int kTileTokens        = TileTokens;
@@ -35,20 +37,23 @@ struct Bf16N256K5120MmaSchedule {
     static_assert(kStagingBytes >= kPartialBytes);
     static constexpr int kSharedBytes = kStagingBytes;
 
-    static_assert((5120 % kGroupK) == 0);
+    static_assert((kRows % 16) == 0);
+    static_assert((kHidden % kGroupK) == 0);
+    static_assert(kHidden / kGroupK >= kPipelineStages);
+    static_assert(kKWarps >= 2 && (kKWarps % 2) == 0);
     static_assert(kSharedBytes <= 99 * 1024);
 };
 
-__device__ __forceinline__ int bf16_n256_k5120_swizzle(int row, int col) {
+__device__ __forceinline__ int bf16_small_rows_swizzle(int row, int col) {
     return (col & ~63) + ((((col & 63) >> 3) ^ (row & 7)) << 3) + (col & 7);
 }
 
 template <class Schedule>
-__global__ __launch_bounds__(Schedule::kThreads, 1) void bf16_n256_k5120_mma_kernel(
+__global__ __launch_bounds__(Schedule::kThreads, 1) void bf16_small_rows_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
-    constexpr int kRows       = 256;
-    constexpr int kHidden     = 5120;
+    constexpr int kRows       = Schedule::kRows;
+    constexpr int kHidden     = Schedule::kHidden;
     constexpr int kMmaRows    = 16;
     constexpr int kMmaK       = Schedule::kTileKPerWarp;
     constexpr int kKWarps     = Schedule::kKWarps;
@@ -90,7 +95,7 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void bf16_n256_k5120_mma_ker
             const int row = item / (kGroupK / 8);
             const int k8  = item - row * (kGroupK / 8);
             cp_async<16, Schedule::kWeightCache>(
-                &weight_shared[row * kGroupK + bf16_n256_k5120_swizzle(row, k8 * 8)],
+                &weight_shared[row * kGroupK + bf16_small_rows_swizzle(row, k8 * 8)],
                 &weight[static_cast<std::int64_t>(row0 + row) * kHidden + group_k0 + k8 * 8]);
         }
 
@@ -101,7 +106,7 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void bf16_n256_k5120_mma_ker
             const bool valid_token = token0 + token < tokens;
             const int source_token = valid_token ? token0 + token : 0;
             cp_async_zfill<16, Schedule::kActivationCache>(
-                &x_shared[token * kGroupK + bf16_n256_k5120_swizzle(token, k8 * 8)],
+                &x_shared[token * kGroupK + bf16_small_rows_swizzle(token, k8 * 8)],
                 &x[static_cast<std::int64_t>(source_token) * kHidden + group_k0 + k8 * 8],
                 valid_token ? 16 : 0);
         }
@@ -117,7 +122,7 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void bf16_n256_k5120_mma_ker
             const int a_col = warp_k0 + k_step * 16 + a_col_offset;
             ldmatrix_x4(a_frag[0], a_frag[1], a_frag[2], a_frag[3],
                         smem_addr(&weight_shared[a_row_offset * kGroupK +
-                                                 bf16_n256_k5120_swizzle(a_row_offset, a_col)]));
+                                                 bf16_small_rows_swizzle(a_row_offset, a_col)]));
 #pragma unroll
             for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                 unsigned b_frag[2];
@@ -125,7 +130,7 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void bf16_n256_k5120_mma_ker
                 const int b_col = warp_k0 + k_step * 16 + b_k_offset;
                 ldmatrix_x2(
                     b_frag[0], b_frag[1],
-                    smem_addr(&x_shared[b_row * kGroupK + bf16_n256_k5120_swizzle(b_row, b_col)]));
+                    smem_addr(&x_shared[b_row * kGroupK + bf16_small_rows_swizzle(b_row, b_col)]));
                 mma_bf16(accum[token_mma][0], accum[token_mma][1], accum[token_mma][2],
                          accum[token_mma][3], a_frag[0], a_frag[1], a_frag[2], a_frag[3], b_frag[0],
                          b_frag[1]);

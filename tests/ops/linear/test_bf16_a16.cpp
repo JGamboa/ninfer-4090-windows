@@ -66,6 +66,11 @@ std::vector<double> oracle_all_rows(const HostWeight& weight, std::span<const fl
 }
 
 std::vector<std::int32_t> sampled_rows(std::int32_t rows) {
+    if (rows <= 512) {
+        std::vector<std::int32_t> all(static_cast<std::size_t>(rows));
+        for (std::int32_t row = 0; row < rows; ++row) { all[static_cast<std::size_t>(row)] = row; }
+        return all;
+    }
     std::vector<std::int32_t> result{0, 1, rows / 4, rows / 2, (3 * rows) / 4, rows - 2, rows - 1};
     if (rows == 14336) {
         result.insert(result.end(), {1023, 6143, 6144, 7167, 7168, 13311, 13312});
@@ -175,9 +180,8 @@ int run_bf16_linear_case(DeviceWeight& weight, std::int32_t tokens, bool replay 
     return failures;
 }
 
-int run_selector_linear() {
-    constexpr int n = 256, k = 5120, max_t = 1024;
-    DeviceWeight weight(make_patterned(n, k, 419U));
+int run_selector_linear(int n, int k, int max_t, std::uint32_t seed) {
+    DeviceWeight weight(make_patterned(n, k, seed));
     const auto bits       = make_activation_bits(k, max_t);
     const auto activation = materialize(bits);
     std::vector<double> oracle(n * max_t);
@@ -246,11 +250,13 @@ int run_selector_linear() {
         }
         if (replay) input.copy_from_host(bits.data(), input.bytes);
     };
-    for (int tokens = 1; tokens <= 120; ++tokens) run(tokens, false);
-    for (int tokens : {121, 127, 128, 129, 256, 1024}) run(tokens, false);
-    for (int tokens : {1, 7, 8, 15, 16, 63, 64, 65, 76, 77, 80, 81, 119, 120, 129, 1024})
-        run(tokens, true);
-    failures += weight.verify_preserved("BF16 selector weight");
+    for (int tokens = 1; tokens <= std::min(120, max_t); ++tokens) run(tokens, false);
+    for (int tokens : {121, 127, 128, 129, 256, 1024})
+        if (tokens <= max_t) run(tokens, false);
+    for (int tokens : {1, 2, 7, 8, 9, 15, 16, 32, 33, 63, 64, 65, 76, 77, 80, 81, 119, 120, 129, 1024})
+        if (tokens <= max_t) run(tokens, true);
+    failures += weight.verify_preserved("BF16 selector weight [" + std::to_string(n) + "," +
+                                        std::to_string(k) + "]");
     return failures;
 }
 
@@ -269,7 +275,36 @@ int run_bf16_linear() {
             failures += run_bf16_linear_case(*weight, tokens, true);
         }
     }
-    failures += run_selector_linear();
+    failures += run_selector_linear(256, 5120, 1024, 419U);
+    return failures;
+}
+
+// Hyper-connection mixers, per-layer embedding projections and the sparse-attention indexer
+// projections of the 2048-wide MoE geometry. Every route (single-token GEMV, small-T SIMT or
+// few-row kernel, split-K small-row MMA, row-tiled MMA) is crossed at its boundary extents.
+int run_hyper_ple_indexer_linear() {
+    struct Shape {
+        std::int32_t n, k;
+        std::uint32_t seed;
+    };
+    constexpr Shape shapes[] = {{256, 8192, 421U},  {8192, 256, 431U}, {4, 8192, 433U},
+                                {8192, 2048, 439U}, {2048, 2048, 443U}, {512, 2048, 449U},
+                                {128, 2048, 457U}};
+    int failures             = 0;
+    for (const Shape& shape : shapes) {
+        DeviceWeight weight(make_patterned(shape.n, shape.k, shape.seed));
+        for (int tokens = 1; tokens <= 34; ++tokens) {
+            failures += run_bf16_linear_case(weight, tokens);
+        }
+        for (int tokens : {63, 64, 65, 76, 77, 127, 128, 129, 1024, 1531, 4100}) {
+            failures += run_bf16_linear_case(weight, tokens);
+        }
+        for (int tokens : {1, 2, 5, 8, 9, 31, 33, 77, 129}) {
+            failures += run_bf16_linear_case(weight, tokens, true);
+        }
+        failures += run_selector_linear(shape.n, shape.k, shape.n >= 2048 ? 256 : 1024,
+                                        shape.seed + 1U);
+    }
     return failures;
 }
 
@@ -282,7 +317,7 @@ int main() {
     }
 
     try {
-        const int failures = run_bf16_linear();
+        const int failures = run_bf16_linear() + run_hyper_ple_indexer_linear();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " BF16_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
