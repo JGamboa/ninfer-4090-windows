@@ -1366,7 +1366,13 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             if (hyper()) {
                 if (prefill_hidden_.data != nullptr) {
                     xf = matrix_window(prefill_hidden_, len);
-                    hyper_publish_carried(x, xf);
+                    if (xf.ne[0] == x.ne[0]) {
+                        hyper_publish_carried(x, xf);
+                    } else {
+                        // A scoring Program keeps the final-mixed hidden (the output-head input)
+                        // of every column, not the carried streams.
+                        hyper_final(x, xf);
+                    }
                 } else {
                     xf = x;
                 }

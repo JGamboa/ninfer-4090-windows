@@ -72,10 +72,10 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
 }
 
 WeightId Bindings::host_table(std::string name, artifact::Shape shape) {
-    // Interim residency: Host reads the whole object into RAM. A memory-mapped residency that
-    // leaves the table in the container file is the intended form (docs/maintainer/qwen4-model.md).
+    // The table stays in the container file and is read through a shared read-only mapping that
+    // lives as long as the materialized model.
     return parameter(std::move(name), std::move(shape), {}, std::nullopt,
-                     artifact::Residency::Host);
+                     artifact::Residency::Mapped);
 }
 
 WeightId Bindings::direct(std::string name, artifact::Shape shape, QType format) {

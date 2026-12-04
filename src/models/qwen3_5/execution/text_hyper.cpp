@@ -199,13 +199,17 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
     } else {
         // causal_softmax_attention appends K/V itself; the sparse route appends explicitly.
         if (active_sequence_batch_ != 0) {
-            throw std::logic_error(
-                "QSA batched decode beyond the dense-equivalent extent needs a batched D256 "
-                "kv_cache_append (Ops request)");
+            const Tensor valid =
+                active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+            ops::kv_cache_append(kn.view({d, kvh, width, batch}), v.view({d, kvh, width, batch}),
+                                 positions_batch, valid, kv_table_rows, cache, s);
+        } else {
+            if (!kv_.valid()) {
+                throw std::logic_error("QSA prefill requires the sequence KV view");
+            }
+            ops::kv_cache_append(kn, v, cache_positions,
+                                 kv_.layer_view(static_cast<std::uint32_t>(fidx)), s);
         }
-        if (!kv_.valid()) { throw std::logic_error("QSA prefill requires the sequence KV view"); }
-        ops::kv_cache_append(kn, v, cache_positions, kv_.layer_view(static_cast<std::uint32_t>(fidx)),
-                             s);
         const auto geometry = qsa_geometry(config_);
         const auto select   = workspace::qsa_selection(work_, config_, T);
         Tensor index_query  = select.index_query;
@@ -279,6 +283,7 @@ void TextContext::hyper_block(const BlockParameters& block, Tensor& x, Phase ph,
         ops::hyper_connection_inject(y, inject, x, s);
     }
 }
+
 
 void TextContext::hyper_layers(Tensor& x, Phase ph) {
     const bool prefill      = ph == Phase::Prefill;
