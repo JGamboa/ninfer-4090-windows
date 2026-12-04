@@ -7,6 +7,7 @@
 #include <limits>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace ninfer::models::qwen3_5 {
 namespace {
@@ -147,20 +148,138 @@ PrismHadamardConfig prism_hadamard(const Json& value) {
     return out;
 }
 
+std::vector<std::int64_t> int64_array(const Json& value, std::string_view label,
+                                      std::size_t count, bool positive) {
+    if (!value.is_array() || value.size() != count) {
+        throw ArtifactError(std::string(label) + ": expected " + std::to_string(count) +
+                            " integers");
+    }
+    std::vector<std::int64_t> out;
+    out.reserve(count);
+    for (const auto& item : value) {
+        if (!item.is_number_integer()) {
+            throw ArtifactError(std::string(label) + ": expected integers");
+        }
+        const auto v = item.get<std::int64_t>();
+        if (v < 0 || (positive && v == 0)) {
+            throw ArtifactError(std::string(label) + ": value out of range");
+        }
+        out.push_back(v);
+    }
+    return out;
+}
+
+// Qwen4 fields beyond the Qwen3.5 text keys (docs/maintainer/qwen4-model.md). The PLE hash
+// parameters (multipliers, per-head moduli and offsets) derive from the checkpoint's seed; the
+// converter computes them and they travel in `ple_layers`. The execution reads them, never a seed.
+void qwen4_fields(const Json& value, TextConfig& out) {
+    if (value.contains("output_gate_type") && value.at("output_gate_type") != "sigmoid") {
+        throw ArtifactError("Qwen4 GDN output gate must be sigmoid");
+    }
+    out.gdn_output_gate = OutputGate::Sigmoid;
+    out.hyper_connection =
+        HyperConnectionConfig{dimension(value, "hc_count"), dimension(value, "hc_lowrank")};
+    out.qsa = QsaConfig{dimension(value, "indexer_n_heads"), dimension(value, "indexer_head_dim"),
+                        dimension(value, "indexer_compress_ratio"),
+                        dimension(value, "indexer_budget")};
+    if (dimension(value, "indexer_kv_heads") != 1 || out.qsa->budget % out.qsa->compress_ratio) {
+        throw ArtifactError("QSA requires one index KV head and a whole block budget");
+    }
+    if (out.full_attention_layers == 0 || !out.gdn || !out.attention) {
+        throw ArtifactError("Qwen4 requires full-attention and Gated DeltaNet layers");
+    }
+    PleConfig ple;
+    ple.ngram_size      = dimension(value, "ngram_size");
+    ple.heads_per_ngram = dimension(value, "heads_per_ngram");
+    ple.embed_dim       = dimension(value, "ple_embed_dim");
+    ple.conv_kernel     = dimension(value, "ple_conv_kernel_size");
+    const auto eos      = integer(value.at("eos_token_id"), "eos_token_id", false);
+    // The PLE convolution Ops implement kernel width 4 with dilation equal to the n-gram order 3.
+    if (ple.ngram_size != 3 || ple.conv_kernel != 4) {
+        throw ArtifactError("PLE supports n-gram order 3 and convolution width 4");
+    }
+    if (eos >= out.vocab_size || ple.embed_dim % ple.heads()) {
+        throw ArtifactError("invalid PLE geometry");
+    }
+    ple.eos_token_id    = static_cast<std::int32_t>(eos);
+    const auto& records = value.at("ple_layers");
+    if (!records.is_array() || records.size() != 1) {
+        throw ArtifactError("ple_layers must list exactly one PLE block");
+    }
+    if (value.contains("ple_layer_ids")) {
+        const auto& ids = value.at("ple_layer_ids");
+        if (!ids.is_array() || ids.size() != 1) {
+            throw ArtifactError("ple_layer_ids must list exactly one 1-based layer");
+        }
+    }
+    for (const auto& record : records) {
+        require_members(record,
+                        {"layer", "multipliers", "head_vocab_sizes", "head_offsets", "table_rows",
+                         "table_shards"},
+                        {}, "PLE layer");
+        PleLayerConfig layer;
+        layer.layer = integer(record.at("layer"), "PLE layer", false);
+        if (layer.layer >= out.num_hidden_layers) {
+            throw ArtifactError("PLE layer is outside Text");
+        }
+        if (value.contains("ple_layer_ids") &&
+            integer(value.at("ple_layer_ids")[0], "PLE layer id") != layer.layer + 1) {
+            throw ArtifactError("ple_layers differs from the 1-based ple_layer_ids");
+        }
+        layer.multipliers =
+            int64_array(record.at("multipliers"), "PLE multipliers", ple.ngram_size, true);
+        layer.head_vocab_sizes =
+            int64_array(record.at("head_vocab_sizes"), "PLE head sizes", ple.heads(), true);
+        layer.head_offsets =
+            int64_array(record.at("head_offsets"), "PLE head offsets", ple.heads(), false);
+        layer.table_rows   = artifact::require_u64(record.at("table_rows"), "PLE rows", true);
+        layer.table_shards = integer(record.at("table_shards"), "PLE shards");
+        if (layer.table_shards > layer.table_rows) {
+            throw ArtifactError("PLE table has more shards than rows");
+        }
+        for (std::uint32_t h = 0; h < ple.heads(); ++h) {
+            if (static_cast<std::uint64_t>(layer.head_offsets[h]) +
+                    static_cast<std::uint64_t>(layer.head_vocab_sizes[h]) >
+                layer.table_rows) {
+                throw ArtifactError("PLE head range exceeds its table");
+            }
+        }
+        ple.layers.push_back(std::move(layer));
+    }
+    out.ple = std::move(ple);
+}
+
 TextConfig text(const Json& value, bool mtp) {
-    require_members(
-        value,
-        {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
-         "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "layer_types"},
-        {"num_attention_heads", "num_key_value_heads", "head_dim", "rope_parameters",
-         "linear_num_key_heads", "linear_key_head_dim", "linear_num_value_heads",
-         "linear_value_head_dim", "linear_conv_kernel_dim", "intermediate_size", "num_experts",
-         "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size",
-         "prism_hadamard"},
-        "text config");
-    TextConfig out;
-    out.architecture = resolve_architecture(
+    const auto resolved = resolve_architecture(
         architecture(value), artifact::require_id(value.at("model_type"), "model_type"));
+    if (resolved == Architecture::Qwen4Moe) {
+        require_members(
+            value,
+            {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
+             "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "layer_types",
+             "num_attention_heads", "num_key_value_heads", "head_dim", "rope_parameters",
+             "linear_num_key_heads", "linear_key_head_dim", "linear_num_value_heads",
+             "linear_value_head_dim", "linear_conv_kernel_dim", "num_experts",
+             "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size",
+             "hc_count", "hc_lowrank", "indexer_n_heads", "indexer_kv_heads", "indexer_head_dim",
+             "indexer_compress_ratio", "indexer_budget", "ngram_size", "heads_per_ngram",
+             "ple_embed_dim", "ple_conv_kernel_size", "eos_token_id", "ple_layers"},
+            {"output_gate_type", "ple_layer_ids", "mtp", "mtp_num_hidden_layers"},
+            "text config");
+    } else {
+        require_members(
+            value,
+            {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
+             "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "layer_types"},
+            {"num_attention_heads", "num_key_value_heads", "head_dim", "rope_parameters",
+             "linear_num_key_heads", "linear_key_head_dim", "linear_num_value_heads",
+             "linear_value_head_dim", "linear_conv_kernel_dim", "intermediate_size", "num_experts",
+             "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size",
+             "prism_hadamard"},
+            "text config");
+    }
+    TextConfig out;
+    out.architecture = resolved;
     out.hidden_size             = dimension(value, "hidden_size");
     out.vocab_size              = dimension(value, "vocab_size");
     out.num_hidden_layers       = dimension(value, "num_hidden_layers");
@@ -204,7 +323,7 @@ TextConfig text(const Json& value, bool mtp) {
         (void)gdn.conv_channels();
         out.gdn = gdn;
     }
-    if (out.architecture == Architecture::Qwen3_5Moe) {
+    if (out.architecture == Architecture::Qwen3_5Moe || out.architecture == Architecture::Qwen4Moe) {
         if (value.contains("intermediate_size")) {
             throw ArtifactError("MoE config carries Dense FFN width");
         }
@@ -225,6 +344,7 @@ TextConfig text(const Json& value, bool mtp) {
     if (value.contains("prism_hadamard")) {
         out.prism_hadamard = prism_hadamard(value.at("prism_hadamard"));
     }
+    if (out.architecture == Architecture::Qwen4Moe) { qwen4_fields(value, out); }
     return out;
 }
 
@@ -372,6 +492,13 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (out.text.architecture == Architecture::Qwen4Moe &&
+            (options.vision || options.speculative != SpeculativeBackend::None)) {
+            // Qwen4 Text generation is implemented; its vision tower, MTP draft head and masked
+            // drafts are not (docs/maintainer/qwen4-model.md, implementation status).
+            throw ArtifactError(
+                "Qwen4 supports Text generation without Vision or speculative decoding");
+        }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;

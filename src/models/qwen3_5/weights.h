@@ -37,9 +37,15 @@ struct BoundWeight {
     std::vector<WeightUse> uses;
 };
 
+// Qwen4 QSA indexer projections and norms of one full-attention layer.
+struct IndexerWeights {
+    WeightId query, key, query_norm, key_norm;
+};
+
 struct AttentionWeights {
     WeightId query, key, gate, value;
     WeightId query_norm, key_norm, output;
+    std::optional<IndexerWeights> indexer;
 };
 
 struct GdnWeights {
@@ -58,16 +64,36 @@ struct MoeWeights {
     DenseWeights shared;
 };
 
+// Qwen4 gated residual (hyper-connection mixer); `inject` is absent on the final mixer.
+struct GatedResidualWeights {
+    WeightId norm, down, up;
+    std::optional<WeightId> inject;
+};
+
+// Qwen4 per-layer n-gram embedding block: projections, norms, convolution and the FP8 table.
+struct PleWeights {
+    WeightId key_projection, value_projection;
+    WeightId key_norm, query_norm, conv_norm, convolution;
+    WeightId table_scale;
+    std::vector<WeightId> table; // FP8 row shards, in row order
+};
+
 struct BlockWeights {
+    // Absent (default ids) for Qwen4, whose gated residuals normalize instead.
     WeightId input_norm, post_attention_norm;
     std::variant<AttentionWeights, GdnWeights> mixer;
     std::variant<DenseWeights, MoeWeights> ffn;
+    // Qwen4 only.
+    std::optional<GatedResidualWeights> mixer_residual, ffn_residual;
+    std::optional<PleWeights> ple;
 };
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
     WeightUseId output_head_use;
     std::vector<BlockWeights> layers;
+    // Qwen4 replaces final_norm by the final stream mixer.
+    std::optional<GatedResidualWeights> final_residual;
     // Prism sign vectors by rotated input width; empty unless the config has prism_hadamard.
     std::map<std::uint64_t, WeightId> hadamard_signs;
 };

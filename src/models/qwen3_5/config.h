@@ -73,6 +73,55 @@ struct PrismHadamardConfig {
     bool embedding_inverse = false;
 };
 
+// Qwen4 hyper-connection residual: every block carries `streams` residual streams of
+// hidden_size and mixes them through low-rank gated residuals (docs/maintainer/qwen4-model.md).
+struct HyperConnectionConfig {
+    std::uint32_t streams = 0; // hc_count
+    std::uint32_t lowrank = 0; // hc_lowrank
+};
+
+// Qwen4 query-sparse attention indexer of every full-attention layer.
+struct QsaConfig {
+    std::uint32_t index_heads    = 0;
+    std::uint32_t index_head_dim = 0;
+    std::uint32_t compress_ratio = 0;
+    std::uint32_t budget         = 0;
+
+    // Contexts up to this many visible tokens select every key, so QSA equals dense attention.
+    [[nodiscard]] std::uint32_t dense_equivalent_extent() const noexcept {
+        return budget + compress_ratio - 1;
+    }
+};
+
+// One PLE block: the hash parameters the checkpoint derives from its seed, and the shape of the
+// concatenated FP8 n-gram table the converter stores as `table_shards` row shards.
+struct PleLayerConfig {
+    std::uint32_t layer = 0; // zero-based Text block
+    std::vector<std::int64_t> multipliers;
+    std::vector<std::int64_t> head_vocab_sizes;
+    std::vector<std::int64_t> head_offsets;
+    std::uint64_t table_rows   = 0;
+    std::uint32_t table_shards = 0;
+};
+
+struct PleConfig {
+    std::uint32_t ngram_size      = 0;
+    std::uint32_t heads_per_ngram = 0;
+    std::uint32_t embed_dim       = 0;
+    std::uint32_t conv_kernel     = 0;
+    std::int32_t eos_token_id     = 0;
+    std::vector<PleLayerConfig> layers;
+
+    // One table head per (order, head-in-order) for orders 2..ngram_size.
+    [[nodiscard]] std::uint32_t heads() const noexcept { return (ngram_size - 1) * heads_per_ngram; }
+    [[nodiscard]] std::uint32_t head_dim() const noexcept { return embed_dim / heads(); }
+    // Tokens of history a position's hash reads beyond itself.
+    [[nodiscard]] std::uint32_t history() const noexcept { return ngram_size - 1; }
+};
+
+// Activation of the GDN output gate: SiLU for Qwen3.5, sigmoid for Qwen4.
+enum class OutputGate { SiLU, Sigmoid };
+
 struct DenseConfig {
     std::uint32_t intermediate_size = 0;
 };
@@ -101,6 +150,30 @@ struct TextConfig {
     std::optional<GdnConfig> gdn;
     std::variant<DenseConfig, MoeConfig> ffn;
     std::optional<PrismHadamardConfig> prism_hadamard;
+    OutputGate gdn_output_gate = OutputGate::SiLU;
+
+    // Qwen4 only.
+    std::optional<HyperConnectionConfig> hyper_connection;
+    std::optional<QsaConfig> qsa;
+    std::optional<PleConfig> ple;
+
+    // Width of the residual state carried between blocks.
+    [[nodiscard]] std::uint32_t residual_width() const noexcept {
+        return hyper_connection ? hyper_connection->streams * hidden_size : hidden_size;
+    }
+
+    // Width of the per-token hidden state carried across rounds (continuation hidden, checkpoint
+    // hidden, MTP stem input, draft feedback). Qwen4 carries its pre-mixer streams; consumers
+    // that need logits apply the final stream mixer first.
+    [[nodiscard]] std::uint32_t carried_hidden_width() const noexcept { return residual_width(); }
+
+    [[nodiscard]] const PleLayerConfig* ple_layer(std::uint32_t layer) const noexcept {
+        if (!ple) { return nullptr; }
+        for (const auto& record : ple->layers) {
+            if (record.layer == layer) { return &record; }
+        }
+        return nullptr;
+    }
 };
 
 struct VisionConfig {

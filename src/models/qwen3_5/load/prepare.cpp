@@ -16,13 +16,14 @@ WeightUseId Bindings::use(WeightId id, std::string_view input) const {
 }
 
 WeightId Bindings::parameter(std::string name, artifact::Shape shape,
-                             std::vector<std::string> inputs, std::optional<QType> exact_format) {
+                             std::vector<std::string> inputs, std::optional<QType> exact_format,
+                             artifact::Residency residency) {
     if (parameters_.contains(name)) {
         throw artifact::ArtifactError(name + ": duplicate model parameter declaration");
     }
     PendingWeight pending;
     pending.reference =
-        binder.parameter(name, std::move(shape), artifact::Residency::Device, exact_format);
+        binder.parameter(name, std::move(shape), residency, exact_format);
     for (const auto& input : inputs) {
         const auto& use = binder.use(name, input);
         if (!use.activation_policy) {
@@ -68,6 +69,13 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
     parameters_.emplace(std::move(name), id);
     weights.push_back(std::move(pending));
     return id;
+}
+
+WeightId Bindings::host_table(std::string name, artifact::Shape shape) {
+    // Interim residency: Host reads the whole object into RAM. A memory-mapped residency that
+    // leaves the table in the container file is the intended form (docs/maintainer/qwen4-model.md).
+    return parameter(std::move(name), std::move(shape), {}, std::nullopt,
+                     artifact::Residency::Host);
 }
 
 WeightId Bindings::direct(std::string name, artifact::Shape shape, QType format) {

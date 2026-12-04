@@ -3,6 +3,7 @@
 #include "artifact/formats.h"
 #include "ninfer/ops/linear.h"
 
+#include <algorithm>
 #include <limits>
 #include <set>
 
@@ -21,6 +22,15 @@ AttentionWeights bind_attention(Bindings& b, const TextConfig& config, const std
     out.query_norm = b.direct(p + "attention/query_norm", {a.head_dim});
     out.key_norm   = b.direct(p + "attention/key_norm", {a.head_dim});
     out.output     = b.parameter(p + "attention/output", {h, q}, {p + "attention/gated_output"});
+    if (config.qsa) {
+        const auto d = config.qsa->index_head_dim;
+        out.indexer  = IndexerWeights{
+            b.parameter(p + "attention/index_query", {config.qsa->index_heads * d, h},
+                         {p + "mixer_input"}),
+            b.parameter(p + "attention/index_key", {d, h}, {p + "mixer_input"}),
+            b.direct(p + "attention/index_query_norm", {d}),
+            b.direct(p + "attention/index_key_norm", {d})};
+    }
     return out;
 }
 
@@ -80,13 +90,61 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& config, const std::string& pr
     return out;
 }
 
+PleWeights bind_ple(Bindings& b, const TextConfig& config, const PleLayerConfig& layer,
+                    const std::string& p) {
+    const auto& ple  = config.ple.value();
+    const auto width = std::uint64_t(config.hyper_connection->streams) * config.hidden_size;
+    PleWeights out;
+    out.key_projection   = b.parameter(p + "key_projection", {width, ple.embed_dim}, {p + "embedding"});
+    out.value_projection = b.parameter(p + "value_projection", {config.hidden_size, ple.embed_dim},
+                                       {p + "embedding"});
+    out.key_norm         = b.direct(p + "key_norm", {width});
+    out.query_norm       = b.direct(p + "query_norm", {width});
+    out.conv_norm        = b.direct(p + "conv_norm", {width});
+    out.convolution      = b.direct(p + "convolution", {ple.conv_kernel, width});
+    out.table_scale      = b.direct(p + "table_scale", {1});
+    // Equal row shards in row order; the last may be shorter.
+    const std::uint64_t rows = (layer.table_rows + layer.table_shards - 1) / layer.table_shards;
+    std::uint64_t covered    = 0;
+    for (std::uint32_t shard = 0; shard < layer.table_shards; ++shard) {
+        const auto count = std::min<std::uint64_t>(rows, layer.table_rows - covered);
+        if (count == 0) { throw artifact::ArtifactError(p + "table: empty shard"); }
+        out.table.push_back(
+            b.host_table(p + "table/" + std::to_string(shard), {count, ple.head_dim()}));
+        covered += count;
+    }
+    if (covered != layer.table_rows) {
+        throw artifact::ArtifactError(p + "table: shards do not cover the table rows");
+    }
+    return out;
+}
+
 } // namespace
+
+GatedResidualWeights bind_gated_residual(Bindings& b, const TextConfig& config,
+                                         const std::string& p, bool inject) {
+    const auto& hc   = config.hyper_connection.value();
+    const auto width = std::uint64_t(hc.streams) * config.hidden_size;
+    GatedResidualWeights out;
+    out.norm = b.direct(p + "norm", {width});
+    out.down = b.parameter(p + "down", {hc.lowrank, width}, {p + "normalized_input"});
+    out.up   = b.parameter(p + "up", {width, hc.lowrank}, {p + "mix_hidden"});
+    if (inject) {
+        out.inject = b.parameter(p + "inject", {hc.streams, width}, {p + "normalized_input"});
+    }
+    return out;
+}
 
 BlockWeights bind_block(Bindings& b, const TextConfig& config, const std::string& p,
                         MixerKind mixer) {
     BlockWeights out;
-    out.input_norm          = b.direct(p + "input_norm", {config.hidden_size});
-    out.post_attention_norm = b.direct(p + "post_attention_norm", {config.hidden_size});
+    if (config.hyper_connection) {
+        out.mixer_residual = bind_gated_residual(b, config, p + "mixer_residual/", true);
+        out.ffn_residual   = bind_gated_residual(b, config, p + "ffn_residual/", true);
+    } else {
+        out.input_norm          = b.direct(p + "input_norm", {config.hidden_size});
+        out.post_attention_norm = b.direct(p + "post_attention_norm", {config.hidden_size});
+    }
     if (mixer == MixerKind::FullAttention) {
         out.mixer = bind_attention(b, config, p);
     } else {
@@ -110,11 +168,18 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
     }
     out.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                   std::move(head_inputs));
-    out.final_norm  = b.direct("text/final_norm", {config.hidden_size});
+    if (config.hyper_connection) {
+        out.final_residual = bind_gated_residual(b, config, "text/final_residual/", false);
+    } else {
+        out.final_norm = b.direct("text/final_norm", {config.hidden_size});
+    }
     out.layers.reserve(config.num_hidden_layers);
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-        out.layers.push_back(
-            bind_block(b, config, "text/layers/" + std::to_string(i) + "/", config.layer_types[i]));
+        const auto prefix = "text/layers/" + std::to_string(i) + "/";
+        out.layers.push_back(bind_block(b, config, prefix, config.layer_types[i]));
+        if (const auto* ple = config.ple_layer(i)) {
+            out.layers.back().ple = bind_ple(b, config, *ple, prefix + "ple/");
+        }
     }
     if (config.prism_hadamard) {
         for (const auto& [width, name] : config.prism_hadamard->signs) {

@@ -26,9 +26,13 @@ public:
 
     [[nodiscard]] WeightId parameter(std::string name, artifact::Shape shape,
                                      std::vector<std::string> inputs   = {},
-                                     std::optional<QType> exact_format = {});
+                                     std::optional<QType> exact_format = {},
+                                     artifact::Residency residency = artifact::Residency::Device);
     [[nodiscard]] WeightId direct(std::string name, artifact::Shape shape,
                                   QType format = QType::BF16);
+    // A Host-resident byte table the host reads directly (Qwen4 PLE rows). Any one-byte-per-element
+    // Contiguous format is accepted; the execution only gathers rows out of it.
+    [[nodiscard]] WeightId host_table(std::string name, artifact::Shape shape);
 
     [[nodiscard]] const PendingWeight& at(WeightId id) const { return weights.at(id.index); }
 
@@ -41,6 +45,9 @@ private:
     std::map<std::string, WeightId, std::less<>> parameters_;
 };
 
+// Qwen4 gated residual weights under `prefix` (norm, down, up and, unless final, inject).
+[[nodiscard]] GatedResidualWeights bind_gated_residual(Bindings& bindings, const TextConfig& config,
+                                                       const std::string& prefix, bool inject);
 [[nodiscard]] AttentionWeights bind_attention(Bindings& bindings, const TextConfig& config,
                                               const std::string& prefix);
 [[nodiscard]] DenseWeights bind_dense(Bindings& bindings, std::uint64_t hidden,
