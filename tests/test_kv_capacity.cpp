@@ -43,10 +43,27 @@ int main() {
                   explicit_capacity.runtime_reservation_bytes == 1128,
               "explicit KV capacity did not use page-aligned token semantics");
 
+    // The headroom limits growth only; the minimum capacity needs no headroom.
+    const auto minimum_without_headroom =
+        ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50), curve, 1049);
+    failures += check(minimum_without_headroom.main_page_groups == 2 &&
+                          minimum_without_headroom.runtime_reservation_bytes == 1000 &&
+                          minimum_without_headroom.planned_slack_bytes == 49,
+                      "automatic KV capacity must keep the minimum when headroom does not fit");
+
+    const auto headroom_limits_growth =
+        ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50), curve, 1177);
+    failures += check(headroom_limits_growth.main_page_groups == 2,
+                      "automatic KV capacity grew into the headroom");
+    const auto first_growth_step =
+        ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50), curve, 1178);
+    failures += check(first_growth_step.main_page_groups == 3,
+                      "automatic KV capacity missed a growth step that leaves the headroom");
+
     bool insufficient_rejected = false;
     try {
         (void)ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50), curve,
-                                                   1049);
+                                                   999);
     } catch (const std::invalid_argument&) { insufficient_rejected = true; }
     failures += check(insufficient_rejected,
                       "automatic KV capacity accepted less than the minimum reservation");

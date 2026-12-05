@@ -88,32 +88,33 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
         }
         pages = explicit_page_groups(policy, curve);
         break;
-    case KvCapacityMode::Automatic:
-        if (available_runtime_bytes < policy.automatic_headroom_bytes) {
-            throw std::invalid_argument(
-                "automatic KV headroom requires " +
-                std::to_string(policy.automatic_headroom_bytes) + " bytes, but only " +
-                std::to_string(available_runtime_bytes) + " bytes are available after weights");
-        }
-        capacity_budget -= policy.automatic_headroom_bytes;
-        if (capacity_budget < curve.minimum_device_reservation_bytes) {
+    case KvCapacityMode::Automatic: {
+        // The minimum capacity is the one `max_context` requires and is a hard requirement, exactly
+        // as under an explicit policy: the headroom never takes it away. The headroom is a sizing
+        // reserve that only limits growth beyond the minimum.
+        if (available_runtime_bytes < curve.minimum_device_reservation_bytes) {
             throw std::invalid_argument(
                 "minimum Engine runtime reservation requires " +
-                std::to_string(curve.minimum_device_reservation_bytes) + " bytes in addition to " +
-                std::to_string(policy.automatic_headroom_bytes) +
-                " bytes of automatic headroom, but only " +
+                std::to_string(curve.minimum_device_reservation_bytes) + " bytes, but only " +
                 std::to_string(available_runtime_bytes) + " bytes are available after weights");
         }
         if (curve.minimum_main_page_groups < curve.maximum_main_page_groups) {
+            const std::size_t growth_budget =
+                available_runtime_bytes > policy.automatic_headroom_bytes
+                    ? available_runtime_bytes - policy.automatic_headroom_bytes
+                    : 0;
             const std::size_t additional =
-                (capacity_budget - curve.minimum_device_reservation_bytes) /
-                curve.bytes_per_additional_main_page_group;
+                growth_budget > curve.minimum_device_reservation_bytes
+                    ? (growth_budget - curve.minimum_device_reservation_bytes) /
+                          curve.bytes_per_additional_main_page_group
+                    : 0;
             const std::uint64_t candidate =
                 static_cast<std::uint64_t>(curve.minimum_main_page_groups) + additional;
             pages = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(candidate, curve.maximum_main_page_groups));
         }
         break;
+    }
     default:
         throw std::invalid_argument("unknown KV capacity policy");
     }

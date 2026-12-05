@@ -1025,7 +1025,7 @@ network serialization run outside the GPU executor and do not delay formation of
 
 `--max-context` is each sequence's logical ceiling. `--kv-capacity` fixes the shared Main Text KV
 pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
-and leaves 1 GiB of sizing headroom; omitting the option makes it follow `--max-context`. Capacity
+and keeps 1 GiB of sizing headroom free of growth beyond one `--max-context` sequence; omitting the option makes it follow `--max-context`. Capacity
 resolves once at startup.
 
 Admission reserves the full prompt-plus-effective-output page entitlement through request
