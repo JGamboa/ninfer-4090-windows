@@ -355,8 +355,17 @@ layer, 10 layers, 1040 B per token (FP8 Row256 K+V, padded), random run starts; 
 Zero-copy kernel reads plateau at 12-13 GB/s for every run length (1 to 64 tokens), 0.17 ms per layer
 and 1.7 ms per step at 0 % hot-cache hits (0.82 ms at 50 %, 0.16 ms at 90 %). One `cudaMemcpyAsync`
 per run is far slower (1.1 GB/s at 4-token runs). Serial on top of a 5.9 ms step (170 tok/s) this
-gives about 132, 149 and 166 tok/s at 0, 50 and 90 % hits. Selection hit rate between consecutive
-steps was not measured.
+gives about 132, 149 and 166 tok/s at 0, 50 and 90 % hits.
+
+Real selection overlap (exact QSA selection dumped per decode step and layer; KV fp8, MTP off, greedy,
+255 steps per run; chat, code and needle-ledger prompts of 7K to 72K tokens). Median share of a step's
+512 selected blocks already selected before, at contexts of 27K to 72K: 0.60-0.68 versus the previous
+step (about 152-155 tok/s by the model above), 0.79-0.84 versus the union of the last 4 steps (38-43 MB
+for 10 layers), 0.85-0.89 for the last 8. A per-layer block LRU of 2048 blocks (85 MB) reaches 0.89-0.94
+(165-167 tok/s); 4096 blocks (170 MB) 0.95-0.975. Selected blocks are sticky, not recent: only 6-8 % fall
+in the last 2048 tokens beyond 27K, so a local-window cache adds 1-2 points. The tok/s figures use the
+linear miss-cost model and ignore cache lookup and update cost. Not measured: MTP (several columns per
+step), real multi-turn sessions, and an actual host-resident implementation.
 
 ## Not yet qualified
 
