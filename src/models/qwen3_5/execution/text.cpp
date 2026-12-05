@@ -2,6 +2,7 @@
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
+#include "models/qwen3_5/execution/hyper_connection.h"
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/workspace.h"
@@ -250,9 +251,12 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
     final_norm_ = &parameters_.text.final_norm;
     lm_head_    = &parameters_.text.output_head;
     mtp_        = parameters_.mtp ? &*parameters_.mtp : nullptr;
-    if (hyper() && (mtp_enabled() || parameters_.mtp || parameters_.draft)) {
+    if (hyper() && (parameters_.draft || parameters_.proposal)) {
         throw std::invalid_argument(
-            "Qwen4 hyper-connection execution has no MTP or speculative draft route yet");
+            "Qwen4 hyper-connection execution supports only the MTP draft with the full output head");
+    }
+    if (hyper() && parameters_.mtp && !parameters_.mtp->hyper) {
+        throw std::invalid_argument("Qwen4 MTP parameters have no hyper-connection draft layer");
     }
     if (mtp_enabled() && mtp_ == nullptr) {
         throw std::invalid_argument("MTP state requires selected MTP parameters");
@@ -422,6 +426,19 @@ void TextContext::mtp_forward_core(const Tensor& ids, const Tensor& hidden, cons
     nvtx::ScopedRange forward_range(nvtx::Name::MtpForward, nvtx::Category::Mtp,
                                     static_cast<std::uint64_t>(ids.numel()));
     auto scratch_scope = work_.scope();
+    if (hyper()) {
+        const int T = static_cast<int>(ids.numel());
+        ScopedPositions cache_binding(active_cache_positions_, positions);
+        // Multimodal bindings keep all three Text MRoPE axes ([T,3]); otherwise 1-D [T].
+        const Tensor rope_flat = rope_positions.numel() == 3 * static_cast<std::int64_t>(T)
+                                     ? rope_positions.view({T, 3})
+                                     : rope_positions.view({T});
+        ScopedPositions rope_binding(active_rope_positions_, rope_flat);
+        ScopedEnvelope envelope_binding(active_causal_attention_envelope_, envelope);
+        Tensor streams = mtp_hidden.view({dimension(config_.carried_hidden_width()), T});
+        hyper_mtp_core(ids, hidden, input_embeddings, streams);
+        return;
+    }
     Tensor x;
     Tensor ah;
     mtp_forward_stem(ids, hidden, input_embeddings, x, ah);
@@ -442,7 +459,7 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
     nvtx::ScopedRange mtp_prefill_range(nvtx::Name::PrefillMtpChunk, nvtx::Category::Mtp,
                                         static_cast<std::uint64_t>(T));
     require_tensor_shape(ids, DType::I32, {T}, "MTP prefill ids");
-    require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), T},
+    require_tensor_shape(hidden, DType::BF16, {dimension(config_.carried_hidden_width()), T},
                          "MTP prefill hidden");
     require_tensor_shape(positions, DType::I32, {T}, "MTP prefill positions");
     if (rope_positions.dtype != DType::I32 || rope_positions.ne[0] != T ||
@@ -455,7 +472,8 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
         if (final_hidden == nullptr || logits == nullptr || draft_token == nullptr) {
             throw std::invalid_argument("MTP final prefill outputs are required");
         }
-        require_tensor_shape(*final_hidden, DType::BF16, {dimension(config_.hidden_size), 1},
+        require_tensor_shape(*final_hidden, DType::BF16,
+                             {dimension(config_.carried_hidden_width()), 1},
                              "MTP final prefill hidden");
         require_tensor_shape(*logits, DType::BF16, {dimension(config_.vocab_size), 1},
                              "MTP final prefill logits");
@@ -464,6 +482,27 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
 
     cudaStream_t s     = ctx_.stream;
     auto scratch_scope = work_.scope();
+    if (hyper()) {
+        // The draft layer appends K/V and index keys for every prompt column; only the final
+        // chunk's last column proposes.
+        Tensor streams = work_.alloc(DType::BF16, {dimension(config_.carried_hidden_width()), T});
+        {
+            ScopedPositions cache_binding(active_cache_positions_, positions);
+            const Tensor rope_flat = rope_positions.numel() == 3 * static_cast<std::int64_t>(T)
+                                         ? rope_positions.view({T, 3})
+                                         : rope_positions.view({T});
+            ScopedPositions rope_binding(active_rope_positions_, rope_flat);
+            ScopedEnvelope envelope_binding(active_causal_attention_envelope_, envelope);
+            hyper_mtp_core(ids, hidden, input_embeddings, streams);
+        }
+        if (final_chunk) {
+            Tensor last = streams.slice(1, T - 1, 1);
+            CUDA_CHECK(cudaMemcpyAsync(final_hidden->data, last.data, last.bytes(),
+                                       cudaMemcpyDeviceToDevice, s));
+            proposal_argmax(*final_hidden, *logits, *draft_token);
+        }
+        return;
+    }
     Tensor x_last;
     Tensor ah_last;
     if (final_chunk) {
@@ -565,12 +604,23 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
 void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& proposal_tokens) {
     auto proposal_scope = work_.scope();
     const int T         = hidden.ne[1];
-    require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), T},
+    require_tensor_shape(hidden, DType::BF16, {dimension(config_.carried_hidden_width()), T},
                          "proposal hidden");
     require_tensor_shape(proposal_tokens, DType::I32, {T}, "proposal tokens");
     require_tensor_window(logits, DType::BF16, dimension(config_.vocab_size), T, "proposal logits");
     nvtx::ScopedRange proposal_range(nvtx::Name::MtpProposal, nvtx::Category::Mtp,
                                      static_cast<std::uint64_t>(T));
+    if (hyper()) {
+        // `hidden` holds the draft's pre-mixer streams: its own final mixer feeds the head.
+        Tensor mixed = work_.alloc(DType::BF16, {dimension(config_.hidden_size), T});
+        gated_residual(config_, mtp_->hyper->final_residual, hidden, mixed, nullptr, work_,
+                       ctx_.stream);
+        Tensor output_logits = matrix_window(logits, T);
+        project(mixed, mtp_->output_head, output_logits, work_, ctx_.stream);
+        ops::argmax(output_logits, proposal_tokens,
+                    dimension(parameters_.model.resources().public_token_count), ctx_.stream);
+        return;
+    }
     if (proposal_head_ != nullptr) {
         Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, T});
         project(hidden, *proposal_head_, proposal_logits, work_, ctx_.stream);
@@ -605,8 +655,9 @@ void TextContext::mtp_forward_batch(const Tensor& ids, const Tensor& hidden,
     }
     require_tensor_shape(ids, DType::I32, {T}, "MTP ids");
     require_tensor_shape(positions, DType::I32, {T}, "MTP positions");
-    require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), T}, "MTP hidden");
-    require_tensor_shape(mtp_hidden, DType::BF16, {dimension(config_.hidden_size), T},
+    require_tensor_shape(hidden, DType::BF16, {dimension(config_.carried_hidden_width()), T},
+                         "MTP hidden");
+    require_tensor_shape(mtp_hidden, DType::BF16, {dimension(config_.carried_hidden_width()), T},
                          "MTP output hidden");
     if (logits_column >= T) { throw std::invalid_argument("MTP logits column out of range"); }
     if (logits_column >= 0) {
@@ -648,9 +699,9 @@ void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previou
     if (batch_mtp_kv_ == nullptr) { throw std::runtime_error("MTP forward is not enabled"); }
     require_tensor_shape(token, DType::I32, {1}, "MTP AR token");
     require_tensor_shape(position, DType::I32, {1}, "MTP AR position");
-    require_tensor_shape(previous_hidden, DType::BF16, {dimension(config_.hidden_size), 1},
-                         "MTP AR previous hidden");
-    require_tensor_shape(mtp_hidden, DType::BF16, {dimension(config_.hidden_size), 1},
+    require_tensor_shape(previous_hidden, DType::BF16,
+                         {dimension(config_.carried_hidden_width()), 1}, "MTP AR previous hidden");
+    require_tensor_shape(mtp_hidden, DType::BF16, {dimension(config_.carried_hidden_width()), 1},
                          "MTP AR output hidden");
     require_tensor_shape(logits, DType::BF16, {dimension(config_.vocab_size), 1}, "MTP AR logits");
     require_tensor_shape(draft_token, DType::I32, {1}, "MTP AR draft token");
@@ -852,7 +903,8 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidd
         throw std::invalid_argument("MTP decode batch shape is outside the supported domain");
     }
     require_tensor_shape(ids, DType::I32, {width, batch}, "MTP decode batch ids");
-    require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), width, batch},
+    require_tensor_shape(hidden, DType::BF16,
+                         {dimension(config_.carried_hidden_width()), width, batch},
                          "MTP decode batch target hidden");
     require_tensor_shape(cache_positions, DType::I32, {width, batch},
                          "MTP decode batch cache positions");
@@ -860,7 +912,8 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidd
                          "MTP decode batch RoPE positions");
     require_tensor_shape(valid_columns, DType::I32, {batch}, "MTP decode batch valid columns");
     require_tensor_shape(kv_table_rows, DType::I32, {batch}, "MTP decode batch KV rows");
-    require_tensor_shape(mtp_hidden, DType::BF16, {dimension(config_.hidden_size), width, batch},
+    require_tensor_shape(mtp_hidden, DType::BF16,
+                         {dimension(config_.carried_hidden_width()), width, batch},
                          "MTP decode batch hidden");
 
     ScopedValue<const Tensor*> backend_binding(active_backend_kv_table_rows_, &kv_table_rows);
@@ -872,12 +925,16 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidd
 
 void TextContext::mtp_propose_batch(const Tensor& hidden, Tensor& logits, Tensor& draft_tokens) {
     const std::int32_t batch = hidden.ne[1];
-    require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), batch},
+    require_tensor_shape(hidden, DType::BF16, {dimension(config_.carried_hidden_width()), batch},
                          "MTP proposal batch hidden");
     require_tensor_shape(logits, DType::BF16, {dimension(config_.vocab_size), batch},
                          "MTP proposal batch logits");
     require_tensor_shape(draft_tokens, DType::I32, {batch}, "MTP proposal batch tokens");
     proposal_argmax(hidden, logits, draft_tokens);
+}
+
+PagedKVBatchLayerView TextContext::attention_cache_view(int fidx) const {
+    return mtp_block_ ? batch_mtp_kv_->batch_layer_view(0) : batch_text_kv_->batch_layer_view(fidx);
 }
 
 void TextContext::dense_causal_attention(const Tensor& qn, const Tensor& kn, const Tensor& v,
@@ -916,7 +973,7 @@ void TextContext::dense_causal_attention(const Tensor& qn, const Tensor& kn, con
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_,
+            attention_cache_view(fidx), *active_causal_attention_envelope_, work_,
             a_batch, s);
     } else {
         ops::causal_softmax_attention(
@@ -925,7 +982,7 @@ void TextContext::dense_causal_attention(const Tensor& qn, const Tensor& kn, con
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx), *active_causal_attention_envelope_, work_, a,
+            attention_cache_view(fidx), *active_causal_attention_envelope_, work_, a,
             s);
     }
 }
@@ -1467,8 +1524,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     for (int i = 1; i < static_cast<int>(mtp_proposal_extent_); ++i) {
                         Tensor prev_token = io_.mtp->draft_tokens.slice(0, i - 1, 1);
                         Tensor next_token = io_.mtp->draft_tokens.slice(0, i, 1);
-                        Tensor next_hidden =
-                            work_.alloc(DType::BF16, {dimension(config_.hidden_size), 1});
+                        Tensor next_hidden = work_.alloc(
+                            DType::BF16, {dimension(config_.carried_hidden_width()), 1});
                         const auto ar_visible = static_cast<std::uint32_t>(base_i + T + i);
                         const ops::CausalAttentionExecutionEnvelope ar_envelope{ar_visible,
                                                                                 ar_visible};

@@ -493,19 +493,24 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
         if (out.text.architecture == Architecture::Qwen4Moe &&
-            (options.vision || options.speculative != SpeculativeBackend::None)) {
-            // Qwen4 Text generation is implemented; its vision tower, MTP draft head and masked
-            // drafts are not (docs/maintainer/qwen4-model.md, implementation status).
+            (options.vision || (options.speculative != SpeculativeBackend::None &&
+                                options.speculative != SpeculativeBackend::Mtp))) {
+            // Qwen4 Text generation and MTP self-speculation are implemented; its vision tower
+            // and masked drafts are not (docs/maintainer/qwen4-model.md, implementation status).
             throw ArtifactError(
-                "Qwen4 supports Text generation without Vision or speculative decoding");
+                "Qwen4 supports Text generation with optional MTP speculation, without Vision "
+                "or masked drafts");
         }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;
             require_members(config, {"architectures"}, {}, "MTP config");
-            if (architecture(config) != (out.text.architecture == Architecture::Qwen3_5Moe
-                                             ? "Qwen3_5MoeMTP"
-                                             : "Qwen3_5MTP")) {
+            const char* expected = out.text.architecture == Architecture::Qwen4Moe
+                                       ? "Qwen4MoeMTP"
+                                       : (out.text.architecture == Architecture::Qwen3_5Moe
+                                              ? "Qwen3_5MoeMTP"
+                                              : "Qwen3_5MTP");
+            if (architecture(config) != expected) {
                 throw ArtifactError("MTP architecture differs from target mathematics");
             }
         }

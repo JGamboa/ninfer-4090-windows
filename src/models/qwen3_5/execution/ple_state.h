@@ -29,16 +29,25 @@ struct PleRuntime {
     std::uint8_t* staging       = nullptr;
     std::size_t staging_bytes   = 0;
 
+    // Speculative verify binds the same pointer to FP8_E4M3FN [embed_dim, W*B], column b*W+j the
+    // rows of lane b's j-th verify column.
     // Ordinary decode: device FP8_E4M3FN [embed_dim, batch], column b the rows of lane b's input
     // token, hashed by the Program's ingress with gather_ple_rows (ple_rows.h) from that lane's
     // last PleConfig::history() committed tokens plus the input token (a new request's history is
     // EOS) and uploaded before the round, outside the captured Graph.
     const Tensor* decode_rows = nullptr;
+
+    // Speculative verify: per PLE layer a BF16 buffer holding at least C*W*B elements (C = S*H,
+    // W the round width, B the lanes). A verify round binds the contiguous [C,W,B] prefix to
+    // ple_conv_residual_record and the host fold commits the accepted prefix of it.
+    std::span<const Tensor> records;
 };
 
 struct Qwen4Runtime {
     PleRuntime ple;
     QsaCacheView qsa;
+    // BF16 [Di,64,1,pages] index-key plane of the MTP layer's cache (empty without MTP).
+    Tensor mtp_index_pages;
     // FP32 [S, max_columns] filled with 1.0f. When present the stream broadcast of the embedding
     // is a kernel (zero, then a unit injection) so CUDA Graph updates stay legal across
     // workspace layouts; absent, it is a strided copy (prefill, eager decode).

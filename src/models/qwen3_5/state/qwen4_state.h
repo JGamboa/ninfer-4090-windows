@@ -56,22 +56,29 @@ inline constexpr std::uint32_t kPleRowBytes = 2048;
 
 struct Qwen4StateLayout {
     TensorRegion stream_ones; // FP32 [S, ones_columns]
+    // Speculative verify: BF16 [S*H, record_columns] per PLE layer (absent without PLE or
+    // speculation); a round of W columns over B lanes uses the first W*B columns.
+    std::vector<TensorRegion> ple_records;
     std::int32_t ones_columns     = 0;
     std::size_t ple_staging_bytes = 0;
 };
 
 // Plans the persistent buffers. `ones_columns` is the widest column count broadcast into the
-// streams in one call: a Prefill chunk or one decode round over all lanes.
+// streams in one call: a Prefill chunk or one decode round over all lanes. `record_columns` is
+// the widest verify round (lanes x window columns) the PLE records must hold, 0 without
+// speculation.
 [[nodiscard]] Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& config,
                                                 std::uint32_t prefill_chunk,
-                                                std::uint32_t ones_columns);
+                                                std::uint32_t ones_columns,
+                                                std::uint32_t record_columns);
 
 class Qwen4State {
 public:
     // Binds the views and uploads the constant stream-ones tensor on `stream` (synchronizes it).
+    // `mtp_kv` is the draft layer's cache, null without MTP.
     Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout, const TextConfig& config,
                const StateImageDevicePool& states, const PagedKVCache& text_kv,
-               cudaStream_t stream);
+               const PagedKVCache* mtp_kv, cudaStream_t stream);
 
     Qwen4State(const Qwen4State&)            = delete;
     Qwen4State& operator=(const Qwen4State&) = delete;
@@ -83,6 +90,10 @@ public:
     }
     // Per Main attention layer in compact order: BF16 [Di, 64, 1, pages] index-key planes.
     [[nodiscard]] const std::vector<Tensor>& index_pages() const noexcept { return index_pages_; }
+    // Per PLE layer: BF16 [S*H, record_columns] verify records (empty without speculation).
+    [[nodiscard]] const std::vector<Tensor>& ple_records() const noexcept { return ple_records_; }
+    // BF16 [Di, 64, 1, pages] index-key plane of the draft layer; empty without MTP.
+    [[nodiscard]] const Tensor& mtp_index_pages() const noexcept { return mtp_index_pages_; }
     // FP32 [S, ones_columns] of ones.
     [[nodiscard]] const Tensor& stream_ones() const noexcept { return stream_ones_; }
     // Pinned host staging for the FP8 rows one Prefill chunk gathers: at least
@@ -93,6 +104,8 @@ public:
 private:
     std::vector<Tensor> ple_conv_states_;
     std::vector<Tensor> index_pages_;
+    std::vector<Tensor> ple_records_;
+    Tensor mtp_index_pages_;
     Tensor stream_ones_;
     std::optional<PinnedHostBuffer> ple_staging_;
     std::uint8_t* ple_staging_pointer_ = nullptr;

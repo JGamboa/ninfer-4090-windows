@@ -159,7 +159,9 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
 
         layout.mtp_decode.emplace();
         MtpDecodeStateLayout& decode = *layout.mtp_decode;
-        decode.ingress = builder.add(sizeof(MtpDecodeIngress), kArenaAlign, "MTP decode ingress");
+        decode.ple_rows = layout.spec.ple_rows;
+        decode.ingress  = builder.add(mtp_ingress_bytes(layout.spec.ple_rows), kArenaAlign,
+                                      "MTP decode ingress");
         decode.egress  = builder.add(sizeof(MtpDecodeEgress), kArenaAlign, "MTP decode egress");
         const auto batch =
             checked_i32(layout.spec.batch_capacity, "RoundState MTP batch capacity exceeds int32");
@@ -278,6 +280,7 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     const auto width          = verify_drafts + 1;
     const auto steps          = std::max(drafts - 1, 1);
     ingress                   = layout.ingress.bind(backing);
+    ingress_bytes             = mtp_ingress_bytes(layout.ple_rows);
     egress                    = layout.egress.bind(backing);
     const auto ingress_tensor = [&](std::size_t offset, DType dtype,
                                     std::initializer_list<std::int32_t> shape) {
@@ -311,6 +314,10 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     rope_deltas = ingress_tensor(offsetof(MtpDecodeIngress, rope_deltas), DType::I32, {batch});
     sampling    = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const unsigned char*>(ingress.data) + offsetof(MtpDecodeIngress, sampling));
+    if (layout.ple_rows) {
+        ple_rows = ingress_tensor(offsetof(MtpDecodeIngress, ple_rows), DType::FP8_E4M3FN,
+                                  {static_cast<std::int32_t>(kPleRowBytes), width * batch});
+    }
 
     licensed_tokens =
         egress_tensor(offsetof(MtpDecodeEgress, licensed_tokens), DType::I32, {width, batch});

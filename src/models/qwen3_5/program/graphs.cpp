@@ -361,7 +361,9 @@ void ProgramImpl::prepare_graphs() {
     }
 
     if (speculative_backend == SpeculativeBackend::Mtp) {
-        const auto planned_profiles = mtp_graph_profiles(capacity, draft_window);
+        const auto& qsa_config    = parameters.model.config().text.qsa;
+        const std::uint32_t sparse_threshold = qsa_config ? qsa_config->dense_equivalent_extent() : 0U;
+        const auto planned_profiles = mtp_graph_profiles(capacity, draft_window, sparse_threshold);
         validate_graph_profiles(planned_profiles, capacity - 1, "MTP");
         execution::MtpBatchContext mtp_state{execution_core(),
                                              decoder->text_kv,
@@ -391,7 +393,7 @@ void ProgramImpl::prepare_graphs() {
                         ? planned_profiles
                         : mtp_wide_graph_profiles(capacity, draft_window, verify_drafts,
                                                   batch_size, text_attention_geometry(parameters),
-                                                  kv_storage);
+                                                  kv_storage, sparse_threshold);
                 validate_graph_profiles(batch_profiles, capacity - 1, "MTP wide");
                 for (const GraphExecutionProfile planned : batch_profiles) {
                     family.profiles.emplace_back();

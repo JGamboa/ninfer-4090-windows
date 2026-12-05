@@ -268,7 +268,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             (plan.speculative_backend == SpeculativeBackend::None ? 1U : plan.draft_window + 1U);
         out.qwen4 = qwen3_5::plan_qwen4_state(
             builder, config, static_cast<std::uint32_t>(effective_prefill_chunk),
-            std::max(static_cast<std::uint32_t>(effective_prefill_chunk), round_columns));
+            std::max(static_cast<std::uint32_t>(effective_prefill_chunk), round_columns),
+            plan.speculative_backend == SpeculativeBackend::Mtp
+                ? plan.max_concurrency * (plan.verify_window + 1U)
+                : 0U);
     }
     if (plan.causal_scoring) {
         out.score_hidden =
@@ -351,11 +354,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             query.batch     = batch_size;
             query.min_width = min_width;
             query.max_width = max_width;
-            if (path == GdnWorkspacePath::ReplayRecord) {
-                throw std::logic_error("Qwen4 has no ReplaySSM verify workspace");
-            }
-            query.gdn_path   = path == GdnWorkspacePath::Snapshot ? execution::HyperGdnPath::Snapshot
-                                                                  : execution::HyperGdnPath::Prefill;
+            query.gdn_path = path == GdnWorkspacePath::Snapshot
+                                 ? execution::HyperGdnPath::Snapshot
+                                 : (path == GdnWorkspacePath::ReplayRecord
+                                        ? execution::HyperGdnPath::Record
+                                        : execution::HyperGdnPath::Prefill);
             query.kv_storage = plan.kv_storage;
             query.envelope   = envelope;
             for (std::size_t index = 0; index < parameters.text.layers.size(); ++index) {
@@ -430,7 +433,33 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         linear_scratch(layout, parameters.mtp->output, first, last);
         scratch(layout, execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, true));
     };
+    // Qwen4 draft: the stem, the one hyper block and the final stream mixer replace the Qwen3.5
+    // MTP layer walks below.
+    const auto hyper_mtp_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
+                                    std::int32_t batch, std::int32_t width,
+                                    ops::CausalAttentionExecutionEnvelope envelope,
+                                    bool preembedded) {
+        auto core = layout.scope();
+        scratch(layout, execution::hyper_mtp_stem_workspace_bytes(parameters, 1, tokens,
+                                                                  !preembedded));
+        execution::HyperWorkspaceQuery query;
+        query.first      = 1;
+        query.last       = tokens;
+        query.batch      = batch;
+        query.min_width  = batch == 1 ? 1 : width;
+        query.max_width  = width;
+        query.kv_storage = plan.kv_storage;
+        query.envelope   = envelope;
+        scratch(layout, execution::hyper_mtp_block_workspace_bytes(parameters, query));
+    };
     const auto proposal_scratch = [&](WorkspaceLayoutBuilder& layout, std::int32_t columns) {
+        if (config.hyper_connection) {
+            scratch(layout, execution::hyper_mtp_final_workspace_bytes(parameters, columns, columns));
+            auto head = layout.scope();
+            matrix(layout, DType::BF16, dimension(config.hidden_size), columns);
+            linear_scratch(layout, parameters.mtp->output_head, columns, columns);
+            return;
+        }
         if (plan.proposal_head == ProposalHead::Optimized) {
             matrix(layout, DType::BF16, dimension(parameters.proposal->rows), columns);
             linear_scratch(layout, parameters.proposal->head, columns, columns);
@@ -445,6 +474,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     };
     const auto mtp_full_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
                                    ops::CausalAttentionExecutionEnvelope envelope) {
+        if (config.hyper_connection) {
+            hyper_mtp_core(layout, tokens, 1, tokens, envelope, false);
+            return;
+        }
         auto core = layout.scope();
         mtp_stem(layout, tokens, false);
         (void)workspace::mtp_attention_projection(layout, config, tokens);
@@ -473,6 +506,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto mtp_prefill_chunk = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
                                        std::int32_t last, bool preembedded) {
         auto call = layout.scope();
+        if (config.hyper_connection) {
+            matrix(layout, DType::BF16, dimension(config.residual_width()), last);
+            hyper_mtp_core(layout, last, 1, last, text_envelope, preembedded);
+            proposal_scratch(layout, 1);
+            return;
+        }
         matrix(layout, DType::BF16, dimension(config.hidden_size), 1);
         matrix(layout, DType::BF16, dimension(config.hidden_size), 1);
         {
@@ -577,14 +616,22 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
              ++batch) {
             const std::int32_t aggregate = batch * mtp_verify;
             WorkspaceLayoutBuilder target;
-            matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
+            if (config.hyper_connection) {
+                (void)workspace::hyper_decode_roots(target, config, aggregate);
+            } else {
+                matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
+            }
             target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
                         GdnWorkspacePath::ReplayRecord, batch, mtp_verify, mtp_verify,
                         text_envelope);
 
             const auto mtp_decode_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t width) {
                 const std::int32_t tokens = batch * width;
-                auto core                 = layout.scope();
+                if (config.hyper_connection) {
+                    hyper_mtp_core(layout, tokens, batch, width, text_envelope, false);
+                    return;
+                }
+                auto core = layout.scope();
                 mtp_stem(layout, tokens, false);
                 (void)workspace::mtp_attention_projection(layout, config, tokens);
                 scratch(layout, execution::mtp_projection_workspace_bytes(
@@ -831,8 +878,12 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                                         std::to_string(text.qsa->dense_equivalent_extent()) +
                                         " tokens require bf16 or fp8 KV");
         }
-        if (options.speculative.backend != SpeculativeBackend::None) {
-            throw std::invalid_argument("Qwen4 does not support speculative decoding yet");
+        if (options.speculative.backend != SpeculativeBackend::None &&
+            options.speculative.backend != SpeculativeBackend::Mtp) {
+            throw std::invalid_argument("Qwen4 supports only MTP speculative decoding");
+        }
+        if (options.speculative.proposal_head != ProposalHead::Full) {
+            throw std::invalid_argument("Qwen4 MTP uses the full output head only");
         }
     }
     if (options.prefill_chunk == 0 || options.prefill_chunk % kPrefillChunkAlignment != 0) {
@@ -994,9 +1045,13 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                     },
                     "MTP graph allowance");
             };
+            const auto& impl_qsa = impl->parameters->model.config().text.qsa;
+            const std::uint32_t impl_sparse_threshold =
+                impl_qsa ? impl_qsa->dense_equivalent_extent() : 0U;
             impl->graph_allowance_bytes = checked_mul(
                 width_allowance(impl->draft_window,
-                                mtp_graph_profiles(impl->capacity, impl->draft_window)),
+                                mtp_graph_profiles(impl->capacity, impl->draft_window,
+                                                   impl_sparse_threshold)),
                 impl->max_concurrency, "MTP exact-b graph allowance");
             if (impl->verify_window > impl->draft_window) {
                 for (std::uint32_t batch_size = 1; batch_size <= impl->max_concurrency;
@@ -1008,7 +1063,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                             impl->capacity, impl->draft_window,
                                             impl->verify_window, batch_size,
                                             text_attention_geometry(*impl->parameters),
-                                            impl->kv_storage)),
+                                            impl->kv_storage, impl_sparse_threshold)),
                         "MTP wide graph allowance");
                 }
             }

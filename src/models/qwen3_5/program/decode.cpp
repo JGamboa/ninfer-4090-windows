@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -194,6 +195,30 @@ void ProgramImpl::gather_decode_ple_rows(const SequenceState& sequence, std::uin
         ple, *text.ple,
         std::span<const int>(sequence.ledger.data() + origin, sequence.ledger.size() - origin),
         origin, frontier, 1, ordinary_host_ingress->ple_rows.data() + row * qwen3_5::kPleRowBytes);
+}
+
+void ProgramImpl::gather_mtp_ple_rows(const SequenceState& sequence, std::uint32_t frontier,
+                                      std::span<const TokenId> drafts, std::uint32_t width,
+                                      std::size_t row) {
+    const auto& text = parameters.model.config().text;
+    if (sequence.ledger.size() != static_cast<std::size_t>(frontier) + 1U ||
+        drafts.size() + 1U > width) {
+        throw std::logic_error("Qwen4 verify ledger does not end at its execution frontier");
+    }
+    const std::size_t history = text.ple->history();
+    const std::size_t origin  = frontier > history ? frontier - history : 0;
+    std::vector<int> window(sequence.ledger.begin() + static_cast<std::ptrdiff_t>(origin),
+                            sequence.ledger.end());
+    window.insert(window.end(), drafts.begin(), drafts.end());
+    const auto& ple = *parameters.text.layers[text.ple->layers.front().layer].hyper->ple;
+    std::uint8_t* columns =
+        mtp_host_ingress->ple_rows.data() + row * width * qwen3_5::kPleRowBytes;
+    const std::size_t live = drafts.size() + 1U;
+    execution::gather_ple_rows(ple, *text.ple, window, origin, frontier, live, columns);
+    for (std::size_t column = live; column < width; ++column) {
+        std::memcpy(columns + column * qwen3_5::kPleRowBytes,
+                    columns + (live - 1U) * qwen3_5::kPleRowBytes, qwen3_5::kPleRowBytes);
+    }
 }
 
 void ProgramImpl::copy_round_token() {
@@ -544,6 +569,14 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 const std::uint32_t position = frontier + std::min(j, extent);
                 mtp_host_ingress->target_rope_positions[row * width + j] =
                     checked_i32(position, "MTP batch RoPE position") + sequence.rope_delta;
+            }
+            if (qwen4_runtime) {
+                std::array<TokenId, kMtpVerifyMaximumDrafts> live_drafts{};
+                std::copy_n(row_drafts.data() + row * kMtpVerifyMaximumDrafts, extent,
+                            live_drafts.begin());
+                gather_mtp_ple_rows(sequence, frontier,
+                                    std::span<const TokenId>(live_drafts.data(), extent), width,
+                                    row);
             }
             mtp_host_ingress->text_kv_table_rows[row] =
                 text_kv_addresses->bound_row(sequence.kv->text);

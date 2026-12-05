@@ -241,8 +241,11 @@ def qwen3_6_35b_a3b(model, recipe, sources):
 
 # Qwen4 parameters that stay BF16: the hyper-connection mixers, the QSA indexer projections (their
 # scores select tokens), the PLE projections, and the router/gate/GDN-gate projections that the
-# Qwen3.6 MoE recipe also leaves unquantized.
+# Qwen3.6 MoE recipe also leaves unquantized. The MTP stem projections ([2048,2048]) are BF16
+# because the Q8 Linear route has no registered shape for them.
 _QWEN4_BF16 = (
+    "/embedding_projection",
+    "/hidden_projection",
     "/gdn/a_projection",
     "/gdn/b_projection",
     "/moe/router",
@@ -269,8 +272,8 @@ def qwen4_35b_a3b(model, recipe, sources):
 
     Routed experts Q4 (down Q5, Q6 in layers 34, 38 and 39), embedding Q8, output head Q6, every
     other projection Q8; hyper-connection mixers, QSA indexer, PLE projections, routers, norms
-    and convolutions BF16. The MTP layer, when selected, takes the same assignments, with Q8
-    fusion projections. The PLE table is FP8 with one BF16 scale per layer (`quantize_ple_tables`).
+    and convolutions BF16. The MTP layer, when selected, takes the same assignments, with BF16
+    stem projections. The PLE table is FP8 with one BF16 scale per layer (`quantize_ple_tables`).
     """
     if model.config.get("architectures") != [RUNTIME_ARCHITECTURE]:
         raise ValueError("this official recipe requires Qwen4 mathematics")

@@ -114,7 +114,25 @@ void TextContext::hyper_ple(const PleParameters& p, std::uint32_t ple_index, Ten
     const Tensor pool = qwen4_->ple.conv_states[ple_index];
     if (ph == Phase::Verify) {
         if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
-            throw std::logic_error("Qwen4 speculative verify (PLE replay records) is not supported");
+            if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr ||
+                ple_index >= qwen4_->ple.records.size()) {
+                throw std::logic_error("Verify PLE records are not bound");
+            }
+            const std::int32_t channels = x.ne[0];
+            const Tensor& storage       = qwen4_->ple.records[ple_index];
+            const std::int64_t elements = static_cast<std::int64_t>(channels) *
+                                          active_sequence_width_ * active_sequence_batch_;
+            if (storage.data == nullptr || storage.numel() < elements) {
+                throw std::logic_error("PLE record buffer is smaller than the verify window");
+            }
+            const PleRecordState state{
+                pool, active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{},
+                *active_linear_state_source_slots_,
+                Tensor(storage.data, DType::BF16,
+                       {channels, active_sequence_width_, active_sequence_batch_}),
+                active_sequence_width_, active_sequence_batch_};
+            ple_layer(config_, p, *active_ple_rows_, x, state, work_, ctx_.stream);
+            return;
         }
         if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr ||
             active_linear_state_destination_slots_ == nullptr) {
@@ -182,14 +200,17 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
 
     Tensor attended = roots.attention.view({d, qh, T});
     const Tensor positions_batch = cache_positions.view({width, batch});
-    const auto cache             = batch_text_kv_->batch_layer_view(fidx);
-    const Tensor& index_pages    = qwen4_->qsa.layer(static_cast<std::uint32_t>(fidx));
+    const auto cache             = attention_cache_view(fidx);
+    const Tensor& index_pages =
+        mtp_block_ ? qwen4_->mtp_index_pages : qwen4_->qsa.layer(static_cast<std::uint32_t>(fidx));
+    const Tensor valid_columns =
+        active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
 
     // Index keys are stored for every token so later long-context steps can select them.
     Tensor index_key = roots.index_key;
     project(u, p.indexer->key, index_key, work_, s);
-    ops::qsa_index_append(index_key.view({di, width, batch}), positions_batch, kv_table_rows,
-                          index_pages, cache.block_tables, s);
+    ops::qsa_index_append(index_key.view({di, width, batch}), positions_batch, valid_columns,
+                          kv_table_rows, index_pages, cache.block_tables, Tensor{}, Tensor{}, s);
 
     const bool sparse = active_causal_attention_envelope_->max_visible_keys >
                         qsa.dense_equivalent_extent();
@@ -198,11 +219,9 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
         dense_causal_attention(qn, kn, v, attended, fidx);
     } else {
         // causal_softmax_attention appends K/V itself; the sparse route appends explicitly.
-        if (active_sequence_batch_ != 0) {
-            const Tensor valid =
-                active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        if (active_sequence_batch_ != 0 || mtp_block_) {
             ops::kv_cache_append(kn.view({d, kvh, width, batch}), v.view({d, kvh, width, batch}),
-                                 positions_batch, valid, kv_table_rows, cache, s);
+                                 positions_batch, valid_columns, kv_table_rows, cache, s);
         } else {
             if (!kv_.valid()) {
                 throw std::logic_error("QSA prefill requires the sequence KV view");
@@ -306,12 +325,67 @@ void TextContext::hyper_layers(Tensor& x, Phase ph) {
     }
 }
 
+// Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): qwen4_exp_mtp_core, the draft stem
+// structure (embedding/hidden norms, one hidden projection over [H,S*T] plus a broadcast embedding
+// projection injection, then one hyper block on the draft cache).
+void TextContext::hyper_mtp_core(const Tensor& ids, const Tensor& hidden,
+                                 const Tensor* input_embeddings, Tensor& streams) {
+    const auto& m    = *mtp_->hyper;
+    cudaStream_t s   = ctx_.stream;
+    const auto h     = dimension(config_.hidden_size);
+    const auto count = dimension(config_.hyper_connection->streams);
+    const int T      = static_cast<int>(ids.numel());
+    if (qwen4_ == nullptr || qwen4_->stream_ones.data == nullptr || qwen4_->stream_ones.ne[1] < T ||
+        qwen4_->mtp_index_pages.data == nullptr) {
+        throw std::logic_error("Qwen4 MTP requires the runtime stream broadcast and index plane");
+    }
+    {
+        auto stem        = work_.scope();
+        const auto roots = workspace::hyper_mtp_stem(work_, config_, T, input_embeddings == nullptr);
+        Tensor emb;
+        if (input_embeddings != nullptr) {
+            emb = input_embeddings->view({h, T});
+        } else {
+            emb = roots.embedding;
+            ops::embedding(ids.view({T}), *embed_, emb, s);
+        }
+        Tensor e          = roots.normalized_embedding;
+        Tensor normalized = roots.normalized_hidden;
+        ops::rmsnorm(emb, mtp_->embedding_norm, config_.rms_norm_eps, true, e, s);
+        ops::rmsnorm(hidden.view({h * count, T}), mtp_->hidden_norm, config_.rms_norm_eps, true,
+                     normalized, s);
+        Tensor projected = roots.projected_embedding;
+        project(e, m.embedding_projection, projected, work_, s);
+        // Stream s of every column: hidden_projection(normalized_s) + embedding_projection(e).
+        Tensor stream_columns = streams.view({h, count * T});
+        project(normalized.view({h, count * T}), m.hidden_projection, stream_columns, work_, s);
+        const Tensor ones = qwen4_->stream_ones.slice(1, 0, T);
+        ops::hyper_connection_inject(projected, ones, streams, s);
+    }
+    const Tensor& kv_table_rows = active_backend_kv_table_rows_ != nullptr
+                                      ? *active_backend_kv_table_rows_
+                                      : io_.backend_kv_table_row;
+    struct BlockBinding {
+        bool& flag;
+        const Tensor*& rows;
+        const Tensor* previous;
+        ~BlockBinding() {
+            flag = false;
+            rows = previous;
+        }
+    } block_binding{mtp_block_, active_kv_table_rows_, active_kv_table_rows_};
+    mtp_block_            = true;
+    active_kv_table_rows_ = &kv_table_rows;
+    std::uint32_t no_ple = 0;
+    hyper_block(m.layer, streams, Phase::Verify, parameters_.text.layers.size(), 0, no_ple);
+}
+
 // ---- Startup sizing ---------------------------------------------------------------------------
 
-std::size_t hyper_layer_workspace_bytes(const Parameters& parameters, std::size_t layer,
+namespace {
+
+std::size_t hyper_block_workspace_bytes(const TextConfig& config, const BlockParameters& block,
                                         const HyperWorkspaceQuery& q) {
-    const auto& config  = parameters.model.config().text;
-    const auto& block   = parameters.text.layers.at(layer);
     const auto& hyper_b = block.hyper.value();
     const auto first    = q.first;
     const auto last     = q.last;
@@ -375,6 +449,9 @@ std::size_t hyper_layer_workspace_bytes(const Parameters& parameters, std::size_
             if (q.gdn_path == HyperGdnPath::Snapshot) {
                 scratch(gdn_snapshot_workspace_bytes(gdn, *config.gdn, q.batch, q.min_width,
                                                      q.max_width));
+            } else if (q.gdn_path == HyperGdnPath::Record) {
+                scratch(gdn_record_workspace_bytes(gdn, *config.gdn, q.batch, q.min_width,
+                                                   q.max_width));
             } else {
                 (void)workspace::gdn_prefill_conv(layout, config, last);
                 scratch(gdn_projection_workspace_bytes(gdn, first, last));
@@ -399,6 +476,53 @@ std::size_t hyper_layer_workspace_bytes(const Parameters& parameters, std::size_
         }
         (void)workspace::hyper_output(layout, config, last);
         scratch(ffn_workspace_bytes(block.ffn, first, last));
+    }
+    return layout.peak_bytes(1);
+}
+
+} // namespace
+
+std::size_t hyper_layer_workspace_bytes(const Parameters& parameters, std::size_t layer,
+                                        const HyperWorkspaceQuery& q) {
+    return hyper_block_workspace_bytes(parameters.model.config().text,
+                                       parameters.text.layers.at(layer), q);
+}
+
+std::size_t hyper_mtp_block_workspace_bytes(const Parameters& parameters,
+                                            const HyperWorkspaceQuery& q) {
+    return hyper_block_workspace_bytes(parameters.model.config().text,
+                                       parameters.mtp->hyper.value().layer, q);
+}
+
+std::size_t hyper_mtp_stem_workspace_bytes(const Parameters& parameters, std::int32_t first,
+                                           std::int32_t last, bool allocate_embedding) {
+    const auto& config = parameters.model.config().text;
+    const auto& m      = parameters.mtp->hyper.value();
+    const auto streams = static_cast<std::int32_t>(config.hyper_connection->streams);
+    WorkspaceLayoutBuilder layout;
+    (void)workspace::hyper_mtp_stem(layout, config, last, allocate_embedding);
+    const auto scratch = std::max(linear_scratch(m.embedding_projection, first, last),
+                                  linear_scratch(m.hidden_projection, first * streams,
+                                                 last * streams));
+    if (scratch != 0) {
+        auto scope = layout.scope();
+        (void)layout.alloc_bytes(scratch);
+    }
+    return layout.peak_bytes(1);
+}
+
+std::size_t hyper_mtp_final_workspace_bytes(const Parameters& parameters, std::int32_t first,
+                                            std::int32_t last) {
+    const auto& config = parameters.model.config().text;
+    WorkspaceLayoutBuilder layout;
+    (void)workspace::post_mixer_hidden(layout, config, last); // the [H,last] mixed output
+    auto residual = layout.scope();
+    (void)workspace::gated_residual(layout, config, last, false);
+    const auto bytes =
+        gated_residual_scratch_bytes(parameters.mtp->hyper.value().final_residual, first, last);
+    if (bytes != 0) {
+        auto scope = layout.scope();
+        (void)layout.alloc_bytes(bytes);
     }
     return layout.peak_bytes(1);
 }

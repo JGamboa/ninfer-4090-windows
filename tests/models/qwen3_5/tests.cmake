@@ -15,6 +15,16 @@ ninfer_add_test(ninfer_qwen3_5_frontend_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
+# Manual oracle driver (skips without arguments): encodes a JSON corpus for comparison with HF.
+ninfer_add_test(ninfer_qwen3_5_tokenizer_dump
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/tokenizer_dump.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
+set_tests_properties(
+  ninfer_qwen3_5_tokenizer_dump
+  PROPERTIES SKIP_RETURN_CODE 77)
+
 # Host-only: the n-gram draft pool is header-only and links no library.
 ninfer_add_test(ninfer_qwen3_5_ngram_pool_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_pool.cpp")
@@ -61,6 +71,14 @@ ninfer_add_test(ninfer_qwen3_5_ngram_lossless_real_test
 
 set_tests_properties(
   ninfer_qwen3_5_ngram_lossless_real_test
+  PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_qwen4_mtp_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_qwen4_mtp_real.cpp"
+  LIBRARIES ninfer_engine)
+
+set_tests_properties(
+  ninfer_qwen4_mtp_real_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_qwen3_5_score_real_test

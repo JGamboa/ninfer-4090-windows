@@ -399,7 +399,7 @@ def build_model(
             "layer_types"
         ) != ["full_attention"]:
             raise ValueError("Qwen4 MTP requires one full-attention layer")
-        records["mtp"] = {"config": {"architectures": ["Qwen4ExpMTP"]}, "target": "text"}
+        records["mtp"] = {"config": {"architectures": ["Qwen4MoeMTP"]}, "target": "text"}
     vision = "vision" in selected
     if vision:
         # The vision tower and its 3-axis RoPE positions are exactly Qwen3.5's.

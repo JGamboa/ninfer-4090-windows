@@ -144,12 +144,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (plan.persistent.qwen4) {
         qwen4_state = std::make_unique<qwen3_5::Qwen4State>(
             backing, *plan.persistent.qwen4, parameters.model.config().text, *state_images,
-            decoder->text_kv, device.stream);
+            decoder->text_kv, decoder->mtp_cache(), device.stream);
         qwen4_runtime = std::make_unique<execution::Qwen4Runtime>();
         qwen4_runtime->ple.conv_states   = qwen4_state->ple_conv_states();
         qwen4_runtime->ple.staging       = qwen4_state->ple_staging();
         qwen4_runtime->ple.staging_bytes = qwen4_state->ple_staging_bytes();
+        qwen4_runtime->ple.records       = qwen4_state->ple_records();
         qwen4_runtime->qsa.index_pages   = qwen4_state->index_pages();
+        qwen4_runtime->mtp_index_pages   = qwen4_state->mtp_index_pages();
         qwen4_runtime->stream_ones       = qwen4_state->stream_ones();
     }
     if (plan.context_cache.host_state_slots != 0) {

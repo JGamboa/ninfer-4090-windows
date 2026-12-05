@@ -100,6 +100,11 @@ struct TextWeights {
 
 struct MtpWeights {
     WeightId input_projection, embedding_norm, hidden_norm, final_norm;
+    // Qwen4 draft stem: each of the S target streams is fused as hidden_projection(hidden_norm(
+    // streams))_s + embedding_projection(embedding_norm(e)); the draft's own final stream mixer
+    // replaces final_norm. input_projection and final_norm are then unbound.
+    WeightId embedding_projection, hidden_projection;
+    std::optional<GatedResidualWeights> final_residual;
     BlockWeights layer;
     WeightId token_embedding, output_head;
     WeightUseId output_head_use;

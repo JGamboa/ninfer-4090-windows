@@ -123,9 +123,13 @@ backend. Component availability and startup selection are independent.
 ## Qwen4-35B-A3B
 
 `Qwen/Qwen4-35B-A3B` (`Qwen4MoeForConditionalGeneration`, `model_type` `qwen4_moe`) converts with
-the `qwen4_35b_a3b` recipe. The text component and the MTP draft layer are converted today; the
-Vision tower maps with Q4/Q5 and is not yet qualified. Logical parameter names are the ones the
-Qwen4Exp model binds (the artifact declares `Qwen4ExpForCausalLM`).
+the `qwen4_35b_a3b` recipe. The text component and the MTP draft (stem, one hyper-connection block,
+final mixer; `--components text,mtp`) are converted today; the Vision tower maps with Q4/Q5 and is
+not yet qualified. Logical parameter names are the ones the Qwen4Exp model binds (the artifact
+declares `Qwen4ExpForCausalLM`; the MTP draft declares `Qwen4MoeMTP`). The MTP stem projections
+(`mtp/embedding_projection`, `mtp/hidden_projection`, 2048x2048) stay BF16 because the Q8 Linear
+route has no registered shape for them. The MTP serves `--spec mtp --draft-tokens N` with the full
+output head only.
 
 ```bash
 python3 -m tools.convert   --model /path/to/Qwen4-35B-A3B   --recipe qwen4_35b_a3b   --components text,mtp   --name qwen4-35b-a3b   --out models/qwen4_35b_a3b.ninfer

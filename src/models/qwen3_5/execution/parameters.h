@@ -105,6 +105,15 @@ struct MtpProjectionParameters {
     std::optional<std::array<LinearParameters, 4>> rows;
 };
 
+// Qwen4 draft: the stem projections of the S target streams and of the embedding, the draft's
+// own hyper-connection block (full attention with a QSA indexer, routed MoE, no PLE) and its
+// final stream mixer. The Qwen3.5 members of MtpParameters are then unused.
+struct HyperMtpParameters {
+    LinearParameters embedding_projection, hidden_projection;
+    BlockParameters layer;
+    GatedResidualParameters final_residual;
+};
+
 struct MtpParameters {
     LinearParameters input_projection;
     Tensor embedding_norm, hidden_norm, input_norm, post_attention_norm, final_norm;
@@ -113,6 +122,7 @@ struct MtpParameters {
     LinearParameters output;
     FfnParameters ffn;
     LinearParameters output_head;
+    std::optional<HyperMtpParameters> hyper; // Qwen4 only
 };
 
 struct NormParameters {

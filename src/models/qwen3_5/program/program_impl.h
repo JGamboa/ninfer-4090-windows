@@ -1210,6 +1210,13 @@ private:
     // Qwen4: hashes the PLE n-gram row of lane `row`'s input token into the ordinary ingress.
     void gather_decode_ple_rows(const SequenceState& sequence, std::uint32_t frontier,
                                 std::size_t row);
+    // Qwen4: hashes the PLE rows of lane `row`'s verify window (anchor at `frontier` followed by
+    // `drafts`) into columns [row*width, (row+1)*width) of the MTP ingress. Columns past the live
+    // extent repeat the last live row: their outputs are discarded and the rows only need to be
+    // finite.
+    void gather_mtp_ple_rows(const SequenceState& sequence, std::uint32_t frontier,
+                             std::span<const TokenId> drafts, std::uint32_t width,
+                             std::size_t row);
     void copy_round_token();
     void
     commit_generated_prefix_identity(SequenceState& sequence, std::uint32_t base_ledger_frontier,

@@ -45,7 +45,8 @@ std::size_t qwen4_kv_bytes_per_token_layer(const TextConfig& config, KvCacheStor
 }
 
 Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& config,
-                                  std::uint32_t prefill_chunk, std::uint32_t ones_columns) {
+                                  std::uint32_t prefill_chunk, std::uint32_t ones_columns,
+                                  std::uint32_t record_columns) {
     if (!config.hyper_connection || prefill_chunk == 0 || ones_columns == 0) {
         throw std::invalid_argument("Qwen4 state geometry is invalid");
     }
@@ -59,6 +60,15 @@ Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& conf
     out.ones_columns = checked_dimension(ones_columns, "stream broadcast width exceeds int32");
     out.stream_ones =
         builder.add_tensor(DType::FP32, {streams, out.ones_columns}, kAlignment, "Qwen4 stream ones");
+    if (config.ple && record_columns != 0) {
+        const auto channels =
+            checked_dimension(config.residual_width(), "PLE channel count exceeds int32");
+        const auto columns = checked_dimension(record_columns, "PLE record width exceeds int32");
+        for (std::size_t layer = 0; layer < config.ple->layers.size(); ++layer) {
+            out.ple_records.push_back(builder.add_tensor(DType::BF16, {channels, columns},
+                                                         kAlignment, "Qwen4 PLE verify records"));
+        }
+    }
     out.ple_staging_bytes =
         config.ple ? static_cast<std::size_t>(config.ple->embed_dim) * prefill_chunk : 0U;
     return out;
@@ -66,7 +76,8 @@ Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& conf
 
 Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
                        const TextConfig& config, const StateImageDevicePool& states,
-                       const PagedKVCache& text_kv, cudaStream_t stream)
+                       const PagedKVCache& text_kv, const PagedKVCache* mtp_kv,
+                       cudaStream_t stream)
     : stream_ones_(layout.stream_ones.bind(backing)) {
     for (std::uint32_t index = 0; index < states.ple_layers(); ++index) {
         ple_conv_states_.push_back(states.ple_conv_layer(index));
@@ -78,6 +89,14 @@ Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
         for (std::uint32_t layer = 0; layer < text_kv.layers(); ++layer) {
             index_pages_.push_back(text_kv.index_pages(layer));
         }
+    }
+    for (const auto& region : layout.ple_records) { ple_records_.push_back(region.bind(backing)); }
+    if (mtp_kv != nullptr && config.qsa) {
+        if (mtp_kv->index_head_dim() != static_cast<std::int32_t>(config.qsa->index_head_dim) ||
+            mtp_kv->layers() != 1) {
+            throw std::invalid_argument("MTP KV has no index plane of the configured width");
+        }
+        mtp_index_pages_ = mtp_kv->index_pages(0);
     }
     if (layout.ple_staging_bytes != 0) {
         ple_staging_.emplace(layout.ple_staging_bytes);

@@ -54,7 +54,7 @@ std::size_t gated_residual_scratch_bytes(const GatedResidualParameters& paramete
 }
 
 void ple_layer(const TextConfig& config, const PleParameters& parameters, const Tensor& rows,
-               Tensor& x, const std::variant<PleSequenceState, PleSnapshotState>& state,
+               Tensor& x, const std::variant<PleSequenceState, PleSnapshotState, PleRecordState>& state,
                WorkspaceArena& workspace, cudaStream_t stream) {
     if (!config.hyper_connection || !config.ple) {
         throw std::logic_error("PLE layer without hyper-connections and PLE configuration");
@@ -81,6 +81,20 @@ void ple_layer(const TextConfig& config, const PleParameters& parameters, const 
         Tensor state_out = sequence->out;
         ops::ple_conv_residual(roots.gated, roots.gated_normalized, parameters.convolution,
                                sequence->in, state_out, x, stream);
+        return;
+    }
+    if (const auto* record = std::get_if<PleRecordState>(&state)) {
+        if (record->width <= 0 || record->batch <= 0 || record->width * record->batch != tokens) {
+            throw std::logic_error("PLE record binding does not match the aggregate columns");
+        }
+        const std::int32_t channels = x.ne[0];
+        Tensor x_batch              = x.view({channels, record->width, record->batch});
+        Tensor record_tensor        = record->record;
+        ops::ple_conv_residual_record(
+            roots.gated.view({channels, record->width, record->batch}),
+            roots.gated_normalized.view({channels, record->width, record->batch}),
+            parameters.convolution, record->pool, record->valid_columns, record->initial_slots,
+            record_tensor, x_batch, stream);
         return;
     }
     const auto& snapshot = std::get<PleSnapshotState>(state);

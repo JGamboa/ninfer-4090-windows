@@ -206,6 +206,12 @@ private:
                                   ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                                   Tensor& logits, Tensor& target_tokens, Tap& tap);
 
+    // Qwen4 draft (text_hyper.cpp): stem over the target's carried streams, then the one hyper
+    // block on the MTP cache; `streams` receives the draft's pre-mixer [S*H,T] streams.
+    void hyper_mtp_core(const Tensor& ids, const Tensor& hidden, const Tensor* input_embeddings,
+                        Tensor& streams);
+    [[nodiscard]] PagedKVBatchLayerView attention_cache_view(int fidx) const;
+
     void mtp_forward_stem(const Tensor& ids, const Tensor& hidden, const Tensor* input_embeddings,
                           Tensor& x, Tensor& ah);
     void mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,
@@ -280,6 +286,9 @@ private:
     const MtpParameters* mtp_                   = nullptr;
     const Qwen4Runtime* qwen4_                  = nullptr;
     const Tensor* active_ple_rows_              = nullptr;
+    // True while the draft's hyper block runs: attention then addresses the MTP cache and its
+    // index plane instead of the Main layer `fidx`.
+    bool mtp_block_ = false;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

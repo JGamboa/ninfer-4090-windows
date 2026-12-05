@@ -50,12 +50,23 @@ struct PleSnapshotState {
     std::int32_t batch = 0;
 };
 
+/// Speculative verify: the pool is read only; `record` is the contiguous BF16 [C,W,B] buffer that
+/// receives the normalized columns for the fold (ple_conv_residual_record).
+struct PleRecordState {
+    Tensor pool;
+    Tensor valid_columns;
+    Tensor initial_slots;
+    Tensor record;
+    std::int32_t width = 0;
+    std::int32_t batch = 0;
+};
+
 /**
  * x += PLE(x, rows): rows are the host-gathered FP8_E4M3FN [embed_dim,T] n-gram rows of the T
  * columns of `x`. Updates the convolution window as `state` says.
  */
 void ple_layer(const TextConfig& config, const PleParameters& parameters, const Tensor& rows,
-               Tensor& x, const std::variant<PleSequenceState, PleSnapshotState>& state,
+               Tensor& x, const std::variant<PleSequenceState, PleSnapshotState, PleRecordState>& state,
                WorkspaceArena& workspace, cudaStream_t stream);
 
 /// Largest transient Linear scratch of ple_layer over T in [first,last].

@@ -200,6 +200,18 @@ public:
     }
 
     MtpParameters mtp(const MtpWeights& w) const {
+        if (w.final_residual) {
+            MtpParameters out;
+            out.embedding_norm = tensor(w.embedding_norm);
+            out.hidden_norm    = tensor(w.hidden_norm);
+            out.hyper          = HyperMtpParameters{
+                linear(w.embedding_projection), linear(w.hidden_projection),
+                block(w.layer, std::numeric_limits<std::uint32_t>::max()),
+                gated_residual(*w.final_residual)};
+            out.output_head = linear(w.output_head_use);
+            rotate(out.output_head.weight);
+            return out;
+        }
         const auto& a = std::get<AttentionWeights>(w.layer.mixer);
         const std::array inputs{model_.input(a.query), model_.input(a.key), model_.input(a.gate),
                                 model_.input(a.value)};

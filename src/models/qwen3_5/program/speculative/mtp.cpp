@@ -91,15 +91,25 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         const auto W                   = static_cast<std::int32_t>(width);
         const auto B                   = batch_size;
         const std::int32_t hidden =
-            dimension(state.execution.parameters.model.config().text.hidden_size);
+            dimension(state.execution.parameters.model.config().text.carried_hidden_width());
         const std::int32_t output_rows = frame.target_logits.ne[0];
-        kernel_copy_async(frame.ingress.data, &state.host_ingress,
-                          sizeof(qwen3_5::MtpDecodeIngress), state.execution.device.stream);
+        kernel_copy_async(frame.ingress.data, &state.host_ingress, frame.ingress_bytes,
+                          state.execution.device.stream);
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                          {}, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
                          &state.text_cache, &state.mtp_cache);
+        // Qwen4: the verify columns' PLE rows are ingress columns [0,W*B); the view is rebuilt for
+        // the exact round shape, so a captured graph bakes in its own W and B.
+        Qwen4Runtime qwen4;
+        Tensor ple_rows;
+        if (state.execution.qwen4 != nullptr) {
+            qwen4                 = *state.execution.qwen4;
+            ple_rows              = frame.ple_rows.slice(1, 0, W * B);
+            qwen4.ple.decode_rows = &ple_rows;
+            card.set_qwen4_runtime(&qwen4);
+        }
         Tensor anchors            = frame.anchors.slice(0, 0, batch_size);
         Tensor frontiers          = frame.base_frontiers.slice(0, 0, batch_size);
         Tensor budgets            = frame.remaining_budgets.slice(0, 0, batch_size);
@@ -193,12 +203,8 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                 Tensor valid = ar_valid_columns.slice(1, static_cast<std::int32_t>(step), 1)
                                    .view({batch_size});
                 Tensor previous_batch = previous.view({1, batch_size});
-                Tensor hidden_batch   = ar_hidden.view(
-                    {dimension(state.execution.parameters.model.config().text.hidden_size), 1,
-                       batch_size});
-                Tensor next_hidden_batch = next_hidden.view(
-                    {dimension(state.execution.parameters.model.config().text.hidden_size), 1,
-                     batch_size});
+                Tensor hidden_batch   = ar_hidden.view({hidden, 1, batch_size});
+                Tensor next_hidden_batch = next_hidden.view({hidden, 1, batch_size});
                 card.mtp_forward_decode_batch(previous_batch, hidden_batch, position, rope, valid,
                                               mtp_rows, envelopes.ar[step], next_hidden_batch);
                 card.mtp_propose_batch(next_hidden, proposal_logits, next);

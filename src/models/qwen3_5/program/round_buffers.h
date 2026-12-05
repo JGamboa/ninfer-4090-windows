@@ -77,7 +77,17 @@ struct MtpDecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> state_destination_slots{};
     std::array<std::int32_t, kMaximumConcurrency> rope_deltas{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    // Qwen4 PLE only, and last so every other model copies the shorter prefix: FP8 rows of the
+    // verify columns, column-major [kPleRowBytes, W*B]; column b*W+j (lane b, verify column j)
+    // owns bytes [(b*W+j)*kPleRowBytes, ...).
+    std::array<std::uint8_t, kMaximumConcurrency * kMtpVerifyMaximumWidth * kPleRowBytes>
+        ple_rows{};
 };
+
+// Bytes of MtpDecodeIngress a round transfers (and the device region holds).
+[[nodiscard]] constexpr std::size_t mtp_ingress_bytes(bool ple_rows) noexcept {
+    return ple_rows ? sizeof(MtpDecodeIngress) : offsetof(MtpDecodeIngress, ple_rows);
+}
 
 struct MtpDecodeEgress {
     std::array<TokenId, kMaximumConcurrency * kMtpVerifyMaximumWidth> licensed_tokens{};
@@ -145,6 +155,7 @@ struct DFlashPrefillStateLayout {
 
 struct MtpDecodeStateLayout {
     LayoutRegion ingress;
+    bool ple_rows = false;
     LayoutRegion egress;
     TensorRegion verify_ids;
     TensorRegion target_positions;
@@ -250,6 +261,7 @@ struct DFlashPrefillState {
 
 struct MtpDecodeState {
     DeviceSpan ingress;
+    std::size_t ingress_bytes = 0;
     DeviceSpan egress;
     Tensor anchors;
     Tensor base_frontiers;
@@ -264,6 +276,9 @@ struct MtpDecodeState {
     Tensor state_destination_slots;
     Tensor rope_deltas;
     const ops::SamplingConfig* sampling = nullptr;
+    // FP8 [kPleRowBytes, (V+1)*batch_capacity]; empty without PLE. A round binds its leading W*B
+    // columns.
+    Tensor ple_rows;
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted_drafts;

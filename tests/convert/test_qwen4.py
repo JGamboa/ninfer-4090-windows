@@ -394,7 +394,7 @@ def test_conversion_assigns_formats_and_streams_the_ple_table(tmp_path, monkeypa
         components = artifact.directory.components
         assert set(components) == {"text", "mtp", "vision"}
         assert components["text"]["config"]["architectures"] == ["Qwen4MoeForCausalLM"]
-        assert components["mtp"]["config"]["architectures"] == ["Qwen4ExpMTP"]
+        assert components["mtp"]["config"]["architectures"] == ["Qwen4MoeMTP"]
 
         def fmt(name):
             return {artifact.object(object_id).format for object_id, *_ in _parent(artifact, name)}

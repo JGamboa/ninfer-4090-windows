@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "models/qwen3_5/execution/hyper_connection.h"
 #include "ninfer/ops/gdn_replay.h"
+#include "ninfer/ops/ple.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scalar.h"
 #include "ninfer/ops/scatter.h"
@@ -818,6 +819,24 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         timing.resume_submit();
         fold.execute(std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
                      device.stream);
+        if (qwen4_runtime && !qwen4_runtime->ple.records.empty()) {
+            // Qwen4: the PLE convolution windows commit the same accepted prefix as the GDN state.
+            const auto& text         = parameters.model.config().text;
+            const auto round_width   = static_cast<std::int32_t>(
+                speculative_backend == SpeculativeBackend::Mtp ? mtp_round_width
+                                                               : draft_window + 1U);
+            const auto round_lanes   = static_cast<std::int32_t>(lanes.size());
+            const auto channels      = dimension(text.residual_width());
+            for (std::size_t layer = 0; layer < qwen4_runtime->ple.records.size(); ++layer) {
+                Tensor states = qwen4_runtime->ple.conv_states[layer];
+                const Tensor record(qwen4_runtime->ple.records[layer].data, DType::BF16,
+                                    {channels, round_width, round_lanes});
+                ops::ple_conv_replay_fold(
+                    states, record,
+                    std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
+                    device.stream);
+            }
+        }
 
         // Sparse acceptance reads counts. Publish only the prefix licensed by the Frontend.
         if (speculative_backend == SpeculativeBackend::DFlash2) {

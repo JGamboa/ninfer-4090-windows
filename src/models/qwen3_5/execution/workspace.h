@@ -295,6 +295,30 @@ Tensor post_mixer_hidden(Allocator& allocator, const TextConfig& config, std::in
     return matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
 }
 
+// Qwen4 draft stem: the embedding, its normalized form, the normalized S*H target streams and the
+// embedding projection that is broadcast into every stream.
+struct HyperMtpStemRoots {
+    Tensor embedding;
+    Tensor normalized_embedding;
+    Tensor normalized_hidden;
+    Tensor projected_embedding;
+};
+
+template <class Allocator>
+HyperMtpStemRoots hyper_mtp_stem(Allocator& allocator, const TextConfig& config,
+                                 std::int32_t tokens, bool allocate_embedding) {
+    HyperMtpStemRoots out;
+    if (allocate_embedding) {
+        out.embedding = matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
+    }
+    out.normalized_embedding =
+        matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
+    out.normalized_hidden = matrix(allocator, DType::BF16, dimension(config.residual_width()), tokens);
+    out.projected_embedding =
+        matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
+    return out;
+}
+
 struct MtpStemRoots {
     Tensor embedding;
     Tensor normalized_embedding;

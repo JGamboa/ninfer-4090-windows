@@ -102,15 +102,47 @@ std::vector<std::uint32_t> mtp_profile_ends(std::uint32_t draft_window,
     return ends;
 }
 
+// Qwen4 (query-sparse attention): within one MTP round graph the verify column block sees at most
+// E+V+1 keys and AR step i sees E+V+i+2, each running dense attention up to `threshold` visible keys
+// and the sparse route beyond, so the node topology is the number of those windows past the
+// threshold. Every window crosses at its own frontier, hence one range end per window.
+void add_sparse_flip_ends(std::vector<std::uint32_t>& ends, std::uint32_t threshold,
+                          std::uint32_t verify_drafts, std::uint32_t k) {
+    if (threshold == 0) { return; }
+    for (std::uint32_t offset = 1; offset <= k; ++offset) {
+        if (threshold >= verify_drafts + offset) { ends.push_back(threshold - verify_drafts - offset); }
+    }
+}
+
+std::uint32_t sparse_window_class(std::uint32_t threshold, std::uint32_t max_frontier,
+                                  std::uint32_t verify_drafts, std::uint32_t k,
+                                  std::uint32_t capacity) {
+    if (threshold == 0) { return 0; }
+    std::uint32_t count = 0;
+    for (std::uint32_t offset = 1; offset <= k; ++offset) {
+        const std::uint64_t visible = std::min<std::uint64_t>(
+            capacity, static_cast<std::uint64_t>(max_frontier) + verify_drafts + offset);
+        count += visible > threshold ? 1U : 0U;
+    }
+    return count;
+}
+
 } // namespace
 
 std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
-                                                      std::uint32_t draft_window) {
+                                                      std::uint32_t draft_window,
+                                                      std::uint32_t sparse_visible_threshold) {
     if (draft_window == 0 || capacity == 0) { return {}; }
     std::vector<std::uint32_t> ends = mtp_profile_ends(draft_window, draft_window);
+    add_sparse_flip_ends(ends, sparse_visible_threshold, draft_window, draft_window);
     std::sort(ends.begin(), ends.end());
     ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
-    return graph_profiles_through(capacity - 1, ends);
+    auto profiles = graph_profiles_through(capacity - 1, ends);
+    for (GraphExecutionProfile& profile : profiles) {
+        profile.topology_class = sparse_window_class(sparse_visible_threshold, profile.max,
+                                                     draft_window, draft_window, capacity);
+    }
+    return profiles;
 }
 
 ops::AttentionHeadGeometry text_attention_geometry(const execution::Parameters& parameters) {
@@ -126,7 +158,8 @@ std::vector<GraphExecutionProfile> mtp_wide_graph_profiles(std::uint32_t capacit
                                                            std::uint32_t verify_window,
                                                            std::uint32_t batch_size,
                                                            ops::AttentionHeadGeometry attention,
-                                                           KvCacheStorage kv_storage) {
+                                                           KvCacheStorage kv_storage,
+                                                           std::uint32_t sparse_visible_threshold) {
     if (capacity == 0 || draft_window == 0 || verify_window <= draft_window ||
         verify_window > 15 || batch_size == 0) {
         throw std::invalid_argument("invalid MTP wide graph dimensions");
@@ -141,6 +174,7 @@ std::vector<GraphExecutionProfile> mtp_wide_graph_profiles(std::uint32_t capacit
             static_cast<std::int32_t>(batch_size));
     };
     std::vector<std::uint32_t> ends = mtp_profile_ends(draft_window, verify_window);
+    add_sparse_flip_ends(ends, sparse_visible_threshold, verify_window, draft_window);
     std::sort(ends.begin(), ends.end());
     ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
     // Split a range where the attention class changes (it changes once, at a visible-key limit),
@@ -160,7 +194,10 @@ std::vector<GraphExecutionProfile> mtp_wide_graph_profiles(std::uint32_t capacit
     }
     std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity - 1, split_ends);
     for (GraphExecutionProfile& profile : profiles) {
-        profile.topology_class = topology(profile.max);
+        // The attention Op's class, times the number of windows on the sparse route (at most K <= 15).
+        profile.topology_class =
+            topology(profile.max) * 16U + sparse_window_class(sparse_visible_threshold, profile.max,
+                                                              verify_window, draft_window, capacity);
     }
     return profiles;
 }

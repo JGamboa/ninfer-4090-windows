@@ -16,6 +16,7 @@ namespace ninfer::models::qwen3_5::execution {
 enum class HyperGdnPath : std::uint8_t {
     Prefill,  // single sequence, GDN convolution and recurrence through state slots
     Snapshot, // batched ordinary decode (width 1): fused projection + convolution snapshot
+    Record,   // batched speculative verify: convolution/recurrence records for the replay fold
 };
 
 struct HyperWorkspaceQuery {
@@ -38,6 +39,22 @@ struct HyperWorkspaceQuery {
 [[nodiscard]] std::size_t hyper_layer_workspace_bytes(const Parameters& parameters,
                                                       std::size_t layer,
                                                       const HyperWorkspaceQuery& query);
+
+/// Peak transient workspace of the draft's one block (no PLE; attention and MoE branches) above
+/// the roots the caller keeps live.
+[[nodiscard]] std::size_t hyper_mtp_block_workspace_bytes(const Parameters& parameters,
+                                                          const HyperWorkspaceQuery& query);
+
+/// Peak workspace of the draft stem (embedding, normalizations and both projections) over
+/// `first..last` columns above the streams the caller keeps live.
+[[nodiscard]] std::size_t hyper_mtp_stem_workspace_bytes(const Parameters& parameters,
+                                                         std::int32_t first, std::int32_t last,
+                                                         bool allocate_embedding);
+
+/// Peak workspace of the draft's final stream mixer over `first..last` columns including its
+/// [H,last] output; the output head's Linear scratch is not included.
+[[nodiscard]] std::size_t hyper_mtp_final_workspace_bytes(const Parameters& parameters,
+                                                          std::int32_t first, std::int32_t last);
 
 /// Peak workspace of the final stream mixer over `first..last` columns including its [H,last]
 /// output. The output head's Linear scratch is not included.
