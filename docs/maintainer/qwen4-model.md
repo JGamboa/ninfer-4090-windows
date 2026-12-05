@@ -346,6 +346,18 @@ Supported ways to spend less, from the Op dispatch tables:
 - Not done: FP8 index plane or an index plane reduced to the pooled keys (QSA Ops and state
   layout); moving the embedding off the GPU (the gather and MTP draft run on the device).
 
+### Host-resident KV: PCIe measurement
+
+`bench/host_kv/host_kv_read_bench.cu` (CUDA runtime only; RTX 4090, PCIe 4.0 x16, Windows,
+`cudaHostAllocMapped` 8 GB) measures GPU reads of the QSA decode pattern: 2048 selected tokens per
+layer, 10 layers, 1040 B per token (FP8 Row256 K+V, padded), random run starts; QSA selects blocks of
+4 tokens, so 4-token runs are the realistic minimum. Bulk `cudaMemcpyAsync` reaches 21.5 GB/s.
+Zero-copy kernel reads plateau at 12-13 GB/s for every run length (1 to 64 tokens), 0.17 ms per layer
+and 1.7 ms per step at 0 % hot-cache hits (0.82 ms at 50 %, 0.16 ms at 90 %). One `cudaMemcpyAsync`
+per run is far slower (1.1 GB/s at 4-token runs). Serial on top of a 5.9 ms step (170 tok/s) this
+gives about 132, 149 and 166 tok/s at 0, 50 and 90 % hits. Selection hit rate between consecutive
+steps was not measured.
+
 ## Not yet qualified
 
 DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051
