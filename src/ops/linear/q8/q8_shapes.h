@@ -22,6 +22,8 @@ using Q8N12288K2048  = Q8LinearGeometry<12288, 2048>;
 using Q8N14336K5120  = Q8LinearGeometry<14336, 5120>;
 using Q8N34816K5120  = Q8LinearGeometry<34816, 5120>;
 using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
+using Q8N256K8192    = Q8LinearGeometry<256, 8192>;
+using Q8N8192K256    = Q8LinearGeometry<8192, 256>;
 
 // The dispatcher admits N/K and positive T; each shape owns its complete T selection.
 [[nodiscard]] Q8Launch select_q8_n1024_k2048(std::int32_t tokens);
@@ -41,5 +43,7 @@ using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
 [[nodiscard]] Q8Launch select_q8_n14336_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n34816_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n248320_k5120(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n256_k8192(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n8192_k256(std::int32_t tokens);
 
 } // namespace ninfer::ops::detail

@@ -29,6 +29,7 @@ constexpr std::array kShapes{
     shape<Q8N9216K2048>(select_q8_n9216_k2048),     shape<Q8N12288K2048>(select_q8_n12288_k2048),
     shape<Q8N14336K5120>(select_q8_n14336_k5120),   shape<Q8N34816K5120>(select_q8_n34816_k5120),
     shape<Q8N248320K5120>(select_q8_n248320_k5120),
+    shape<Q8N256K8192>(select_q8_n256_k8192),       shape<Q8N8192K256>(select_q8_n8192_k256),
 };
 } // namespace
 
