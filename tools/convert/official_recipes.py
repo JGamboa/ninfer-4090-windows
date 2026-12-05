@@ -239,9 +239,9 @@ def qwen3_6_35b_a3b(model, recipe, sources):
         _assign(recipe, name, format)
 
 
-# Qwen4 parameters that stay BF16: the hyper-connection mixers, the QSA indexer projections (their
-# scores select tokens), the PLE projections, and the router/gate/GDN-gate projections that the
-# Qwen3.6 MoE recipe also leaves unquantized. The MTP stem projections ([2048,2048]) are BF16
+# Qwen4 parameters that stay BF16: the hyper-connection `inject` mixer (a 4-row output has no Q8
+# geometry), the QSA indexer projections (their scores select tokens), the PLE projections, and
+# the router/gate/GDN-gate projections that the Qwen3.6 MoE recipe also leaves unquantized. The MTP stem projections ([2048,2048]) are BF16
 # because the Q8 Linear route has no registered shape for them.
 _QWEN4_BF16 = (
     "/embedding_projection",
@@ -257,7 +257,11 @@ _QWEN4_BF16 = (
 
 def _qwen4_format(name):
     """Format of a Qwen4 text/MTP projection, or None to keep it BF16."""
-    if name.endswith(_QWEN4_BF16) or "_residual/" in name or "/ple/" in name:
+    if "_residual/" in name:
+        # The `down` [256,8192] and `up` [8192,256] mixers have Q8 Linear routes that stream half the
+        # bytes of the BF16 GEMVs (+6% decode, unchanged perplexity). `inject` stays BF16.
+        return Q8 if name.endswith(("/down", "/up")) else None
+    if name.endswith(_QWEN4_BF16) or "/ple/" in name:
         return None
     if "/moe/experts/" in name:
         if not name.endswith("/down"):
@@ -271,8 +275,8 @@ def qwen4_35b_a3b(model, recipe, sources):
     """Qwen4-35B-A3B: the Qwen3.6-35B-A3B groupwise mix on the Qwen4 parameters.
 
     Routed experts Q4 (down Q5, Q6 in layers 34, 38 and 39), embedding Q8, output head Q6, every
-    other projection Q8; hyper-connection mixers, QSA indexer, PLE projections, routers, norms
-    and convolutions BF16. The MTP layer, when selected, takes the same assignments, with BF16
+    other projection Q8, including the hyper-connection `down` and `up` mixers; the `inject`
+    mixer, QSA indexer, PLE projections, routers, norms and convolutions BF16. The MTP layer, when selected, takes the same assignments, with BF16
     stem projections. The PLE table is FP8 with one BF16 scale per layer (`quantize_ple_tables`).
     """
     if model.config.get("architectures") != [RUNTIME_ARCHITECTURE]:
