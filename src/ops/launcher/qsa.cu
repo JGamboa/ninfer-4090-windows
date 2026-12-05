@@ -9,6 +9,8 @@
 #include "ops/launcher/qsa.h"
 
 #include "core/device.h" // CUDA_CHECK
+#include "ops/common/memory.cuh"
+#include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
 
@@ -341,26 +343,42 @@ __global__ void __launch_bounds__(kSelectThreads)
     if (threadIdx.x == 0) counts[column] = budget * ratio + (visible - tail_begin);
 }
 
-// Tensor-core sparse attention: one CTA per (column, KV head). The group's query heads form
-// a 16-row operand (zero-padded); each 32-token tile is gathered into shared memory (FP8 decoded
-// on load), scored with BF16 WMMA, softmaxed online in FP32 and accumulated with FP16 WMMA.
-constexpr int kRowsPad = 16;
-constexpr int kTileLd  = kAttnHeadDim + 8;
+// Tensor-core sparse attention, transposed formulation. One CTA per (column, KV head, split)
+// with kSparseWarps independent warps. Each warp walks 16-token chunks of the selected set with
+// its own online-softmax state and combines with its sibling warps once at the end.
+//
+// The group's query heads (at most 8) are the N operand, so no tensor-core lane is spent on
+// padded rows:  S^T[16 tokens x 8 heads] = K[16 x 256] Q^T  (BF16 MMA, K rows loaded straight
+// from the paged cache into A fragments; the k axis is permuted identically in Q^T, which is
+// free because the sum over d is order independent) and
+//               O^T[256 d x 8 heads]    += V^T[256 x 16 tokens] P^T[16 x 8]  (FP16 MMA, V^T through
+// a per-warp shared tile and ldmatrix.trans). O^T lives in registers across the whole walk;
+// the 16-token V tile of the next chunk is copied while the current chunk's scores are computed.
+constexpr int kSparseWarps   = 4;
+constexpr int kSparseThreads = kSparseWarps * 32;
+constexpr int kChunk         = 16;
+constexpr int kMaxGroup8     = 8;
+constexpr int kVLd           = kAttnHeadDim + 8;  // halves; 528 B rows keep ldmatrix conflict free
+constexpr int kOStageLd      = kAttnHeadDim + 4;  // floats
+constexpr int kPLd           = kChunk + 8;        // halves
 
 struct SparseShared {
-    __nv_bfloat16 q[kRowsPad][kTileLd];
-    __nv_bfloat16 k[kAttnTile][kTileLd];
-    __half v[kAttnTile][kTileLd];
-    float scores[kRowsPad][kAttnTile];
-    __half p[kRowsPad][kAttnTile + 8];
-    float pv[kRowsPad][kAttnHeadDim + 4];
-    float o[kRowsPad][kAttnHeadDim];
-    float alpha[kRowsPad], running_max[kRowsPad], running_sum[kRowsPad];
-    std::int64_t slots[kAttnTile];
+    union {
+        __half v[kSparseWarps][kChunk][kVLd];
+        float ostage[kSparseWarps][kMaxGroup8][kOStageLd];
+    };
+    __nv_bfloat16 q[kMaxGroup8][kAttnHeadDim + 8];
+    __half p[kSparseWarps][kMaxGroup8][kPLd];
+    float ml[kSparseWarps][2][kMaxGroup8]; // [0] running max, [1] thread-reduced running sum
 };
 
+__device__ __forceinline__ unsigned pack_bf16x2(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const unsigned*>(&v);
+}
+
 template <bool Fp8>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(kSparseThreads, 2)
     sparse_attention_kernel(const __nv_bfloat16* __restrict__ q,
                             const std::int32_t* __restrict__ selected,
                             const std::int32_t* __restrict__ counts,
@@ -372,155 +390,255 @@ __global__ void __launch_bounds__(256)
                             int width, int max_selected, float scale, int splits, int max_tiles,
                             int columns_total, float* __restrict__ partial_o,
                             float* __restrict__ partial_ml, __nv_bfloat16* __restrict__ out) {
-    using namespace nvcuda;
     constexpr int D = kAttnHeadDim;
-    extern __shared__ __align__(32) unsigned char raw_shared[];
-    auto& sh         = *reinterpret_cast<SparseShared*>(raw_shared);
+    __shared__ __align__(16) SparseShared sh;
     const int column = blockIdx.x;
     const int kvh    = blockIdx.y;
     const int split  = blockIdx.z; // token range split of the selected set (decode parallelism)
     const int group  = q_heads / kv_heads;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row    = rows[column / width];
-    const int count  = counts[column];
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, lid = lane & 3;
+    const int row   = rows[column / width];
+    const int count = counts[column];
     const std::int32_t* sel = selected + static_cast<std::int64_t>(column) * max_selected;
 
     // Query rows (FP8 K is Hadamard-prepared, so the same transform applies to q).
-    for (int g = warp; g < kRowsPad; g += 8) {
+    for (int h = warp; h < kMaxGroup8; h += kSparseWarps) {
         float values[8];
         for (int r = 0; r < 8; ++r) {
-            values[r] = g < group ? __bfloat162float(q[(static_cast<std::int64_t>(column) * q_heads + kvh * group + g) * D + lane + 32 * r]) : 0.0f;
+            values[r] = h < group ? __bfloat162float(q[(static_cast<std::int64_t>(column) * q_heads +
+                                                        kvh * group + h) * D + lane + 32 * r])
+                                  : 0.0f;
         }
         if constexpr (Fp8) {
-            if (g < group) normalized_hadamard_d256_inplace(values, lane);
+            if (h < group) normalized_hadamard_d256_inplace(values, lane);
         }
-        for (int r = 0; r < 8; ++r) sh.q[g][lane + 32 * r] = __float2bfloat16_rn(values[r]);
-    }
-    for (int i = threadIdx.x; i < kRowsPad * D; i += blockDim.x) sh.o[i / D][i % D] = 0.0f;
-    if (threadIdx.x < kRowsPad) {
-        sh.running_max[threadIdx.x] = -INFINITY;
-        sh.running_sum[threadIdx.x] = 0.0f;
+        for (int r = 0; r < 8; ++r) sh.q[h][lane + 32 * r] = __float2bfloat16_rn(values[r]);
     }
     __syncthreads();
+    // B fragments of Q^T: thread holds Q[head g][32b + 8 lid + 4h .. +3] for each step (b, h).
+    uint2 qb[8][2];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            qb[b][h] = *reinterpret_cast<const uint2*>(&sh.q[g][32 * b + 8 * lid + 4 * h]);
+        }
+    }
 
     const int tiles_total = (count + kAttnTile - 1) / kAttnTile;
     const int tiles_per   = (max_tiles + splits - 1) / splits;
     const int tile_begin  = split * tiles_per;
     const int tile_end    = min(tiles_total, tile_begin + tiles_per);
-    for (int tile_index = tile_begin; tile_index < tile_end; ++tile_index) {
-        const int tile   = tile_index * kAttnTile;
-        const int tokens = min(kAttnTile, count - tile);
-        if (threadIdx.x < kAttnTile) {
-            std::int64_t slot = -1;
-            if (static_cast<int>(threadIdx.x) < tokens) {
-                const std::int64_t pos = sel[tile + threadIdx.x];
-                const std::int32_t page =
-                    block_tables[static_cast<std::int64_t>(row) * logical_pages + pos / kPage];
-                slot = (static_cast<std::int64_t>(page) * kv_heads + kvh) * kPage + pos % kPage;
-            }
-            sh.slots[threadIdx.x] = slot;
-        }
-        __syncthreads();
-        // Gather K (BF16) and V (FP16) rows: 8 values per task.
-        for (int task = threadIdx.x; task < kAttnTile * (D / 8); task += blockDim.x) {
-            const int t = task / (D / 8), c = (task % (D / 8)) * 8;
-            const std::int64_t slot = sh.slots[t];
-            if (slot < 0) {
-                *reinterpret_cast<uint4*>(&sh.k[t][c]) = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(&sh.v[t][c]) = make_uint4(0, 0, 0, 0);
-                continue;
-            }
+    const int tok_lo      = tile_begin * kAttnTile;
+    const int tok_hi      = min(count, tile_end * kAttnTile);
+
+    float o[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float m[2]    = {-INFINITY, -INFINITY}; // heads 2 lid, 2 lid + 1
+    float lsum[2] = {0.0f, 0.0f};           // per-thread partial, reduced once at the end
+
+    auto slot_of = [&](int index) -> int {
+        if (index >= tok_hi) return -1;
+        const std::int64_t pos = sel[index];
+        const std::int32_t page =
+            block_tables[static_cast<std::int64_t>(row) * logical_pages + pos / kPage];
+        return static_cast<int>((static_cast<std::int64_t>(page) * kv_heads + kvh) * kPage +
+                                pos % kPage);
+    };
+
+    for (int base = tok_lo + warp * kChunk; base < tok_hi; base += kSparseWarps * kChunk) {
+        __syncwarp(); // previous chunk's V and P reads are complete
+        const int slot_a = slot_of(base + g);
+        const int slot_b = slot_of(base + g + 8);
+
+        // V tile of this chunk: row i of the tile is token base + i, lane covers 8 values.
+#pragma unroll
+        for (int i = 0; i < kChunk; ++i) {
+            const int slot = __shfl_sync(0xffffffffu, i < 8 ? slot_a : slot_b, 4 * (i & 7));
+            __half* dst    = &sh.v[warp][i][lane * 8];
             if constexpr (Fp8) {
-                const auto* kc   = static_cast<const __nv_fp8_e4m3*>(k_pages) + slot * D + c;
-                const auto* vc   = static_cast<const __nv_fp8_e4m3*>(v_pages) + slot * D + c;
-                const float ks   = __half2float(k_scales[slot]);
-                const float vs   = __half2float(v_scales[slot]);
-                for (int j = 0; j < 8; ++j) {
-                    sh.k[t][c + j] = __float2bfloat16_rn(static_cast<float>(kc[j]) * ks);
-                    sh.v[t][c + j] = __float2half_rn(static_cast<float>(vc[j]) * vs);
+                uint4 packed = make_uint4(0, 0, 0, 0);
+                if (slot >= 0) {
+                    const uint2 raw = *reinterpret_cast<const uint2*>(
+                        static_cast<const __nv_fp8_e4m3*>(v_pages) +
+                        static_cast<std::int64_t>(slot) * D + lane * 8);
+                    const float vs = __half2float(v_scales[slot]);
+                    const auto* bytes = reinterpret_cast<const __nv_fp8_e4m3*>(&raw);
+                    __half2 h2[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        h2[j] = __floats2half2_rn(static_cast<float>(bytes[2 * j]) * vs,
+                                                  static_cast<float>(bytes[2 * j + 1]) * vs);
+                    }
+                    packed = *reinterpret_cast<const uint4*>(h2);
                 }
+                *reinterpret_cast<uint4*>(dst) = packed;
             } else {
-                *reinterpret_cast<uint4*>(&sh.k[t][c]) = *reinterpret_cast<const uint4*>(
-                    static_cast<const __nv_bfloat16*>(k_pages) + slot * D + c);
-                *reinterpret_cast<uint4*>(&sh.v[t][c]) = *reinterpret_cast<const uint4*>(
-                    static_cast<const __half*>(v_pages) + slot * D + c);
+                const __half* src = static_cast<const __half*>(v_pages) +
+                                    (slot >= 0 ? static_cast<std::int64_t>(slot) * D + lane * 8 : 0);
+                cp_async_zfill<16, Cache::cg>(dst, src, slot >= 0 ? 16 : 0);
             }
         }
-        __syncthreads();
-        // Scores [16 x 32]: warps 0 and 1 each own one 16-token half.
-        if (warp < 2) {
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-            wmma::fill_fragment(acc, 0.0f);
-            for (int kk = 0; kk < D; kk += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b;
-                wmma::load_matrix_sync(a, &sh.q[0][kk], kTileLd);
-                wmma::load_matrix_sync(b, &sh.k[warp * 16][kk], kTileLd);
-                wmma::mma_sync(acc, a, b, acc);
+        cp_commit();
+
+        // K rows g and g + 8 straight into A fragments: ka[b] = K[g][32b + 8 lid .. +7].
+        uint4 ka[8], kb[8];
+        if constexpr (Fp8) {
+            const float ks_a = slot_a >= 0 ? __half2float(k_scales[slot_a]) : 0.0f;
+            const float ks_b = slot_b >= 0 ? __half2float(k_scales[slot_b]) : 0.0f;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                uint2 ra = make_uint2(0, 0), rb = make_uint2(0, 0);
+                if (slot_a >= 0) {
+                    ra = *reinterpret_cast<const uint2*>(
+                        static_cast<const __nv_fp8_e4m3*>(k_pages) +
+                        static_cast<std::int64_t>(slot_a) * D + 32 * b + 8 * lid);
+                }
+                if (slot_b >= 0) {
+                    rb = *reinterpret_cast<const uint2*>(
+                        static_cast<const __nv_fp8_e4m3*>(k_pages) +
+                        static_cast<std::int64_t>(slot_b) * D + 32 * b + 8 * lid);
+                }
+                const auto* ba = reinterpret_cast<const __nv_fp8_e4m3*>(&ra);
+                const auto* bb = reinterpret_cast<const __nv_fp8_e4m3*>(&rb);
+                unsigned wa[4], wb[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wa[j] = pack_bf16x2(static_cast<float>(ba[2 * j]) * ks_a,
+                                        static_cast<float>(ba[2 * j + 1]) * ks_a);
+                    wb[j] = pack_bf16x2(static_cast<float>(bb[2 * j]) * ks_b,
+                                        static_cast<float>(bb[2 * j + 1]) * ks_b);
+                }
+                ka[b] = make_uint4(wa[0], wa[1], wa[2], wa[3]);
+                kb[b] = make_uint4(wb[0], wb[1], wb[2], wb[3]);
             }
-            wmma::store_matrix_sync(&sh.scores[0][warp * 16], acc, kAttnTile, wmma::mem_row_major);
-        }
-        __syncthreads();
-        // Online softmax: each warp owns two rows, lane = token of the tile.
-        for (int gi = 0; gi < 2; ++gi) {
-            const int g       = warp * 2 + gi;
-            const bool live   = g < group;
-            const bool valid  = live && static_cast<int>(lane) < tokens;
-            const float s     = valid ? sh.scores[g][lane] * scale : -INFINITY;
-            const float old_m = sh.running_max[g];
-            const float m     = fmaxf(old_m, warp_max(s));
-            const float p     = valid ? __expf(s - m) : 0.0f;
-            const float psum  = warp_reduce_sum(p);
-            const float a     = live ? __expf(old_m - m) : 0.0f;
-            sh.p[g][lane]     = __float2half_rn(p);
-            if (lane == 0) {
-                sh.alpha[g]       = a;
-                sh.running_max[g] = m;
-                sh.running_sum[g] = sh.running_sum[g] * a + psum;
+        } else {
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                ka[b] = slot_a >= 0 ? *reinterpret_cast<const uint4*>(
+                                          static_cast<const __nv_bfloat16*>(k_pages) +
+                                          static_cast<std::int64_t>(slot_a) * D + 32 * b + 8 * lid)
+                                    : make_uint4(0, 0, 0, 0);
+                kb[b] = slot_b >= 0 ? *reinterpret_cast<const uint4*>(
+                                          static_cast<const __nv_bfloat16*>(k_pages) +
+                                          static_cast<std::int64_t>(slot_b) * D + 32 * b + 8 * lid)
+                                    : make_uint4(0, 0, 0, 0);
             }
         }
-        __syncthreads();
-        // P [16 x 32] x V [32 x 256]: each warp owns two 16-column output tiles.
-        for (int ct = warp * 2; ct < warp * 2 + 2; ++ct) {
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
-            wmma::fill_fragment(acc, 0.0f);
-            for (int kk = 0; kk < kAttnTile; kk += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
-                wmma::load_matrix_sync(a, &sh.p[0][kk], kAttnTile + 8);
-                wmma::load_matrix_sync(b, &sh.v[kk][ct * 16], kTileLd);
-                wmma::mma_sync(acc, a, b, acc);
-            }
-            wmma::store_matrix_sync(&sh.pv[0][ct * 16], acc, D + 4, wmma::mem_row_major);
+
+        // S^T: c0 (token g, head 2 lid), c1 (g, 2 lid + 1), c2 (g + 8, 2 lid), c3 (g + 8, 2 lid + 1).
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            mma_bf16(s0, s1, s2, s3, ka[b].x, kb[b].x, ka[b].y, kb[b].y, qb[b][0].x, qb[b][0].y);
+            mma_bf16(s0, s1, s2, s3, ka[b].z, kb[b].z, ka[b].w, kb[b].w, qb[b][1].x, qb[b][1].y);
         }
-        __syncthreads();
-        for (int i = threadIdx.x; i < group * D; i += blockDim.x) {
-            const int g = i / D, d = i % D;
-            sh.o[g][d] = sh.o[g][d] * sh.alpha[g] + sh.pv[g][d];
+
+        const bool valid_a = base + g < tok_hi;
+        const bool valid_b = base + g + 8 < tok_hi;
+        const float a0 = valid_a ? s0 * scale : -INFINITY;
+        const float a1 = valid_a ? s1 * scale : -INFINITY;
+        const float b0 = valid_b ? s2 * scale : -INFINITY;
+        const float b1 = valid_b ? s3 * scale : -INFINITY;
+        float cmax0    = fmaxf(a0, b0);
+        float cmax1    = fmaxf(a1, b1);
+#pragma unroll
+        for (int mask = 4; mask <= 16; mask <<= 1) {
+            cmax0 = fmaxf(cmax0, __shfl_xor_sync(0xffffffffu, cmax0, mask));
+            cmax1 = fmaxf(cmax1, __shfl_xor_sync(0xffffffffu, cmax1, mask));
         }
-        __syncthreads();
+        const float mn0 = fmaxf(m[0], cmax0), mn1 = fmaxf(m[1], cmax1);
+        const float mu0 = mn0 == -INFINITY ? 0.0f : mn0;
+        const float mu1 = mn1 == -INFINITY ? 0.0f : mn1;
+        const float al0 = __expf(m[0] - mu0), al1 = __expf(m[1] - mu1);
+        const float pa0 = __expf(a0 - mu0), pa1 = __expf(a1 - mu1);
+        const float pb0 = __expf(b0 - mu0), pb1 = __expf(b1 - mu1);
+        lsum[0] = lsum[0] * al0 + pa0 + pb0;
+        lsum[1] = lsum[1] * al1 + pa1 + pb1;
+        m[0]    = mn0;
+        m[1]    = mn1;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            o[i][0] *= al0;
+            o[i][2] *= al0;
+            o[i][1] *= al1;
+            o[i][3] *= al1;
+        }
+        // P^T transposition through shared memory: p[head][token].
+        sh.p[warp][2 * lid][g]         = __float2half_rn(pa0);
+        sh.p[warp][2 * lid][g + 8]     = __float2half_rn(pb0);
+        sh.p[warp][2 * lid + 1][g]     = __float2half_rn(pa1);
+        sh.p[warp][2 * lid + 1][g + 8] = __float2half_rn(pb1);
+
+        cp_wait<0>();
+        __syncwarp();
+        const unsigned pf0 = *reinterpret_cast<const unsigned*>(&sh.p[warp][g][2 * lid]);
+        const unsigned pf1 = *reinterpret_cast<const unsigned*>(&sh.p[warp][g][2 * lid + 8]);
+        const int v_token  = (lane & 7) + 8 * (lane >> 4);
+        const int v_col    = 8 * ((lane >> 3) & 1);
+#pragma unroll
+        for (int mt = 0; mt < 16; ++mt) {
+            unsigned v0, v1, v2, v3;
+            ldmatrix_x4_t(v0, v1, v2, v3, smem_addr(&sh.v[warp][v_token][mt * 16 + v_col]));
+            mma_f16(o[mt][0], o[mt][1], o[mt][2], o[mt][3], v0, v1, v2, v3, pf0, pf1);
+        }
     }
-    if (splits == 1) {
-        for (int i = threadIdx.x; i < group * D; i += blockDim.x) {
-            const int g = i / D, d = i % D;
-            out[(static_cast<std::int64_t>(column) * q_heads + kvh * group + g) * D + d] =
-                __float2bfloat16_rn(sh.o[g][d] / sh.running_sum[g]);
-        }
-        return;
+
+    // Combine the warps. Thread-partial sums reduce over the lanes that share a head pair.
+#pragma unroll
+    for (int mask = 4; mask <= 16; mask <<= 1) {
+        lsum[0] += __shfl_xor_sync(0xffffffffu, lsum[0], mask);
+        lsum[1] += __shfl_xor_sync(0xffffffffu, lsum[1], mask);
     }
-    // Unnormalized partial (o, m, l) per (split, column, head); sparse_merge_kernel combines them.
-    // A split without tiles leaves o = 0, m = -inf, l = 0.
+    if (g == 0) {
+        sh.ml[warp][0][2 * lid]     = m[0];
+        sh.ml[warp][0][2 * lid + 1] = m[1];
+        sh.ml[warp][1][2 * lid]     = lsum[0];
+        sh.ml[warp][1][2 * lid + 1] = lsum[1];
+    }
+    __syncthreads(); // every warp is done with the V tiles that ostage reuses
+#pragma unroll
+    for (int mt = 0; mt < 16; ++mt) {
+        sh.ostage[warp][2 * lid][mt * 16 + g]         = o[mt][0];
+        sh.ostage[warp][2 * lid + 1][mt * 16 + g]     = o[mt][1];
+        sh.ostage[warp][2 * lid][mt * 16 + g + 8]     = o[mt][2];
+        sh.ostage[warp][2 * lid + 1][mt * 16 + g + 8] = o[mt][3];
+    }
+    __syncthreads();
     const std::int64_t head_base = static_cast<std::int64_t>(split) * columns_total * q_heads;
-    for (int i = threadIdx.x; i < group * D; i += blockDim.x) {
-        const int g = i / D, d = i % D;
-        partial_o[((head_base + static_cast<std::int64_t>(column) * q_heads) + kvh * group + g) * D + d] =
-            sh.o[g][d];
-    }
-    if (threadIdx.x < group) {
-        const std::int64_t idx =
-            (head_base + static_cast<std::int64_t>(column) * q_heads) + kvh * group + threadIdx.x;
-        partial_ml[idx * 2]     = sh.running_max[threadIdx.x];
-        partial_ml[idx * 2 + 1] = sh.running_sum[threadIdx.x];
+    for (int i = tid; i < group * D; i += kSparseThreads) {
+        const int h = i / D, d = i % D;
+        float big = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kSparseWarps; ++w) big = fmaxf(big, sh.ml[w][0][h]);
+        float num = 0.0f, den = 0.0f;
+        if (big != -INFINITY) {
+#pragma unroll
+            for (int w = 0; w < kSparseWarps; ++w) {
+                const float mw = sh.ml[w][0][h];
+                if (mw == -INFINITY) continue;
+                const float f = __expf(mw - big);
+                num += f * sh.ostage[w][h][d];
+                den += f * sh.ml[w][1][h];
+            }
+        }
+        if (splits == 1) {
+            out[(static_cast<std::int64_t>(column) * q_heads + kvh * group + h) * D + d] =
+                __float2bfloat16_rn(den > 0.0f ? num / den : 0.0f);
+            continue;
+        }
+        // Unnormalized partial (o, m, l) per (split, column, head); sparse_merge_kernel combines
+        // them. A split without tiles leaves o = 0, m = -inf, l = 0.
+        const std::int64_t idx = (head_base + static_cast<std::int64_t>(column) * q_heads) +
+                                 kvh * group + h;
+        partial_o[idx * D + d] = num;
+        if (d == 0) {
+            partial_ml[idx * 2]     = big;
+            partial_ml[idx * 2 + 1] = den;
+        }
     }
 }
 
@@ -665,18 +783,13 @@ void qsa_sparse_attention_launch(const Tensor& q, const Tensor& selected, const 
     const int columns = width * sequences;
     const int splits  = sparse_splits(columns, cache.num_kv_heads);
     const int max_tiles = (selected.ne[0] + kAttnTile - 1) / kAttnTile;
+    if (cache.num_kv_heads <= 0 || q_heads % cache.num_kv_heads != 0 ||
+        q_heads / cache.num_kv_heads > kMaxGroup8) {
+        throw std::invalid_argument("qsa sparse attention requires a query group of at most 8 heads");
+    }
     const dim3 grid(columns, cache.num_kv_heads, splits);
     const auto* bt = static_cast<const std::int32_t*>(cache.block_tables.data);
     const int logical_pages = cache.block_tables.ne[0];
-    const std::size_t shared = sizeof(SparseShared);
-    static const bool configured = [shared] {
-        CUDA_CHECK(cudaFuncSetAttribute(sparse_attention_kernel<true>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, int(shared)));
-        CUDA_CHECK(cudaFuncSetAttribute(sparse_attention_kernel<false>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, int(shared)));
-        return true;
-    }();
-    (void)configured;
     float* partial_o  = nullptr;
     float* partial_ml = nullptr;
     if (splits > 1) {
@@ -691,13 +804,13 @@ void qsa_sparse_attention_launch(const Tensor& q, const Tensor& selected, const 
     const auto* rw   = static_cast<const std::int32_t*>(rows.data);
     auto* od         = static_cast<__nv_bfloat16*>(out.data);
     if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
-        sparse_attention_kernel<true><<<grid, 256, shared, stream>>>(
+        sparse_attention_kernel<true><<<grid, kSparseThreads, 0, stream>>>(
             qd, sel, cnt, rw, bt, logical_pages, cache.k_pages.data, cache.v_pages.data,
             static_cast<const __half*>(cache.k_scale_pages.data),
             static_cast<const __half*>(cache.v_scale_pages.data), cache.num_kv_heads, q_heads,
             width, selected.ne[0], scale, splits, max_tiles, columns, partial_o, partial_ml, od);
     } else {
-        sparse_attention_kernel<false><<<grid, 256, shared, stream>>>(
+        sparse_attention_kernel<false><<<grid, kSparseThreads, 0, stream>>>(
             qd, sel, cnt, rw, bt, logical_pages, cache.k_pages.data, cache.v_pages.data, nullptr,
             nullptr, cache.num_kv_heads, q_heads, width, selected.ne[0], scale, splits, max_tiles,
             columns, partial_o, partial_ml, od);

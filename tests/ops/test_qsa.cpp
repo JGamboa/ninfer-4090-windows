@@ -792,6 +792,7 @@ int main(int argc, char** argv) {
     // Prefill chunks: crossing 2051, and a 64-column chunk ending at 4099 visible (V%4=3).
     failures += full_path_case("qsa path prefill cross-2051", 200, {2149}, rng);
     failures += full_path_case("qsa path prefill 64@4099", 64, {4098}, rng);
+    failures += full_path_case("qsa path prefill 512@6000 (many CTAs per SM, 2048-key sets)", 512, {5999}, rng);
     failures += sparse_attention_case(KvCacheStorage::BFloat16, rng);
     failures += sparse_attention_case(KvCacheStorage::Fp8E4M3Row256, rng);
     std::cout << (failures ? "FAIL" : "OK") << " qsa\n";
