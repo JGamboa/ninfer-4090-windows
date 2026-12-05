@@ -251,9 +251,9 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
     final_norm_ = &parameters_.text.final_norm;
     lm_head_    = &parameters_.text.output_head;
     mtp_        = parameters_.mtp ? &*parameters_.mtp : nullptr;
-    if (hyper() && (parameters_.draft || parameters_.proposal)) {
+    if (hyper() && parameters_.draft) {
         throw std::invalid_argument(
-            "Qwen4 hyper-connection execution supports only the MTP draft with the full output head");
+            "Qwen4 hyper-connection execution supports only the MTP draft");
     }
     if (hyper() && parameters_.mtp && !parameters_.mtp->hyper) {
         throw std::invalid_argument("Qwen4 MTP parameters have no hyper-connection draft layer");
@@ -615,6 +615,15 @@ void TextContext::proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& 
         Tensor mixed = work_.alloc(DType::BF16, {dimension(config_.hidden_size), T});
         gated_residual(config_, mtp_->hyper->final_residual, hidden, mixed, nullptr, work_,
                        ctx_.stream);
+        if (proposal_head_ != nullptr) {
+            // The indexed shortlist head replaces the full head for the draft steps only.
+            Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, T});
+            project(mixed, *proposal_head_, proposal_logits, work_, ctx_.stream);
+            ops::argmax(proposal_logits, proposal_tokens, proposal_head_n_, ctx_.stream);
+            ops::proposal_remap_token_ids(proposal_tokens, proposal_head_ids_, proposal_head_n_,
+                                          ctx_.stream);
+            return;
+        }
         Tensor output_logits = matrix_window(logits, T);
         project(mixed, mtp_->output_head, output_logits, work_, ctx_.stream);
         ops::argmax(output_logits, proposal_tokens,

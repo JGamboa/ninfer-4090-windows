@@ -882,9 +882,6 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             options.speculative.backend != SpeculativeBackend::Mtp) {
             throw std::invalid_argument("Qwen4 supports only MTP speculative decoding");
         }
-        if (options.speculative.proposal_head != ProposalHead::Full) {
-            throw std::invalid_argument("Qwen4 MTP uses the full output head only");
-        }
     }
     if (options.prefill_chunk == 0 || options.prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("prefill_chunk must be a nonzero multiple of 128");
