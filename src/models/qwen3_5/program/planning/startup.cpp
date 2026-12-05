@@ -138,6 +138,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .text_physical_page_groups = physical_pages,
                      .mtp_physical_page_groups  = mtp_physical_pages,
                      .index_head_dim = config.qsa ? dimension(config.qsa->index_head_dim) : 0,
+                     .index_compress_ratio =
+                         config.qsa ? dimension(config.qsa->compress_ratio) : 4,
                  });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =

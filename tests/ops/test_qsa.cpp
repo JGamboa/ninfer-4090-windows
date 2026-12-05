@@ -1,5 +1,5 @@
 // Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): tests/ops/test_qsa.cpp.
-// Changes: Hq 16 / Hkv 2, MSVC-portable popcount, whole-path FP64 oracle cases (extents 2000..40000, paged shuffled rows, prefill chunks), tie-order case, --bench mode, workspace arg for sparse attention.
+// Changes: pooled-key plane maintained by qsa_index_append (pooled plane, rollback and boundary cases), Hq 16 / Hkv 2, MSVC-portable popcount, whole-path FP64 oracle cases (extents 2000..40000, paged shuffled rows, prefill chunks), tie-order case, --bench mode, workspace arg for sparse attention.
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ops/op_tester.h"
@@ -72,6 +72,19 @@ struct Cache {
         return table[row * logical + int(pos / kPage)] * kPage + int(pos % kPage);
     }
 };
+
+// Pooled-key plane of a cache: BF16 [Di/R, 64, 1, pages].
+std::size_t pooled_bytes(const Cache& c) { return std::size_t(c.pages) * (kPage / kRatio) * kDi * 2; }
+
+// Pooled vector of block b of `row` as stored on the device.
+std::vector<float> stored_pooled(const std::vector<std::uint16_t>& plane, const Cache& c, int row, int b) {
+    const int per_page = kPage / kRatio;
+    const std::size_t at =
+        (std::size_t(c.table[row * c.logical + b / per_page]) * per_page + b % per_page) * kDi;
+    std::vector<float> out(kDi);
+    for (int d = 0; d < kDi; ++d) out[d] = bf16_to_f32(plane[at + d]);
+    return out;
+}
 
 Cache make_cache(int rows, int logical, std::mt19937& rng) {
     Cache c;
@@ -205,10 +218,16 @@ int select_case(const std::string& label, int width, const std::vector<int>& las
     dpages.fill(0);
     GuardedDeviceBuffer dpositions(std::size_t(cache.pages) * kPage * 4 * 4);
     dpositions.fill(0);
+    GuardedDeviceBuffer dpooled(pooled_bytes(cache));
+    dpooled.fill(0);
     Tensor tpositions(dpositions.data(), DType::I32, {4, kPage, 1, cache.pages});
     auto dtable = to_device_i32(cache.table);
     Tensor tpages(dpages.data(), DType::BF16, {kDi, kPage, 1, cache.pages});
+    Tensor tpooled(dpooled.data(), DType::BF16, {kDi / kRatio, kPage, 1, cache.pages});
     Tensor ttable(dtable.p, DType::I32, {logical, seqs});
+    const ops::QsaGeometry geometry{};
+    auto dnorm = to_device(bits(norm));
+    Tensor tnorm(dnorm.p, DType::BF16, {kDi});
     for (int s = 0; s < seqs; ++s) {
         for (int start = 0; start <= last_positions[s]; start += 512) {
             const int n = std::min(512, last_positions[s] + 1 - start);
@@ -228,9 +247,11 @@ int select_case(const std::string& label, int width, const std::vector<int>& las
                     for (int i = 0; i < n; ++i) axes[a * n + i] = int(rope[s][start + i][a]);
                 auto da = to_device_i32(axes);
                 Tensor ta(da.p, DType::I32, {n, 3});
-                ops::qsa_index_append(tk, tp, Tensor{}, tr, tpages, ttable, ta, tpositions, nullptr);
+                ops::qsa_index_append(tk, tp, Tensor{}, tr, tpages, tpooled, ttable, tnorm, geometry,
+                                      ta, tpositions, nullptr);
             } else {
-                ops::qsa_index_append(tk, tp, tr, tpages, ttable, nullptr);
+                ops::qsa_index_append(tk, tp, Tensor{}, tr, tpages, tpooled, ttable, tnorm, geometry,
+                                      Tensor{}, Tensor{}, nullptr);
             }
         }
     }
@@ -241,23 +262,15 @@ int select_case(const std::string& label, int width, const std::vector<int>& las
     for (int s = 0; s < seqs; ++s)
         for (int w = 0; w < width; ++w) positions[s * width + w] = last_positions[s] - (width - 1 - w);
     auto dq = to_device(bits(query)), dpos = to_device_i32(positions), drows = to_device_i32(rows);
-    auto dnorm = to_device(bits(norm));
-    const ops::QsaSelectGeometry geometry{};
     const int max_selected = geometry.max_selected();
     GuardedDeviceBuffer dsel(std::size_t(max_selected) * width * seqs * 4);
     GuardedDeviceBuffer dcount(std::size_t(width) * seqs * 4);
-    WorkspaceArena ws(ops::qsa_select_workspace_bytes(geometry, kDi, seqs, width * seqs, max_visible) + 4096);
+    WorkspaceArena ws(ops::qsa_select_workspace_bytes(geometry, width * seqs, max_visible) + 4096);
     Tensor tq(dq.p, DType::BF16, {kDi, kHi, width, seqs}), tpos(dpos.p, DType::I32, {width, seqs});
-    Tensor trows(drows.p, DType::I32, {seqs}), tnorm(dnorm.p, DType::BF16, {kDi});
+    Tensor trows(drows.p, DType::I32, {seqs});
     Tensor tsel(dsel.data(), DType::I32, {max_selected, width, seqs});
     Tensor tcount(dcount.data(), DType::I32, {width, seqs});
-    if (mrope) {
-        ops::qsa_select(tq, tpos, trows, tpages, tpositions, ttable, tnorm, geometry, max_visible, ws,
-                        tsel, tcount, nullptr);
-    } else {
-        ops::qsa_select(tq, tpos, trows, tpages, ttable, tnorm, geometry, max_visible, ws, tsel,
-                        tcount, nullptr);
-    }
+    ops::qsa_select(tq, tpos, trows, tpooled, ttable, geometry, max_visible, ws, tsel, tcount, nullptr);
     cuda_synchronize();
     const auto got    = from_device<std::int32_t>(dsel.data(), std::size_t(max_selected) * width * seqs);
     const auto counts = from_device<std::int32_t>(dcount.data(), std::size_t(width) * seqs);
@@ -474,9 +487,15 @@ int full_path_case(const std::string& label, int width, const std::vector<int>& 
     }
     GuardedDeviceBuffer dindex(std::size_t(cache.pages) * kPage * kDi * 2);
     dindex.fill(0);
+    GuardedDeviceBuffer dpooled(pooled_bytes(cache));
+    dpooled.fill(0);
     auto dtable = to_device_i32(cache.table);
     Tensor tindex(dindex.data(), DType::BF16, {kDi, kPage, 1, cache.pages});
+    Tensor tpooled(dpooled.data(), DType::BF16, {kDi / kRatio, kPage, 1, cache.pages});
     Tensor ttable(dtable.p, DType::I32, {logical, seqs});
+    const ops::QsaGeometry geometry{};
+    auto dnorm = to_device(bits(norm));
+    Tensor tnorm(dnorm.p, DType::BF16, {kDi});
     for (int s = 0; s < seqs; ++s) {
         for (int start = 0; start <= last_positions[s]; start += 512) {
             const int n = std::min(512, last_positions[s] + 1 - start);
@@ -489,7 +508,8 @@ int full_path_case(const std::string& label, int width, const std::vector<int>& 
             auto dr = to_device_i32(r);
             Tensor tk(dk.p, DType::BF16, {kDi, n, 1}), tp(dp.p, DType::I32, {n, 1});
             Tensor tr(dr.p, DType::I32, {1});
-            ops::qsa_index_append(tk, tp, tr, tindex, ttable, nullptr);
+            ops::qsa_index_append(tk, tp, Tensor{}, tr, tindex, tpooled, ttable, tnorm, geometry,
+                                  Tensor{}, Tensor{}, nullptr);
         }
     }
     std::vector<float> iq(std::size_t(kDi) * kHi * width * seqs),
@@ -502,19 +522,18 @@ int full_path_case(const std::string& label, int width, const std::vector<int>& 
         for (int w = 0; w < width; ++w)
             positions[s * width + w] = last_positions[s] - (width - 1 - w);
     auto diq = to_device(bits(iq)), dq = to_device(bits(q)), dpos = to_device_i32(positions),
-         drows = to_device_i32(rows), dnorm = to_device(bits(norm));
+         drows = to_device_i32(rows);
     auto dk = to_device(kbits), dv = to_device(vbits);
-    const ops::QsaSelectGeometry geometry{};
     const int max_selected = geometry.max_selected();
     GuardedDeviceBuffer dsel(std::size_t(max_selected) * width * seqs * 4);
     GuardedDeviceBuffer dcount(std::size_t(width) * seqs * 4);
     GuardedDeviceBuffer dout(q.size() * 2);
-    WorkspaceArena ws(ops::qsa_select_workspace_bytes(geometry, kDi, seqs, width * seqs, max_visible) + 4096);
+    WorkspaceArena ws(ops::qsa_select_workspace_bytes(geometry, width * seqs, max_visible) + 4096);
     Tensor tiq(diq.p, DType::BF16, {kDi, kHi, width, seqs}), tpos(dpos.p, DType::I32, {width, seqs});
-    Tensor trows(drows.p, DType::I32, {seqs}), tnorm(dnorm.p, DType::BF16, {kDi});
+    Tensor trows(drows.p, DType::I32, {seqs});
     Tensor tsel(dsel.data(), DType::I32, {max_selected, width, seqs});
     Tensor tcount(dcount.data(), DType::I32, {width, seqs});
-    ops::qsa_select(tiq, tpos, trows, tindex, ttable, tnorm, geometry, max_visible, ws, tsel, tcount,
+    ops::qsa_select(tiq, tpos, trows, tpooled, ttable, geometry, max_visible, ws, tsel, tcount,
                     nullptr);
     PagedKVBatchLayerView view;
     view.k_pages      = Tensor(dk.p, DType::BF16, {D, kPage, Hkv, cache.pages});
@@ -654,10 +673,12 @@ void bench_case(int visible, int width, int iters, std::mt19937& rng) {
     std::shuffle(table.begin(), table.end(), rng);
     auto dtable = to_device_i32(table);
     const std::size_t kv_bytes = std::size_t(pages) * Hkv * kPage * D * 2;
-    DeviceBuffer dk(kv_bytes), dv(kv_bytes), dindex(std::size_t(pages) * kPage * kDi * 2);
+    DeviceBuffer dk(kv_bytes), dv(kv_bytes), dindex(std::size_t(pages) * kPage * kDi * 2),
+        dpooled(std::size_t(pages) * (kPage / kRatio) * kDi * 2);
     fill_device_pattern(dk.p, kv_bytes, rng);
     cuda_check(cudaMemset(dv.p, 0x30, kv_bytes), "memset v"); // FP16 0x3030 ~ 0.13, finite
     fill_device_pattern(dindex.p, std::size_t(pages) * kPage * kDi * 2, rng);
+    fill_device_pattern(dpooled.p, std::size_t(pages) * (kPage / kRatio) * kDi * 2, rng);
     std::vector<float> small(std::size_t(kDi) * kHi * width + kDi);
     std::uniform_real_distribution<float> u(-1, 1);
     for (auto& v : small) v = bfr(u(rng));
@@ -669,14 +690,15 @@ void bench_case(int visible, int width, int iters, std::mt19937& rng) {
     auto draw = to_device(bits(std::vector<float>(std::size_t(kDi) * width, 0.25f)));
     auto dnorm = to_device(bits(std::vector<float>(kDi, 0.0f)));
     auto dq = to_device(bits(qh)), dpos = to_device_i32(positions), drows = to_device_i32(rows);
-    const ops::QsaSelectGeometry geometry{};
+    const ops::QsaGeometry geometry{};
     const int max_selected = geometry.max_selected();
     DeviceBuffer dsel(std::size_t(max_selected) * width * 4), dcount(std::size_t(width) * 4),
         dprep(std::size_t(kDi) * kHi * width * 2), dout(std::size_t(D) * Hq * width * 2);
-    WorkspaceArena ws(ops::qsa_select_workspace_bytes(geometry, kDi, 1, width, visible) + 4096);
+    WorkspaceArena ws(ops::qsa_select_workspace_bytes(geometry, width, visible) + 4096);
     Tensor tiq(diq.p, DType::BF16, {kDi, kHi, width, 1}), tpos(dpos.p, DType::I32, {width, 1});
     Tensor trows(drows.p, DType::I32, {1}), tnorm(dnorm.p, DType::BF16, {kDi});
     Tensor tindex(dindex.p, DType::BF16, {kDi, kPage, 1, pages}), ttable(dtable.p, DType::I32, {logical, 1});
+    Tensor tpooled(dpooled.p, DType::BF16, {kDi / kRatio, kPage, 1, pages});
     Tensor tsel(dsel.p, DType::I32, {max_selected, width, 1}), tcount(dcount.p, DType::I32, {width, 1});
     Tensor tprep(dprep.p, DType::BF16, {kDi, kHi, width, 1});
     Tensor traw(draw.p, DType::BF16, {kDi, width, 1});
@@ -690,8 +712,8 @@ void bench_case(int visible, int width, int iters, std::mt19937& rng) {
     Tensor tq(dq.p, DType::BF16, {D, Hq, width, 1}), tout(dout.p, DType::BF16, {D, Hq, width, 1});
 
     const double t_prep   = time_ms([&] { ops::qsa_prepare_query(tiq, tnorm, tpos, kRotary, kTheta, kEps, tprep, nullptr); }, iters);
-    const double t_append = time_ms([&] { ops::qsa_index_append(traw, tpos, trows, tindex, ttable, nullptr); }, iters);
-    const double t_select = time_ms([&] { ops::qsa_select(tiq, tpos, trows, tindex, ttable, tnorm, geometry, visible, ws, tsel, tcount, nullptr); }, iters);
+    const double t_append = time_ms([&] { ops::qsa_index_append(traw, tpos, Tensor{}, trows, tindex, tpooled, ttable, tnorm, geometry, Tensor{}, Tensor{}, nullptr); }, iters);
+    const double t_select = time_ms([&] { ops::qsa_select(tiq, tpos, trows, tpooled, ttable, geometry, visible, ws, tsel, tcount, nullptr); }, iters);
     WorkspaceArena sws(ops::qsa_sparse_attention_workspace_bytes(Hq, Hkv, width) + 4096);
     const double t_attn   = time_ms([&] { ops::qsa_sparse_attention(tq, tsel, tcount, trows, view, 1.0f / 16.0f, sws, tout, nullptr); }, iters);
 
@@ -736,15 +758,20 @@ int append_valid_columns_case(std::mt19937& rng) {
             positions[s * width + w] = base[s] + std::min(w, valid[s] - 1);
     GuardedDeviceBuffer dindex(std::size_t(cache.pages) * kPage * kDi * 2);
     dindex.fill(0);
+    GuardedDeviceBuffer dpooled(pooled_bytes(cache));
+    dpooled.fill(0);
     auto dtable = to_device_i32(cache.table);
     auto dk = to_device(bits(keys));
     auto dp = to_device_i32(positions), dr = to_device_i32(rows), dv = to_device_i32(valid);
+    auto dnorm = to_device(bits(std::vector<float>(kDi, 0.0f)));
     Tensor tindex(dindex.data(), DType::BF16, {kDi, kPage, 1, cache.pages});
+    Tensor tpooled(dpooled.data(), DType::BF16, {kDi / kRatio, kPage, 1, cache.pages});
     Tensor ttable(dtable.p, DType::I32, {logical, seqs});
     ops::qsa_index_append(Tensor(dk.p, DType::BF16, {kDi, width, seqs}),
                           Tensor(dp.p, DType::I32, {width, seqs}),
                           Tensor(dv.p, DType::I32, {seqs}), Tensor(dr.p, DType::I32, {seqs}),
-                          tindex, ttable, Tensor{}, Tensor{}, nullptr);
+                          tindex, tpooled, ttable, Tensor(dnorm.p, DType::BF16, {kDi}),
+                          ops::QsaGeometry{}, Tensor{}, Tensor{}, nullptr);
     std::vector<std::uint16_t> out(std::size_t(cache.pages) * kPage * kDi);
     cuda_check(cudaMemcpy(out.data(), dindex.data(), out.size() * 2, cudaMemcpyDeviceToHost),
                "copy index pages");
@@ -757,6 +784,137 @@ int append_valid_columns_case(std::mt19937& rng) {
     const bool ok = out == want;
     std::cout << (ok ? "OK" : "FAIL") << " qsa_index_append valid_columns" << std::endl;
     return ok ? 0 : 1;
+}
+
+// One sequence driven like the Program drives it. `live[t]` is the raw key currently stored at
+// token t (the last key any column wrote there). After every append the pooled plane must hold, for
+// every block below floor(frontier / R), the pooled key of the live keys, compared with the
+// FP64 oracle (RMSNorm of the BF16 mean, zero-centred weight, RoPE at the block's first token).
+struct PoolHarness {
+    std::mt19937& rng;
+    int capacity;
+    Cache cache;
+    std::vector<float> norm;
+    GuardedDeviceBuffer dindex, dpooled;
+    DeviceBuffer dnorm_buffer;
+    DeviceBuffer dtable_buffer;
+    std::vector<std::vector<float>> live; // [token][Di]
+    std::vector<char> written;
+    ops::QsaGeometry geometry{};
+    // Past ~1e5 positions the FP32 RoPE angle is large enough that device cosf/sinf and the host
+    // oracle may round a BF16 cos/sin to neighbouring values: one extra BF16 ulp is allowed there.
+    PointwiseCriterion criterion{2.0e-3, 1.6e-2};
+
+    static std::vector<float> make_norm(std::mt19937& rng) {
+        std::uniform_real_distribution<float> u(-2, 2);
+        std::vector<float> w(kDi);
+        for (auto& v : w) v = bfr(u(rng) * 0.1f);
+        return w;
+    }
+
+    PoolHarness(std::mt19937& generator, int cap)
+        : rng(generator), capacity(cap), cache(make_cache(1, (cap + kPage - 1) / kPage + 1, generator)),
+          norm(make_norm(generator)), dindex(std::size_t(cache.pages) * kPage * kDi * 2),
+          dpooled(pooled_bytes(cache)), dnorm_buffer(kDi * 2),
+          dtable_buffer(cache.table.size() * 4), live(cap), written(cap, 0) {
+        dindex.fill(0);
+        dpooled.fill(0);
+        const auto nb = bits(norm);
+        cuda_check(cudaMemcpy(dnorm_buffer.p, nb.data(), nb.size() * 2, cudaMemcpyHostToDevice), "norm");
+        cuda_check(cudaMemcpy(dtable_buffer.p, cache.table.data(), cache.table.size() * 4,
+                              cudaMemcpyHostToDevice), "table");
+    }
+
+    // Appends `n` columns at `positions` (ascending, may repeat the last live position beyond
+    // `valid`), with fresh random keys; the first `valid` columns become live.
+    void append(const std::vector<int>& positions, int valid) {
+        const int n = int(positions.size());
+        std::uniform_real_distribution<float> u(-2, 2);
+        std::vector<float> keys(std::size_t(n) * kDi);
+        for (auto& v : keys) v = bfr(u(rng));
+        for (int c = 0; c < valid; ++c) {
+            live[positions[c]].assign(keys.begin() + std::size_t(c) * kDi,
+                                      keys.begin() + std::size_t(c + 1) * kDi);
+            written[positions[c]] = 1;
+        }
+        auto dk = to_device(bits(keys));
+        auto dp = to_device_i32(positions);
+        auto dr = to_device_i32(std::vector<int>{0});
+        auto dv = to_device_i32(std::vector<int>{valid});
+        Tensor tindex(dindex.data(), DType::BF16, {kDi, kPage, 1, cache.pages});
+        Tensor tpooled(dpooled.data(), DType::BF16, {kDi / kRatio, kPage, 1, cache.pages});
+        Tensor ttable(dtable_buffer.p, DType::I32, {cache.logical, 1});
+        ops::qsa_index_append(Tensor(dk.p, DType::BF16, {kDi, n, 1}), Tensor(dp.p, DType::I32, {n, 1}),
+                              valid == n ? Tensor{} : Tensor(dv.p, DType::I32, {1}),
+                              Tensor(dr.p, DType::I32, {1}), tindex, tpooled, ttable,
+                              Tensor(dnorm_buffer.p, DType::BF16, {kDi}), geometry, Tensor{},
+                              Tensor{}, nullptr);
+        cuda_synchronize();
+    }
+
+    // Checks blocks [first, floor(frontier / R)) of the pooled plane against the live keys.
+    int check(const std::string& label, int frontier, int first = 0) {
+        const auto plane = from_device<std::uint16_t>(dpooled.data(), pooled_bytes(cache) / 2);
+        std::vector<double> got, want;
+        for (int b = first; b < frontier / kRatio; ++b) {
+            std::vector<float> mean(kDi);
+            for (int d = 0; d < kDi; ++d) {
+                double sum = 0;
+                for (int j = 0; j < kRatio; ++j) sum += live[b * kRatio + j][d];
+                mean[d] = bfr(sum / kRatio);
+            }
+            const auto expected = norm_rope(mean.data(), norm, std::int64_t(b) * kRatio);
+            const auto stored   = stored_pooled(plane, cache, 0, b);
+            for (int d = 0; d < kDi; ++d) {
+                got.push_back(stored[d]);
+                want.push_back(expected[d]);
+            }
+        }
+        if (want.empty()) return 0;
+        return verify_pointwise(label, got, want, criterion);
+    }
+};
+
+// Prefill in chunks, then decode and speculative verify rounds with rollback. Verify windows of W
+// columns start at the frontier; `accepted` of them stay live, the rest are rejected drafts whose
+// keys were written (valid_columns = W: every column writes) and are overwritten by the next window.
+// Lengths straddle block boundaries (L % 4 = 0..3), the 2051 dense/sparse boundary, a page edge and
+// long contexts. Every step re-checks the whole pooled plane against the oracle, so a stale block
+// (a draft that completed a block and was then rejected) or a skipped block is a failure.
+int rollback_case(const std::string& label, int length, int chunk, std::mt19937& rng) {
+    PoolHarness h(rng, length + 64);
+    if (length > 100000) h.criterion = PointwiseCriterion{3.2e-2, 5.0e-2};
+    int failures = 0;
+    for (int start = 0; start < length; start += chunk) {
+        std::vector<int> p(std::min(chunk, length - start));
+        std::iota(p.begin(), p.end(), start);
+        h.append(p, int(p.size()));
+    }
+    failures += h.check(label + " prefill", length);
+    int frontier = length;
+    // accepted-token counts per round (1 = all drafts rejected, 3 = all accepted).
+    for (int accepted : {1, 2, 3, 1, 1, 2, 3}) {
+        std::vector<int> p{frontier, frontier + 1, frontier + 2};
+        h.append(p, 3); // every column writes, drafts included
+        // The block a rejected draft completed is stale until the live token takes its slot:
+        // only the accepted prefix is live, so only blocks below the new frontier are read.
+        const int new_frontier = frontier + accepted;
+        for (int t = new_frontier; t < frontier + 3; ++t) h.written[t] = 0;
+        failures += h.check(label + " verify", new_frontier, std::max(0, frontier / kRatio - 1));
+        frontier = new_frontier;
+    }
+    // Plain decode steps (W=1) across the next block boundaries, then a final full check.
+    for (int i = 0; i < 9; ++i) {
+        h.append({frontier}, 1);
+        ++frontier;
+    }
+    failures += h.check(label + " decode", frontier);
+    // Tail columns that repeat a live position and are not written (valid_columns < W).
+    h.append({frontier, frontier + 1, frontier + 1, frontier + 1}, 2);
+    frontier += 2;
+    failures += h.check(label + " valid_columns", frontier);
+    std::cout << label << ": " << (failures ? "FAIL" : "ok") << '\n';
+    return failures;
 }
 
 } // namespace
@@ -775,6 +933,15 @@ int main(int argc, char** argv) {
     int failures = prepare_query_case(rng);
     failures += prepare_query_mrope_case(rng);
     failures += append_valid_columns_case(rng);
+    // Pooled-plane maintenance: lengths around multiples of 4, the 2051 dense/sparse boundary,
+    // page edges, 32K and 128K, prefill chunks of 512 (a chunk edge inside a block when
+    // length % 4 != 0 is not possible: chunks are multiples of 4, the tails exercise W=1 and W=3).
+    for (int length : {1, 2, 3, 4, 5, 63, 64, 65, 2047, 2048, 2049, 2050, 2051, 2052, 2053})
+        failures += rollback_case("qsa pooled rollback L=" + std::to_string(length), length, 512, rng);
+    failures += rollback_case("qsa pooled rollback L=32767", 32767, 4096, rng);
+    failures += rollback_case("qsa pooled rollback L=32769", 32769, 4096, rng);
+    failures += rollback_case("qsa pooled rollback L=131071", 131071, 16384, rng);
+    failures += rollback_case("qsa pooled rollback L=4099 prefill chunk 6", 4099, 6, rng);
     // Prefill chunk crossing the dense-equivalent boundary (positions 1950..2149).
     failures += select_case("qsa_select prefill", 200, {2149}, rng);
     // Decode rows: dense, exactly at the boundary (2051 visible), first sparse (2052), long.

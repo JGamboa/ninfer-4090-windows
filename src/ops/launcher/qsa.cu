@@ -1,11 +1,12 @@
 // Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): src/ops/launcher/qsa.cu.
-// Changes: sm_89 qualification; score kernel rewritten (one thread per block/head, float4 rows with di+4 smem stride, was 32-way bank-conflicted, 21x faster at prefill); sparse attention gains token-range splits + log-sum-exp merge kernel (decode 255->17 us) with a caller workspace, warp-parallel online softmax; score smem opt-in set once; select requires Di%4==0 and heads in {1,2,4}. WMMA bf16/fp16 16x16x16, 79 KB dynamic smem and 49 KB score smem all fit sm_89 (99 KB opt-in); no cp.async/TMA/FP8-MMA used.
+// Changes: pooled-key plane maintained incrementally by index append (pool_update_kernel), select reads it; sm_89 qualification; score kernel rewritten (one thread per block/head, float4 rows with di+4 smem stride, was 32-way bank-conflicted, 21x faster at prefill); sparse attention gains token-range splits + log-sum-exp merge kernel (decode 255->17 us) with a caller workspace, warp-parallel online softmax; score smem opt-in set once; select requires Di%4==0 and heads in {1,2,4}. WMMA bf16/fp16 16x16x16, 79 KB dynamic smem and 49 KB score smem all fit sm_89 (99 KB opt-in); no cp.async/TMA/FP8-MMA used.
 // Implements: include/ninfer/ops/qsa.h
 //
-// Phase-2 QSA route. Pooled block keys are recomputed per call from the paged raw index keys
-// (query-independent, so once per sequence per call), scored for every column on CUDA cores,
-// reduced to the top block budget by an MSB-first radix select, and emitted in ascending token
-// order. Sparse attention then streams only the selected K/V rows.
+// Phase-2 QSA route. Pooled block keys (query-independent) are maintained incrementally in a
+// pooled plane of the paged KV pool: qsa_index_append writes the raw index keys and then re-pools
+// every block a live column completes. Select scores the cached pooled keys for every column on
+// CUDA cores, reduces them to the top block budget by an MSB-first radix select, and emits the
+// tokens in ascending order. Sparse attention then streams only the selected K/V rows.
 #include "ops/launcher/qsa.h"
 
 #include "core/device.h" // CUDA_CHECK
@@ -141,24 +142,16 @@ __global__ void index_append_kernel(const __nv_bfloat16* __restrict__ keys,
     }
 }
 
-// One warp per (pooled block, sequence). pooled: BF16 [di, nb_cap, B].
-__global__ void pool_kernel(const __nv_bfloat16* __restrict__ pages,
-                            const std::int32_t* __restrict__ positions,
-                            const std::int32_t* __restrict__ rows,
-                            const std::int32_t* __restrict__ block_tables, int logical_pages,
-                            const __nv_bfloat16* __restrict__ key_norm, int di, int ratio,
-                            int width, int nb_cap, int rotary_dim, float theta, float eps,
-                            const std::int32_t* __restrict__ position_pages,
-                            __nv_bfloat16* __restrict__ pooled) {
-    __shared__ float stage[8][kMaxIndexD];
-    const int warp  = threadIdx.x >> 5;
-    const int block = blockIdx.x * 8 + warp;
-    const int seq   = blockIdx.y;
-    if (block >= nb_cap) return;
-    const std::int64_t last = positions[seq * width + width - 1]; // columns ascend per sequence
-    if (block >= (last + 1) / ratio) return;
-    const int row = rows[seq];
-    float* v      = stage[warp];
+// Pooled block `block` of a sequence from its `ratio` raw index keys, written to the pooled plane
+// (BF16 [di, 64/ratio] per page, the same block-table row as the raw keys). One warp; `v` is the
+// warp's [di] float scratch in shared memory. A pooled block rotates with the RoPE position of
+// its first token.
+__device__ void pool_block(const __nv_bfloat16* __restrict__ pages,
+                           __nv_bfloat16* __restrict__ pooled_pages,
+                           const std::int32_t* __restrict__ block_tables, int logical_pages, int row,
+                           int block, const __nv_bfloat16* __restrict__ key_norm, int di, int ratio,
+                           int rotary_dim, float theta, float eps,
+                           const std::int32_t* __restrict__ position_pages, float* v) {
     for (int d = threadIdx.x & 31; d < di; d += 32) {
         float sum = 0.0f;
         for (int j = 0; j < ratio; ++j) {
@@ -169,7 +162,6 @@ __global__ void pool_kernel(const __nv_bfloat16* __restrict__ pages,
         v[d] = bf(sum / ratio);
     }
     __syncwarp();
-    // A pooled block rotates with the RoPE position of its first token.
     AxisPositions start = uniform_axes(static_cast<std::int64_t>(block) * ratio);
     if (position_pages != nullptr) {
         const std::int64_t slot = index_slot(block_tables, logical_pages, row,
@@ -177,8 +169,40 @@ __global__ void pool_kernel(const __nv_bfloat16* __restrict__ pages,
         start = {{position_pages[slot * kPositionSlots], position_pages[slot * kPositionSlots + 1],
                   position_pages[slot * kPositionSlots + 2]}};
     }
+    const int blocks_per_page = kPage / ratio;
+    const std::int32_t page   = block_tables[static_cast<std::int64_t>(row) * logical_pages +
+                                           block / blocks_per_page];
     norm_rope_vector(v, di, key_norm, eps, start, rotary_dim, theta,
-                     pooled + (static_cast<std::int64_t>(seq) * nb_cap + block) * di);
+                     pooled_pages + (static_cast<std::int64_t>(page) * blocks_per_page +
+                                     block % blocks_per_page) * di);
+}
+
+// Runs after index_append_kernel: a live column whose token completes a block (p % ratio ==
+// ratio - 1) re-pools that block from the raw keys now in the pages, so the pooled plane is a pure
+// function of the raw keys of tokens [0, floor((p + 1) / ratio) * ratio). A rejected speculative
+// token that completed a block is repaired the same way when the live token takes its slot.
+// One warp per column.
+__global__ void pool_update_kernel(const std::int32_t* __restrict__ positions,
+                                   const std::int32_t* __restrict__ valid_columns,
+                                   const std::int32_t* __restrict__ rows,
+                                   const std::int32_t* __restrict__ block_tables,
+                                   int logical_pages, int width, int columns,
+                                   const __nv_bfloat16* __restrict__ pages,
+                                   __nv_bfloat16* __restrict__ pooled_pages,
+                                   const __nv_bfloat16* __restrict__ key_norm, int di, int ratio,
+                                   int rotary_dim, float theta, float eps,
+                                   const std::int32_t* __restrict__ position_pages) {
+    __shared__ float stage[8][kMaxIndexD];
+    const int warp   = threadIdx.x >> 5;
+    const int column = blockIdx.x * 8 + warp;
+    if (column >= columns) return;
+    const int sequence = column / width;
+    if (valid_columns != nullptr && column % width >= valid_columns[sequence]) return;
+    const std::int64_t position = positions[column];
+    if ((position + 1) % ratio != 0) return;
+    pool_block(pages, pooled_pages, block_tables, logical_pages, rows[sequence],
+               static_cast<int>(position / ratio), key_norm, di, ratio, rotary_dim, theta, eps,
+               position_pages, stage[warp]);
 }
 
 // scores: FP32 [nb_cap, W, B]; -1 marks blocks a column cannot see.
@@ -190,9 +214,12 @@ __global__ void pool_kernel(const __nv_bfloat16* __restrict__ pages,
 constexpr int kScoreThreads = 256;
 
 __global__ void __launch_bounds__(kScoreThreads)
-    score_kernel(const __nv_bfloat16* __restrict__ query, const __nv_bfloat16* __restrict__ pooled,
-                 const std::int32_t* __restrict__ positions, int di, int heads, int ratio,
-                 int width, int nb_cap, float inv_sqrt_di, float* __restrict__ scores) {
+    score_kernel(const __nv_bfloat16* __restrict__ query,
+                 const __nv_bfloat16* __restrict__ pooled_pages,
+                 const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ rows,
+                 const std::int32_t* __restrict__ block_tables, int logical_pages, int di,
+                 int heads, int ratio, int width, int nb_cap, float inv_sqrt_di,
+                 float* __restrict__ scores) {
     extern __shared__ __align__(16) float shared[];
     const int ld         = di + 4;
     float* keys          = shared;                         // [kScoreBlocks][ld]
@@ -201,11 +228,22 @@ __global__ void __launch_bounds__(kScoreThreads)
     const int block0     = blockIdx.x * kScoreBlocks;
     const int column0    = blockIdx.y * kScoreColumns;
     const int columns    = min(kScoreColumns, width - column0);
+    // Pooled keys come from the pooled plane through the sequence's block-table row. Only blocks
+    // the sequence's last column sees are backed by allocated pages; the rest load as zero.
+    const int blocks_per_page = kPage / ratio;
+    const int row             = rows[seq];
+    const int nb_seq          = static_cast<int>((positions[seq * width + width - 1] + 1) / ratio);
     for (int i = threadIdx.x; i < kScoreBlocks * di; i += kScoreThreads) {
         const int b = block0 + i / di;
-        keys[(i / di) * ld + i % di] =
-            b < nb_cap ? __bfloat162float(pooled[(static_cast<std::int64_t>(seq) * nb_cap + b) * di + i % di])
-                       : 0.0f;
+        float value = 0.0f;
+        if (b < nb_seq) {
+            const std::int32_t page =
+                block_tables[static_cast<std::int64_t>(row) * logical_pages + b / blocks_per_page];
+            value = __bfloat162float(
+                pooled_pages[(static_cast<std::int64_t>(page) * blocks_per_page + b % blocks_per_page) *
+                                 di + i % di]);
+        }
+        keys[(i / di) * ld + i % di] = value;
     }
     const __nv_bfloat16* qbase =
         query + (static_cast<std::int64_t>(seq) * width + column0) * heads * di;
@@ -670,19 +708,10 @@ int sparse_splits(int columns, int kv_heads) {
     return std::clamp((256 + columns * kv_heads - 1) / (columns * kv_heads), 1, kMaxSplits);
 }
 
-struct SelectLayout {
-    std::size_t pooled, scores, total;
-};
-
-SelectLayout select_layout(std::int32_t di, std::int32_t ratio, std::int32_t sequences,
-                           std::int32_t columns, std::int32_t max_visible) {
+// Workspace of select: the FP32 score row of every column.
+std::size_t select_scores_bytes(std::int32_t ratio, std::int32_t columns, std::int32_t max_visible) {
     const std::int64_t nb_cap = std::max<std::int32_t>(1, max_visible / ratio);
-    SelectLayout l{};
-    const auto align = [](std::size_t n) { return (n + 255) / 256 * 256; };
-    l.pooled = 0;
-    l.scores = align(static_cast<std::size_t>(nb_cap) * di * sequences * 2);
-    l.total  = l.scores + align(static_cast<std::size_t>(nb_cap) * columns * 4);
-    return l;
+    return (static_cast<std::size_t>(nb_cap) * columns * sizeof(float) + 255) / 256 * 256;
 }
 
 } // namespace
@@ -702,50 +731,46 @@ void qsa_prepare_query_launch(const Tensor& q, const Tensor& weight, const Tenso
 
 void qsa_index_append_launch(const Tensor& keys, const Tensor& positions,
                              const Tensor& valid_columns, const Tensor& rows,
-                             const Tensor& index_pages, const Tensor& block_tables,
+                             const Tensor& index_pages, const Tensor& pooled_pages,
+                             const Tensor& block_tables, const Tensor& key_norm,
+                             std::int32_t ratio, std::int32_t rotary_dim, float theta, float eps,
                              const Tensor& rope_positions, const Tensor& position_pages,
                              cudaStream_t stream) {
     const int di = keys.ne[0], width = keys.ne[1], sequences = keys.ne[2];
     const int tokens = width * sequences;
     const int axes   = rope_positions.data == nullptr || rope_positions.numel() == tokens ? 1 : 3;
+    const auto* pos  = static_cast<const std::int32_t*>(positions.data);
+    const auto* valid = static_cast<const std::int32_t*>(valid_columns.data);
+    const auto* rw   = static_cast<const std::int32_t*>(rows.data);
+    const auto* bt   = static_cast<const std::int32_t*>(block_tables.data);
     index_append_kernel<<<tokens, 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(keys.data),
-        static_cast<const std::int32_t*>(positions.data),
-        static_cast<const std::int32_t*>(valid_columns.data),
-        static_cast<const std::int32_t*>(rows.data),
-        static_cast<const std::int32_t*>(block_tables.data), block_tables.ne[0], di, width,
-        static_cast<__nv_bfloat16*>(index_pages.data),
+        static_cast<const __nv_bfloat16*>(keys.data), pos, valid, rw, bt, block_tables.ne[0], di,
+        width, static_cast<__nv_bfloat16*>(index_pages.data),
         static_cast<const std::int32_t*>(rope_positions.data), axes, tokens,
         static_cast<std::int32_t*>(position_pages.data));
     CUDA_CHECK(cudaGetLastError());
+    pool_update_kernel<<<(tokens + 7) / 8, 256, 0, stream>>>(
+        pos, valid, rw, bt, block_tables.ne[0], width, tokens,
+        static_cast<const __nv_bfloat16*>(index_pages.data),
+        static_cast<__nv_bfloat16*>(pooled_pages.data),
+        static_cast<const __nv_bfloat16*>(key_norm.data), di, ratio, rotary_dim, theta, eps,
+        static_cast<const std::int32_t*>(position_pages.data));
+    CUDA_CHECK(cudaGetLastError());
 }
 
-std::size_t qsa_select_workspace_launch_bytes(std::int32_t ratio, std::int32_t index_dim,
-                                              std::int32_t sequences, std::int32_t columns,
+std::size_t qsa_select_workspace_launch_bytes(std::int32_t ratio, std::int32_t columns,
                                               std::int32_t max_visible) {
-    return select_layout(index_dim, ratio, sequences, columns, max_visible).total;
+    return select_scores_bytes(ratio, columns, max_visible);
 }
 
 void qsa_select_launch(const Tensor& query, const Tensor& positions, const Tensor& rows,
-                       const Tensor& index_pages, const Tensor& position_pages,
-                       const Tensor& block_tables,
-                       const Tensor& key_norm, std::int32_t ratio, std::int32_t budget,
-                       std::int32_t rotary_dim, float theta, float eps, std::int32_t max_visible,
-                       void* workspace, Tensor& selected, Tensor& counts, cudaStream_t stream) {
+                       const Tensor& pooled_pages, const Tensor& block_tables, std::int32_t ratio,
+                       std::int32_t budget, std::int32_t max_visible, void* workspace,
+                       Tensor& selected, Tensor& counts, cudaStream_t stream) {
     const int di = query.ne[0], heads = query.ne[1], width = query.ne[2], sequences = query.ne[3];
     const int nb_cap        = std::max(1, max_visible / ratio);
-    const SelectLayout l    = select_layout(di, ratio, sequences, width * sequences, max_visible);
-    auto* base              = static_cast<std::byte*>(workspace);
-    auto* pooled            = reinterpret_cast<__nv_bfloat16*>(base + l.pooled);
-    auto* scores            = reinterpret_cast<float*>(base + l.scores);
+    auto* scores            = static_cast<float*>(workspace);
     const auto* pos         = static_cast<const std::int32_t*>(positions.data);
-    const auto* bt          = static_cast<const std::int32_t*>(block_tables.data);
-    pool_kernel<<<dim3((nb_cap + 7) / 8, sequences), 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(index_pages.data), pos,
-        static_cast<const std::int32_t*>(rows.data), bt, block_tables.ne[0],
-        static_cast<const __nv_bfloat16*>(key_norm.data), di, ratio, width, nb_cap, rotary_dim,
-        theta, eps, static_cast<const std::int32_t*>(position_pages.data), pooled);
-    CUDA_CHECK(cudaGetLastError());
     const std::size_t shared =
         static_cast<std::size_t>(kScoreBlocks + kScoreColumns * heads) * (di + 4) * sizeof(float);
     static const bool score_configured = [] {
@@ -757,9 +782,12 @@ void qsa_select_launch(const Tensor& query, const Tensor& positions, const Tenso
     (void)score_configured;
     score_kernel<<<dim3((nb_cap + kScoreBlocks - 1) / kScoreBlocks,
                         (width + kScoreColumns - 1) / kScoreColumns, sequences),
-                   kScoreThreads, shared, stream>>>(static_cast<const __nv_bfloat16*>(query.data),
-                                                    pooled, pos, di, heads, ratio, width, nb_cap,
-                                                    1.0f / std::sqrt(static_cast<float>(di)), scores);
+                   kScoreThreads, shared, stream>>>(
+        static_cast<const __nv_bfloat16*>(query.data),
+        static_cast<const __nv_bfloat16*>(pooled_pages.data), pos,
+        static_cast<const std::int32_t*>(rows.data),
+        static_cast<const std::int32_t*>(block_tables.data), block_tables.ne[0], di, heads, ratio,
+        width, nb_cap, 1.0f / std::sqrt(static_cast<float>(di)), scores);
     CUDA_CHECK(cudaGetLastError());
     select_kernel<<<width * sequences, kSelectThreads, 0, stream>>>(
         scores, pos, ratio, budget, nb_cap, selected.ne[0],

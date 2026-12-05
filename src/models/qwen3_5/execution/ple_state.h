@@ -48,6 +48,8 @@ struct Qwen4Runtime {
     QsaCacheView qsa;
     // BF16 [Di,64,1,pages] index-key plane of the MTP layer's cache (empty without MTP).
     Tensor mtp_index_pages;
+    // BF16 [Di/ratio,64,1,pages] pooled-key plane of the MTP layer's cache (empty without MTP).
+    Tensor mtp_pooled_pages;
     // FP32 [S, max_columns] filled with 1.0f. When present the stream broadcast of the embedding
     // is a kernel (zero, then a unit injection) so CUDA Graph updates stay legal across
     // workspace layouts; absent, it is a strided copy (prefill, eager decode).

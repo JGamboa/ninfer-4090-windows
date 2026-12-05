@@ -38,8 +38,12 @@ std::size_t qwen4_kv_bytes_per_token_layer(const TextConfig& config, KvCacheStor
     if (!config.attention) { throw std::invalid_argument("model has no attention geometry"); }
     const PagedKVStorageLayout layer = paged_kv_storage_layout(
         storage, checked_dimension(config.attention->head_dim, "head dimension exceeds int32"));
+    // Raw index key plus the pooled key plane (one pooled vector per compress_ratio tokens).
     const std::size_t index =
-        config.qsa ? static_cast<std::size_t>(config.qsa->index_head_dim) * dtype_size(DType::BF16)
+        config.qsa ? static_cast<std::size_t>(config.qsa->index_head_dim) * dtype_size(DType::BF16) +
+                         static_cast<std::size_t>(config.qsa->index_head_dim /
+                                                  config.qsa->compress_ratio) *
+                             dtype_size(DType::BF16)
                    : 0U;
     return layer.physical_bytes_per_token_head() * config.attention->num_key_value_heads + index;
 }
@@ -86,8 +90,12 @@ Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
         if (text_kv.index_head_dim() != static_cast<std::int32_t>(config.qsa->index_head_dim)) {
             throw std::invalid_argument("Main KV has no index plane of the configured width");
         }
+        if (text_kv.index_compress_ratio() != static_cast<std::int32_t>(config.qsa->compress_ratio)) {
+            throw std::invalid_argument("Main KV pooled index plane has another compress ratio");
+        }
         for (std::uint32_t layer = 0; layer < text_kv.layers(); ++layer) {
             index_pages_.push_back(text_kv.index_pages(layer));
+            pooled_index_pages_.push_back(text_kv.pooled_index_pages(layer));
         }
     }
     for (const auto& region : layout.ple_records) { ple_records_.push_back(region.bind(backing)); }
@@ -96,7 +104,11 @@ Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
             mtp_kv->layers() != 1) {
             throw std::invalid_argument("MTP KV has no index plane of the configured width");
         }
-        mtp_index_pages_ = mtp_kv->index_pages(0);
+        if (mtp_kv->index_compress_ratio() != static_cast<std::int32_t>(config.qsa->compress_ratio)) {
+            throw std::invalid_argument("MTP KV pooled index plane has another compress ratio");
+        }
+        mtp_index_pages_        = mtp_kv->index_pages(0);
+        mtp_pooled_index_pages_ = mtp_kv->pooled_index_pages(0);
     }
     if (layout.ple_staging_bytes != 0) {
         ple_staging_.emplace(layout.ple_staging_bytes);

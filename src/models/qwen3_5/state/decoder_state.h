@@ -1,5 +1,5 @@
 // Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): src/models/qwen3_5/state/decoder_state.h.
-// Changes: per-layer BF16 QSA index-key planes after the K/V planes (no RoPE-position plane); bytes_per_token_layer().
+// Changes: per-layer BF16 QSA index-key planes and pooled-key planes after the K/V planes (no RoPE-position plane); bytes_per_token_layer().
 #pragma once
 
 #include "core/layout.h"
@@ -29,6 +29,12 @@ struct DecoderStateSpec {
     // as one BF16 plane [index_head_dim, page_tokens, 1, pages] (0 = none). The plane has no
     // block table of its own: it shares the layer's pages, frontier, replicas and prefix reuse.
     std::int32_t index_head_dim = 0;
+    // Tokens per pooled index block (QsaConfig::compress_ratio). Every layer with an index plane
+    // also has a pooled-key plane of BF16 [index_head_dim / ratio, page_tokens, 1, pages], i.e.
+    // page_tokens / ratio pooled vectors of index_head_dim elements per page, maintained by
+    // qsa_index_append. Must divide page_tokens and index_head_dim; Qwen4State checks it against
+    // the model config.
+    std::int32_t index_compress_ratio = 4;
 };
 
 struct PagedKVCacheLayout {
@@ -38,10 +44,12 @@ struct PagedKVCacheLayout {
     std::uint32_t max_context = 0;
     std::int32_t kv_heads     = 0;
     PagedKVStorageLayout layer_storage;
-    std::int32_t index_head_dim = 0;
+    std::int32_t index_head_dim       = 0;
+    std::int32_t index_compress_ratio = 0; // 0 without an index plane
 
     // Physical bytes one token occupies in one layer: K and V planes (with scales) of every KV
-    // head plus the index key. Page payload is this times the page token count.
+    // head plus the index key and its share of the pooled key plane. Page payload is this times
+    // the page token count.
     [[nodiscard]] std::size_t bytes_per_token_layer() const;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pages.payload_bytes(); }
@@ -94,9 +102,14 @@ public:
     [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer) const;
 
     [[nodiscard]] std::int32_t index_head_dim() const noexcept { return index_head_dim_; }
+    [[nodiscard]] std::int32_t index_compress_ratio() const noexcept { return index_compress_ratio_; }
     // BF16 [index_head_dim, page_tokens, 1, pages] raw (pre-norm, pre-RoPE) index keys of one
     // layer. Requires index_head_dim() > 0. Pair with block_tables().
     [[nodiscard]] Tensor index_pages(std::uint32_t layer) const;
+    // BF16 [index_head_dim / ratio, page_tokens, 1, pages] pooled index keys of one layer
+    // (page_tokens / ratio vectors of index_head_dim elements per page). Requires
+    // index_head_dim() > 0.
+    [[nodiscard]] Tensor pooled_index_pages(std::uint32_t layer) const;
     // I32 [logical_pages, rows] block tables shared by every plane of every layer.
     [[nodiscard]] const Tensor& block_tables() const { return execution_tables_.matrix(); }
 
@@ -110,7 +123,8 @@ private:
     std::uint32_t max_context_ = 0;
     std::int32_t kv_heads_     = 0;
     PagedKVStorageLayout layer_storage_;
-    std::int32_t index_head_dim_ = 0;
+    std::int32_t index_head_dim_       = 0;
+    std::int32_t index_compress_ratio_ = 0;
 };
 
 struct DecoderStateLayout {

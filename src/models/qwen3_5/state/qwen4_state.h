@@ -20,6 +20,11 @@
 //                            carried hidden (StateImageSpec::hidden = carried_hidden_width()).
 //   QSA index keys           BF16 plane per attention layer of the paged KV pool
 //                            (decoder_state.h): shares the layer's pages and block tables.
+//   QSA pooled keys          a second BF16 plane per attention layer, one pooled vector per
+//                            compress_ratio tokens, maintained by qsa_index_append as a pure
+//                            function of the stored index keys. It shares the pages, so
+//                            checkpoints, prefix reuse, replicas and host images carry it, and a
+//                            speculative rollback needs no repair beyond the next append.
 //
 // Qwen4State holds the views and the few small buffers execution reads; nothing is allocated
 // lazily and nothing here is replaced after construction, so CUDA Graph captures stay valid.
@@ -48,9 +53,10 @@ inline constexpr std::uint32_t kPleRowBytes = 2048;
 // StateImage PLE component of a text config; nullopt when the model has no PLE.
 [[nodiscard]] std::optional<PleStateSpec> qwen4_ple_state_spec(const TextConfig& config);
 
-// Per-token Main KV bytes of one attention layer: K/V planes with scales plus the index key.
-// Qwen4 35B-A3B (2 KV heads x 256, 128-wide index): BF16 2304 B, FP8 row 1288 B per layer, i.e.
-// 22.5 / 12.6 KiB per token over its 10 attention layers (BF16 without the index: 20 KiB).
+// Per-token Main KV bytes of one attention layer: K/V planes with scales plus the index key and
+// the pooled key plane (128 B / ratio 4 = 64 B). Qwen4 35B-A3B (2 KV heads x 256, 128-wide
+// index): BF16 2368 B, FP8 row 1352 B per layer, i.e. 23.1 / 13.2 KiB per token over its 10
+// attention layers (BF16 without the index: 20 KiB).
 [[nodiscard]] std::size_t qwen4_kv_bytes_per_token_layer(const TextConfig& config,
                                                          KvCacheStorage storage);
 
@@ -90,10 +96,18 @@ public:
     }
     // Per Main attention layer in compact order: BF16 [Di, 64, 1, pages] index-key planes.
     [[nodiscard]] const std::vector<Tensor>& index_pages() const noexcept { return index_pages_; }
+    // Per Main attention layer in compact order: BF16 [Di / ratio, 64, 1, pages] pooled-key planes.
+    [[nodiscard]] const std::vector<Tensor>& pooled_index_pages() const noexcept {
+        return pooled_index_pages_;
+    }
     // Per PLE layer: BF16 [S*H, record_columns] verify records (empty without speculation).
     [[nodiscard]] const std::vector<Tensor>& ple_records() const noexcept { return ple_records_; }
     // BF16 [Di, 64, 1, pages] index-key plane of the draft layer; empty without MTP.
     [[nodiscard]] const Tensor& mtp_index_pages() const noexcept { return mtp_index_pages_; }
+    // BF16 [Di / ratio, 64, 1, pages] pooled-key plane of the draft layer; empty without MTP.
+    [[nodiscard]] const Tensor& mtp_pooled_index_pages() const noexcept {
+        return mtp_pooled_index_pages_;
+    }
     // FP32 [S, ones_columns] of ones.
     [[nodiscard]] const Tensor& stream_ones() const noexcept { return stream_ones_; }
     // Pinned host staging for the FP8 rows one Prefill chunk gathers: at least
@@ -104,8 +118,10 @@ public:
 private:
     std::vector<Tensor> ple_conv_states_;
     std::vector<Tensor> index_pages_;
+    std::vector<Tensor> pooled_index_pages_;
     std::vector<Tensor> ple_records_;
     Tensor mtp_index_pages_;
+    Tensor mtp_pooled_index_pages_;
     Tensor stream_ones_;
     std::optional<PinnedHostBuffer> ple_staging_;
     std::uint8_t* ple_staging_pointer_ = nullptr;

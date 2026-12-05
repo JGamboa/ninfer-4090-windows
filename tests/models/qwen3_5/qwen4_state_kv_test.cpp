@@ -72,25 +72,28 @@ void test_accounting() {
         const Planned index = plan(make_spec(storage, kIndexDim));
         const std::string_view name = bf16 ? "bf16" : "fp8";
 
-        // One BF16 [128, 64, 1, pages] plane per layer, nothing else.
+        // One BF16 [128, 64, 1, pages] raw-key plane and one BF16 [128/4, 64, 1, pages] pooled-key
+        // plane (16 pooled vectors per page) per layer, nothing else.
         const std::size_t index_plane = static_cast<std::size_t>(kIndexDim) * kPageTokens * 2 * kPages;
+        const std::size_t pooled_plane = index_plane / 4;
         expect(index.layout.text_kv.payload_bytes() ==
-                   plain.layout.text_kv.payload_bytes() + kLayers * index_plane,
-               bf16 ? "bf16 index planes add one BF16 [Di,64,1,pages] plane per layer"
-                    : "fp8 index planes add one BF16 [Di,64,1,pages] plane per layer");
+                   plain.layout.text_kv.payload_bytes() + kLayers * (index_plane + pooled_plane),
+               bf16 ? "bf16 index planes add a raw and a pooled plane per layer"
+                    : "fp8 index planes add a raw and a pooled plane per layer");
         expect(index.layout.text_kv.pages.planes.size() ==
-                   plain.layout.text_kv.pages.planes.size() + kLayers,
+                   plain.layout.text_kv.pages.planes.size() + 2 * kLayers,
                "index planes join the plane inventory");
         expect(index.layout.text_kv.index_head_dim == kIndexDim &&
                    plain.layout.text_kv.index_head_dim == 0,
                "layout records the index width");
 
-        // Per token and layer: K/V planes of both KV heads plus the 256-byte index key.
+        // Per token and layer: K/V planes of both KV heads plus the 256-byte index key and its 64
+        // bytes of pooled key (one 256-byte pooled vector per 4 tokens).
         const std::size_t kv_token = bf16 ? 2048 : 1032;
         expect(plain.layout.text_kv.bytes_per_token_layer() == kv_token,
                "K/V bytes per token and layer");
-        expect(index.layout.text_kv.bytes_per_token_layer() == kv_token + 256,
-               "the index key adds 256 bytes per token and layer");
+        expect(index.layout.text_kv.bytes_per_token_layer() == kv_token + 256 + 64,
+               "the index key adds 256 bytes and the pooled plane 64 bytes per token and layer");
         // The per-token figure and the page payload are the same accounting.
         expect(index.layout.text_kv.bytes_per_token_layer() * kPageTokens * kPages * kLayers ==
                    index.layout.text_kv.payload_bytes(),
@@ -117,11 +120,11 @@ void test_accounting() {
                                             .head_dim = 256};
     config.qsa       = q36::QsaConfig{.index_heads = 4, .index_head_dim = 128,
                                       .compress_ratio = 4, .budget = 2048};
-    expect(q36::qwen4_kv_bytes_per_token_layer(config, ninfer::KvCacheStorage::BFloat16) == 2304,
-           "Qwen4 bf16 KV: 2304 bytes per token and layer (22.5 KiB over 10 layers)");
+    expect(q36::qwen4_kv_bytes_per_token_layer(config, ninfer::KvCacheStorage::BFloat16) == 2368,
+           "Qwen4 bf16 KV: 2368 bytes per token and layer (23.1 KiB over 10 layers)");
     expect(q36::qwen4_kv_bytes_per_token_layer(config, ninfer::KvCacheStorage::Fp8E4M3Row256) ==
-               1288,
-           "Qwen4 fp8 KV: 1288 bytes per token and layer (12.6 KiB over 10 layers)");
+               1352,
+           "Qwen4 fp8 KV: 1352 bytes per token and layer (13.2 KiB over 10 layers)");
     config.qsa.reset();
     expect(q36::qwen4_kv_bytes_per_token_layer(config, ninfer::KvCacheStorage::BFloat16) == 2048,
            "without QSA the K/V cost is unchanged");

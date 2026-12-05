@@ -32,7 +32,7 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
-ops::QsaSelectGeometry qsa_geometry(const TextConfig& config) {
+ops::QsaGeometry qsa_geometry(const TextConfig& config) {
     const auto& qsa = *config.qsa;
     return {.compress_ratio = static_cast<std::int32_t>(qsa.compress_ratio),
             .block_budget   = static_cast<std::int32_t>(qsa.budget / qsa.compress_ratio),
@@ -203,14 +203,20 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
     const auto cache             = attention_cache_view(fidx);
     const Tensor& index_pages =
         mtp_block_ ? qwen4_->mtp_index_pages : qwen4_->qsa.layer(static_cast<std::uint32_t>(fidx));
+    const Tensor& pooled_pages = mtp_block_ ? qwen4_->mtp_pooled_pages
+                                            : qwen4_->qsa.pooled_layer(static_cast<std::uint32_t>(fidx));
+    const auto geometry        = qsa_geometry(config_);
     const Tensor valid_columns =
         active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
 
     // Index keys are stored for every token so later long-context steps can select them.
     Tensor index_key = roots.index_key;
     project(u, p.indexer->key, index_key, work_, s);
+    // The append also keeps the pooled key plane current: every block a live column completes is
+    // re-pooled, so select reads cached pooled keys instead of re-pooling the whole context.
     ops::qsa_index_append(index_key.view({di, width, batch}), positions_batch, valid_columns,
-                          kv_table_rows, index_pages, cache.block_tables, Tensor{}, Tensor{}, s);
+                          kv_table_rows, index_pages, pooled_pages, cache.block_tables,
+                          p.indexer->key_norm, geometry, Tensor{}, Tensor{}, s);
 
     const bool sparse = active_causal_attention_envelope_->max_visible_keys >
                         qsa.dense_equivalent_extent();
@@ -229,18 +235,21 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
             ops::kv_cache_append(kn, v, cache_positions,
                                  kv_.layer_view(static_cast<std::uint32_t>(fidx)), s);
         }
-        const auto geometry = qsa_geometry(config_);
         const auto select   = workspace::qsa_selection(work_, config_, T);
         Tensor index_query  = select.index_query;
         project(u, p.indexer->query, index_query, work_, s);
         Tensor query4    = index_query.view({di, ih, width, batch});
         Tensor prepared4 = select.prepared_query.view({di, ih, width, batch});
-        ops::qsa_prepare_query(query4, p.indexer->query_norm, rope_for_op, geometry.rotary_dim,
-                               geometry.theta, geometry.eps, prepared4, s);
+        // The pooled index keys rotate with their 1-D sequence position (there is no RoPE-position
+        // plane), so the query takes its sequence position too: relative offsets are then exact
+        // within an image-free span and differ from MRoPE only across image spans (docs/maintainer/
+        // qwen4-model.md, Vision). Without images sequence and RoPE positions are equal.
+        ops::qsa_prepare_query(query4, p.indexer->query_norm, cache_positions.view({T}),
+                               geometry.rotary_dim, geometry.theta, geometry.eps, prepared4, s);
         Tensor selected = select.selected.view({geometry.max_selected(), width, batch});
         Tensor counts   = select.counts.view({width, batch});
-        ops::qsa_select(prepared4, positions_batch, kv_table_rows, index_pages, cache.block_tables,
-                        p.indexer->key_norm, geometry,
+        ops::qsa_select(prepared4, positions_batch, kv_table_rows, pooled_pages, cache.block_tables,
+                        geometry,
                         static_cast<std::int32_t>(active_causal_attention_envelope_->max_visible_keys),
                         work_, selected, counts, s);
         Tensor q_batch = qn.view({d, qh, width, batch});
@@ -336,7 +345,7 @@ void TextContext::hyper_mtp_core(const Tensor& ids, const Tensor& hidden,
     const auto count = dimension(config_.hyper_connection->streams);
     const int T      = static_cast<int>(ids.numel());
     if (qwen4_ == nullptr || qwen4_->stream_ones.data == nullptr || qwen4_->stream_ones.ne[1] < T ||
-        qwen4_->mtp_index_pages.data == nullptr) {
+        qwen4_->mtp_index_pages.data == nullptr || qwen4_->mtp_pooled_pages.data == nullptr) {
         throw std::logic_error("Qwen4 MTP requires the runtime stream broadcast and index plane");
     }
     {
@@ -434,7 +443,7 @@ std::size_t hyper_block_workspace_bytes(const TextConfig& config, const BlockPar
                 (void)workspace::qsa_selection(layout, config, last);
                 scratch(linear_scratch(attention->indexer->query, first, last));
                 scratch(ops::qsa_select_workspace_bytes(
-                    qsa_geometry(config), dimension(qsa.index_head_dim), q.batch, last,
+                    qsa_geometry(config), last,
                     static_cast<std::int32_t>(q.envelope.max_visible_keys)));
                 scratch(ops::qsa_sparse_attention_workspace_bytes(
                     geometry.query_heads, geometry.kv_heads, last));

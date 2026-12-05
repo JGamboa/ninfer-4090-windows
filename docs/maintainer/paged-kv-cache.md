@@ -284,20 +284,36 @@ K/V 的 code 和 scale planes 具有各自的 dtype、leading extent 和 group s
 identity、frontier 和 lifetime。Capacity curve、Device/Host replica、continuation transfer 和 memory
 summary 均从这一 typed plane inventory 计算，不能用 `2 * vector_bytes` 代替 K8V4 的非对称字节数。
 
-### 4.3.1 Qwen4 QSA index-key plane
+### 4.3.1 Qwen4 QSA index-key and pooled-key planes
 
 Qwen4 的每个 full-attention layer 在 K/V planes 之后多一个 BF16 index-key plane
 （[Qwen4 model](qwen4-model.md) 的 QSA）：`[D_i, P, 1, N_{physical}]`，\(D_i=128\)（`indexer_head_dim`），
 page-major，一个 KV head。它存放 raw（未 norm、未 RoPE）的 per-token index key，与该 layer 的
-K/V planes 使用同一个 page group、block table、frontier 和 lifetime；pooling、norm 和 RoPE 在
-consumer 端（`qsa_select`）完成，pooled block 使用其首 token 的 RoPE position，所以 plane 里不存 position。
+K/V planes 使用同一个 page group、block table、frontier 和 lifetime，plane 里不存 position。
+
+紧随 index-key planes 之后，每个 layer 还有一个 BF16 pooled-key plane `[D_i/R, P, 1, N_{physical}]`
+（\(R=4\) 为 `indexer_compress_ratio`），即每个 page 存 \(P/R=16\) 个 \(D_i\) 宽的 pooled key：
+logical block \(b\) 位于 block table 的 page \(\lfloor b/16\rfloor\)、向量 \(b \bmod 16\)。
+pooled key \(\bar k_b=\mathrm{RoPE}_{bR}(\mathrm{RMSNorm}(\mathrm{mean}_{j<R}\,k_{bR+j}))\)
+（BF16 舍入点见 `include/ninfer/ops/qsa.h`）是该 block raw keys 的纯函数。`qsa_index_append` 写入 raw
+keys 之后，对每个由 live column 补齐的 block（\(p \bmod R = R-1\)）重新 pool 并写入该 plane；
+`qsa_select` 直接读取缓存的 pooled keys，不再每步对整个 context 重新 pool。
+
+- 一致性不需要额外状态：block \(b\) 只会被 visible extent \(\ge (b+1)R\) 的 column 读取，此时
+  token \(bR+R-1\) 的最近一次写入必然已经重新 pool 过它。Speculative verify 写入的被拒绝 draft
+  若补齐了某个 block，该 block 在 live token 占用同一 slot 时被同一规则重新 pool（`valid_columns`
+  之外的 tail column 不写入也不 pool）；未补齐的 partial block 没有 pooled 值且从不被读取。
+- Plane 与 K/V planes 同 page group，所以 context checkpoint、prefix reuse、device replica 与 host
+  image 随 page 一起携带它，无需 Program 额外记账；MTP pool 的 draft layer 同样有一个 pooled plane。
+- 数学与重新 pool 完全一致（同一算术顺序），贪心输出不变。
 
 - 该 plane 始终是 BF16，不随 KV profile 量化：Main KV 的 profile 只决定 K/V planes。因此超过
   dense-equivalent extent（\(budget + ratio - 1 = 2051\) visible tokens）的 context 只支持 BF16 和
   FP8-E4M3FN-row256 Main KV，其余 profile 在 startup 被拒绝；MTP pool 的 draft layer 同样有一个 index plane。
-- 每 token 每 layer 增加 \(128\times 2=256\) B。Qwen4-35B-A3B 的 D256 Main profile 因此为
-  BF16 \(2\cdot 1024+256=2304\) B（2 KV heads），FP8-row256 \(2\cdot 516+256=1288\) B；capacity curve、
-  replica transfer 和 memory summary 都包含这个 plane（`qwen4_kv_bytes_per_token_layer`）。
+- 每 token 每 layer 增加 \(128\times 2=256\) B（raw index key）加 \(256/R=64\) B（pooled key）。
+  Qwen4-35B-A3B 的 D256 Main profile 因此为 BF16 \(2\cdot 1024+256+64=2368\) B（2 KV heads），
+  FP8-row256 \(2\cdot 516+256+64=1352\) B；capacity curve、replica transfer 和 memory summary 都包含
+  这两个 plane（`qwen4_kv_bytes_per_token_layer`）。
 - Plane inventory 在 `PagedKVStorageLayout` 展开时加入，common pool 仍只看到普通的 plane 和 geometry；
   `index_head_dim = 0` 的模型没有这个 plane，layout 与 Qwen3.5 相同。
 

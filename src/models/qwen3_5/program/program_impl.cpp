@@ -151,7 +151,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         qwen4_runtime->ple.staging_bytes = qwen4_state->ple_staging_bytes();
         qwen4_runtime->ple.records       = qwen4_state->ple_records();
         qwen4_runtime->qsa.index_pages   = qwen4_state->index_pages();
+        qwen4_runtime->qsa.pooled_pages  = qwen4_state->pooled_index_pages();
         qwen4_runtime->mtp_index_pages   = qwen4_state->mtp_index_pages();
+        qwen4_runtime->mtp_pooled_pages  = qwen4_state->mtp_pooled_index_pages();
         qwen4_runtime->stream_ones       = qwen4_state->stream_ones();
     }
     if (plan.context_cache.host_state_slots != 0) {
