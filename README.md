@@ -12,6 +12,7 @@ the same architecture through a CLI and an OpenAI- and Anthropic-compatible HTTP
 | **Qwen3.6-27B, int8 prefill, Q4/Q5 MTP** | [jgamboa/Qwen3.6-27B-NInfer-4090](https://huggingface.co/jgamboa/Qwen3.6-27B-NInfer-4090) | 16.1 GiB | **126 tok/s** | — | — |
 | **Qwen3.8-27B**, official artifact | [neroued/Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | 19.0 GiB | 120 tok/s | 289 tok/s; 402 tok/s (DFlash2, code) | 2,762 tok/s |
 | **Swift 1.5 Qwen3.8-27B** (UkisAI fine-tune that thinks less), int8 prefill | [jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090](https://huggingface.co/jgamboa/Swift-1.5-Qwen3.8-27B-NInfer-4090) | 19.0 GiB | same as Qwen3.8 | 27 % fewer tokens per answer on hard problems, same accuracy | same as Qwen3.8 int8 |
+| **Qwen4-35B-A3B** (Qwen, MoE with hyper-connections, per-layer n-gram embedding and query-sparse attention, text + MTP, branch `qwen4-port`) | converted locally, not published | 39.9 GiB file, 20.3 GiB on the GPU (the 20.5 GiB n-gram table stays host-mapped) | ~141 tok/s (server, no speculation, short-answer task-suite mean; not a benchmark) | not yet measured | not yet measured |
 
 Bonsai 2.5 is Prism's agentic release of the same ternary model. Measured on 2026-11-24 against the
 retrained Bonsai 2 (CLI, greedy, thinking off, MTP 3 + n-gram, eight mixed prompts): 287 against 271 tok/s

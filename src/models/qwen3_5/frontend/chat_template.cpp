@@ -91,8 +91,13 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
-        // The protocol's 'none' is an explicit disable. Other efforts retain template defaults.
-        if (!thinking) context["enable_thinking"] = false;
+        // The protocol's 'none' is an explicit disable, carried by enable_thinking=false alone:
+        // the effort name itself is not a value templates define (Qwen4's own template spells the
+        // disabled state 'off' and rejects 'none'). Other efforts retain template defaults.
+        if (!thinking) {
+            context["enable_thinking"] = false;
+            context.erase("reasoning_effort");
+        }
     }
     context.update(special_tokens);
     return context;

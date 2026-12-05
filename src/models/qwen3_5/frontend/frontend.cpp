@@ -634,13 +634,20 @@ public:
             throw std::invalid_argument(
                 "Qwen tokenizer cannot encode the canonical thinking control suffix");
         }
+        // The control must round-trip exactly. Whether the tokenizer flags the reasoning markers
+        // special is not constrained: the output session exposes the close marker to the
+        // reasoning splitter by token id (stock Qwen4 marks it special, Qwen3.5 does not).
         const std::string exact =
             tokenizer->decode(encoded, fi::DecodeOptions{.skip_special_tokens = false});
-        const std::string presented =
-            tokenizer->decode(encoded, fi::DecodeOptions{.skip_special_tokens = true});
-        if (exact != kThinkingControl || presented.find(kThinkClose) == std::string::npos) {
+        if (exact != kThinkingControl) {
             throw std::invalid_argument(
                 "Qwen tokenizer cannot present the canonical thinking control suffix");
+        }
+        const std::optional<int> close_token = tokenizer->added_token_id(kThinkClose);
+        if (close_token &&
+            std::find(encoded.begin(), encoded.end(), *close_token) == encoded.end()) {
+            throw std::invalid_argument(
+                "canonical thinking control suffix does not encode the reasoning close token");
         }
         for (const TokenId token : encoded) {
             if (std::find(defaults.token_ids.begin(), defaults.token_ids.end(), token) !=

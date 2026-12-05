@@ -89,3 +89,13 @@ Measured on this machine (transformers 5.27.0.dev0, CPU torch; BF16 = the real c
 
 Static checks: `python -m py_compile` on the three scripts (run with the Python 3.12 venv; no 3.11 is installed on
 this machine).
+
+## Chat frontend against the Hugging Face template and tokenizer
+
+`chat_oracle.py` renders the checkpoint's `tokenizer-compat/chat_template.jinja` with Jinja2 (the way
+transformers does) and tokenizes it with the Hugging Face `tokenizers` library on the stock
+`tokenizer-compat/tokenizer.json` (`<think>`/`</think>` special, no normalizer). It compares prompt
+token ids, `starts_in_reasoning` and the reasoning/content split of generated text with the NInfer
+frontend, driven by `ninfer_qwen3_5_frontend_test --chat-dump <resource_dir> <cases.json> <out.json>`
+(CPU only, no artifact). Needs `jinja2` and `tokenizers`; no `tiktoken`: the reference
+`encoding_qwen4.py` path is not exercised. See the docstring of `chat_oracle.py` for the three steps.

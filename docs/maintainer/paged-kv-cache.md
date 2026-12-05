@@ -284,6 +284,23 @@ K/V 的 code 和 scale planes 具有各自的 dtype、leading extent 和 group s
 identity、frontier 和 lifetime。Capacity curve、Device/Host replica、continuation transfer 和 memory
 summary 均从这一 typed plane inventory 计算，不能用 `2 * vector_bytes` 代替 K8V4 的非对称字节数。
 
+### 4.3.1 Qwen4 QSA index-key plane
+
+Qwen4 的每个 full-attention layer 在 K/V planes 之后多一个 BF16 index-key plane
+（[Qwen4 model](qwen4-model.md) 的 QSA）：`[D_i, P, 1, N_{physical}]`，\(D_i=128\)（`indexer_head_dim`），
+page-major，一个 KV head。它存放 raw（未 norm、未 RoPE）的 per-token index key，与该 layer 的
+K/V planes 使用同一个 page group、block table、frontier 和 lifetime；pooling、norm 和 RoPE 在
+consumer 端（`qsa_select`）完成，pooled block 使用其首 token 的 RoPE position，所以 plane 里不存 position。
+
+- 该 plane 始终是 BF16，不随 KV profile 量化：Main KV 的 profile 只决定 K/V planes。因此超过
+  dense-equivalent extent（\(budget + ratio - 1 = 2051\) visible tokens）的 context 只支持 BF16 和
+  FP8-E4M3FN-row256 Main KV，其余 profile 在 startup 被拒绝；MTP pool 的 draft layer 同样有一个 index plane。
+- 每 token 每 layer 增加 \(128\times 2=256\) B。Qwen4-35B-A3B 的 D256 Main profile 因此为
+  BF16 \(2\cdot 1024+256=2304\) B（2 KV heads），FP8-row256 \(2\cdot 516+256=1288\) B；capacity curve、
+  replica transfer 和 memory summary 都包含这个 plane（`qwen4_kv_bytes_per_token_layer`）。
+- Plane inventory 在 `PagedKVStorageLayout` 展开时加入，common pool 仍只看到普通的 plane 和 geometry；
+  `index_head_dim = 0` 的模型没有这个 plane，layout 与 Qwen3.5 相同。
+
 ### 4.4 Logical position domain
 
 Block table 使用 autoregressive cache ordinal：

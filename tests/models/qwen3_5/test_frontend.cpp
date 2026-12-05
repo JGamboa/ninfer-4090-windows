@@ -203,7 +203,10 @@ std::string byte_level_symbol(std::uint8_t target) {
     throw std::logic_error("byte-level test symbol is outside one byte");
 }
 
-FrontendResources resources(const std::string& chat_template = thinking_toggle_template_source()) {
+// `special_reasoning_markers` reproduces the stock Qwen4 tokenizer, which flags <think> and
+// </think> special; `declare_nfc` reproduces Qwen3.5 (NFC declared) versus Qwen4 (no normalizer).
+FrontendResources resources(const std::string& chat_template = thinking_toggle_template_source(),
+                            bool special_reasoning_markers = false, bool declare_nfc = true) {
     FrontendResources result;
     result.chat_template_jinja  = chat_template;
     const nlohmann::json tokens = nlohmann::json::array(
@@ -213,18 +216,19 @@ FrontendResources resources(const std::string& chat_template = thinking_toggle_t
          added(31, "assistant\n"), added(32, "\n"), added(248045, "<|im_start|>", true),
          added(248046, "<|im_end|>", true), added(248053, "<|vision_start|>", true),
          added(248054, "<|vision_end|>", true), added(248056, "<|image_pad|>", true),
-         added(248057, "<|video_pad|>", true), added(248068, "<think>"),
-         added(248069, "</think>")});
+         added(248057, "<|video_pad|>", true), added(248068, "<think>", special_reasoning_markers),
+         added(248069, "</think>", special_reasoning_markers)});
     nlohmann::json vocab = nlohmann::json::object();
     for (int value = 0; value <= 255; ++value) {
         const auto byte                = static_cast<std::uint8_t>(value);
         vocab[byte_level_symbol(byte)] = fixture_byte_token(byte);
     }
-    result.tokenizer_json = nlohmann::json{
+    nlohmann::json tokenizer_root{
         {"model",
          {{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", nlohmann::json::array()}}},
-        {"added_tokens",
-         tokens}}.dump();
+        {"added_tokens", tokens}};
+    if (declare_nfc) { tokenizer_root["normalizer"] = {{"type", "NFC"}}; }
+    result.tokenizer_json = tokenizer_root.dump();
 
     nlohmann::json decoder = nlohmann::json::object();
     for (const nlohmann::json& token : tokens) {
@@ -487,6 +491,35 @@ int test_declared_frontend_semantics() {
     return failures;
 }
 
+// The tokenizer applies NFC exactly when tokenizer.json declares it (Qwen3.5), and passes the
+// bytes through unchanged when it declares none (Qwen4), matching Hugging Face.
+int test_normalizer_follows_declaration() {
+    const std::string decomposed = "e\xcc\x81";
+    const FrontendResources nfc  = resources({}, false, true);
+    const FrontendResources none = resources({}, false, false);
+    const fi::Tokenizer with_nfc(
+        {nfc.tokenizer_json, nfc.tokenizer_config_json, nfc.generation_config_json});
+    const fi::Tokenizer without(
+        {none.tokenizer_json, none.tokenizer_config_json, none.generation_config_json});
+    int failures = check(with_nfc.encode(decomposed) ==
+                             std::vector<int>{fixture_byte_token(0xc3), fixture_byte_token(0xa9)},
+                         "declared NFC did not compose a combining accent");
+    failures += check(without.encode(decomposed) ==
+                          std::vector<int>{fixture_byte_token('e'), fixture_byte_token(0xcc),
+                                           fixture_byte_token(0x81)},
+                      "a tokenizer without a normalizer changed the input bytes");
+    failures += check(without.encode("\xc3\xa9") ==
+                          std::vector<int>{fixture_byte_token(0xc3), fixture_byte_token(0xa9)},
+                      "a tokenizer without a normalizer decomposed a precomposed accent");
+    constexpr std::array<std::size_t, 1> inside_sequence{1};
+    const fi::BoundaryEncodedText split = without.encode_with_boundaries(decomposed, inside_sequence);
+    failures += check(split.boundaries.front().exact_frontier == 1U,
+                      "an undeclared normalizer still reports an NFC composition boundary");
+    failures += check(throws_invalid_argument([&] { (void)without.encode("\xff"); }),
+                      "malformed UTF-8 was accepted without a declared normalizer");
+    return failures;
+}
+
 int test_tokenizer_config_merge() {
     const fi::Tokenizer& tokenizer = fixture_tokenizer();
 
@@ -676,6 +709,27 @@ int test_rendered_special_tokens() {
                          [](int id) { return id == 248056 || id == 248057 || id == 248068; }),
         "tool data or template kwargs were interpreted as controls");
     return failures;
+}
+
+// The API effort `none` is an explicit disable: templates see enable_thinking=false and no effort
+// name (Qwen4's template spells the disabled state `off` and rejects `none`). Other efforts pass
+// through to the template unchanged.
+int test_effort_none_is_a_disable() {
+    const auto probe = fi::CompiledChatTemplate::resolve(
+        "<|im_start|>user\n{% if enable_thinking is defined %}{{ 'T' if enable_thinking else 'F' }}"
+        "{% else %}U{% endif %}|{% if reasoning_effort is defined %}{{ reasoning_effort }}"
+        "{% else %}A{% endif %}<|im_end|>\n");
+    const auto rendered = [&](std::optional<ninfer::ReasoningEffort> effort) {
+        fi::ChatRenderOptions options;
+        options.reasoning_effort = effort;
+        return probe.render({chat_message(ninfer::ChatRole::User, "q")}, options).text;
+    };
+    return check(rendered(ninfer::ReasoningEffort::None) ==
+                         "<|im_start|>user\nF|A<|im_end|>" &&
+                     rendered(ninfer::ReasoningEffort::Low) ==
+                         "<|im_start|>user\nU|low<|im_end|>" &&
+                     rendered(std::nullopt) == "<|im_start|>user\nU|A<|im_end|>",
+                 "reasoning_effort none leaked into the template or changed the other efforts");
 }
 
 int test_repeated_special_tokens_scan_linearly() {
@@ -2210,6 +2264,38 @@ int test_thinking_budget_control(const Frontend& frontend) {
     return failures;
 }
 
+// The stock Qwen4 tokenizer marks <think> and </think> special. Reasoning split, budget control
+// and the canonical control suffix must behave exactly as with Qwen3.5's non-special markers.
+int test_special_reasoning_markers() {
+    const FrontendResources owned = resources(thinking_toggle_template_source(), true);
+    const Frontend frontend       = make_frontend(owned);
+    const fi::Tokenizer tokenizer(
+        {owned.tokenizer_json, owned.tokenizer_config_json, owned.generation_config_json});
+    int failures = check(tokenizer.is_special_token(248069) && tokenizer.is_special_token(248068),
+                         "fixture did not flag the reasoning markers special");
+    failures += test_reasoning_split(frontend);
+    failures += test_thinking_budget_control(frontend);
+
+    // A closed reasoning phase hides the special marker: it never leaks into content.
+    auto prompt  = thinking_prompt(frontend);
+    auto session = frontend.make_output_session(prompt, {});
+    const std::vector<ninfer::TokenId> tokens = {0, 248069, 0};
+    (void)session.preview_model(tokens, 8, ninfer::FinishReason::OutputLimit);
+    const auto output = session.commit_preview();
+    failures += check(channel_text(output, ninfer::OutputChannel::Reasoning) == "x" &&
+                          channel_text(output, ninfer::OutputChannel::Content) == "x",
+                      "special close token did not split reasoning from content");
+
+    // Outside reasoning the same token is an ordinary hidden special token.
+    auto plain_prompt = frontend.prepare_tokens({0});
+    auto plain        = frontend.make_output_session(plain_prompt, {});
+    (void)plain.preview_model(std::vector<ninfer::TokenId>{0, 248069, 0}, 8,
+                              ninfer::FinishReason::OutputLimit);
+    failures += check(channel_text(plain.commit_preview(), ninfer::OutputChannel::Content) == "xx",
+                      "special close token leaked outside the reasoning phase");
+    return failures;
+}
+
 int test_utf8_and_hidden_eos(const Frontend& frontend) {
     auto prompt             = frontend.prepare_tokens({0});
     auto session            = frontend.make_output_session(prompt, {});
@@ -2568,16 +2654,138 @@ int test_media_preparation_cancellation() {
 
 } // namespace
 
-int main() {
+// Manual oracle driver for real model resources (not run by ctest):
+//   ninfer_qwen3_5_frontend_test --chat-dump <resource_dir> <cases.json> <out.json>
+// <resource_dir> holds tokenizer.json, tokenizer_config.json, chat_template.jinja and
+// generation_config.json. Every case is {messages:[{role,content,reasoning_content?}],
+// enable_thinking?, reasoning_effort?, generated?, thinking_budget?}. The output carries the
+// prompt token ids, whether the prompt opens in reasoning, and, for `generated` text, the
+// reasoning/content split the output session publishes and the thinking-control accounting.
+// tools/qwen4_ref/chat_oracle.py produces the Hugging Face side and compares.
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) { throw std::runtime_error("cannot open " + path.string()); }
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+ninfer::ChatRole parse_role(const std::string& role) {
+    if (role == "system") { return ninfer::ChatRole::System; }
+    if (role == "developer") { return ninfer::ChatRole::Developer; }
+    if (role == "user") { return ninfer::ChatRole::User; }
+    if (role == "assistant") { return ninfer::ChatRole::Assistant; }
+    if (role == "tool") { return ninfer::ChatRole::Tool; }
+    throw std::invalid_argument("unknown role " + role);
+}
+
+int chat_dump(const std::filesystem::path& directory, const std::filesystem::path& cases_path,
+              const std::filesystem::path& out_path) {
+    FrontendResources source;
+    source.tokenizer_json         = read_file(directory / "tokenizer.json");
+    source.tokenizer_config_json  = read_file(directory / "tokenizer_config.json");
+    source.chat_template_jinja    = read_file(directory / "chat_template.jinja");
+    source.generation_config_json = read_file(directory / "generation_config.json");
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.architecture   = ninfer::models::Architecture::Qwen4Moe;
+    options.vision_enabled = false;
+    options.max_context    = 1U << 20U;
+    const Frontend frontend = make_frontend(source, options);
+
+    const auto cases = nlohmann::json::parse(read_file(cases_path));
+    nlohmann::json out = nlohmann::json::array();
+    for (const nlohmann::json& item : cases) {
+        ninfer::PromptInput input;
+        for (const nlohmann::json& message : item.at("messages")) {
+            ninfer::ChatMessage chat;
+            chat.role = parse_role(message.at("role").get<std::string>());
+            chat.parts.push_back(ninfer::MessagePart{.kind  = ninfer::MessagePartKind::Text,
+                                                     .text  = message.value("content", ""),
+                                                     .media = {}});
+            chat.reasoning_content = message.value("reasoning_content", "");
+            input.messages.push_back(std::move(chat));
+        }
+        if (item.contains("enable_thinking")) {
+            input.options.enable_thinking = item.at("enable_thinking").get<bool>();
+        }
+        if (item.contains("reasoning_effort")) {
+            const std::string name = item.at("reasoning_effort").get<std::string>();
+            input.options.chat_template_kwargs_json =
+                nlohmann::json{{"reasoning_effort", name}}.dump();
+        }
+        nlohmann::json result;
+        try {
+            auto prompt = frontend.prepare(std::move(input));
+            const auto& data = FrontendFactory::inspect(prompt);
+            result["ids"]                 = data.token_ids;
+            result["starts_in_reasoning"] = data.starts_in_reasoning;
+            if (item.contains("generated")) {
+                std::vector<ninfer::TokenId> tokens =
+                    frontend.tokenize_text(item.at("generated").get<std::string>());
+                tokens.push_back(248046); // <|im_end|>
+                ninfer::ThinkingControlOptions thinking;
+                if (item.contains("thinking_budget")) {
+                    thinking.budget = item.at("thinking_budget").get<std::uint32_t>();
+                }
+                auto session = frontend.make_output_session(prompt, {}, {}, thinking);
+                std::string reasoning, content;
+                std::size_t cursor        = 0;
+                std::uint32_t injected    = 0;
+                bool finished             = false;
+                while (!finished && cursor < tokens.size()) {
+                    const std::uint32_t license = session.model_token_budget_remaining(
+                        static_cast<std::uint32_t>(tokens.size() - cursor));
+                    if (license == 0) {
+                        const std::span<const ninfer::TokenId> control =
+                            session.pending_control_tokens();
+                        const std::vector<ninfer::TokenId> span(control.begin(), control.end());
+                        injected += static_cast<std::uint32_t>(span.size());
+                        (void)session.preview_control(span, 1U << 20U);
+                    } else {
+                        const std::size_t count = std::min<std::size_t>(license, tokens.size() - cursor);
+                        const auto decision     = session.preview_model(
+                            std::span<const ninfer::TokenId>(tokens).subspan(cursor, count),
+                            static_cast<std::uint32_t>(tokens.size() - cursor),
+                            ninfer::FinishReason::OutputLimit);
+                        cursor += decision.accepted_tokens;
+                        finished = decision.finished();
+                    }
+                    const PublishedOutput published = session.commit_preview();
+                    reasoning += channel_text(published, ninfer::OutputChannel::Reasoning);
+                    content += channel_text(published, ninfer::OutputChannel::Content);
+                }
+                result["reasoning"]      = reasoning;
+                result["content"]        = content;
+                result["injected"]       = injected;
+                result["reasoning_tokens"] = session.reasoning_tokens();
+            }
+        } catch (const std::exception& error) {
+            result["error"] = error.what();
+        }
+        out.push_back(std::move(result));
+    }
+    std::ofstream(out_path, std::ios::binary) << out.dump();
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 5 && std::string_view(argv[1]) == "--chat-dump") {
+        try {
+            return chat_dump(argv[2], argv[3], argv[4]);
+        } catch (const std::exception& error) {
+            std::cerr << "chat dump failed: " << error.what() << char(10);
+            return 1;
+        }
+    }
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
     int failures                  = 0;
     failures += test_declared_frontend_semantics();
+    failures += test_normalizer_follows_declaration();
     failures += test_tokenizer_config_merge();
     failures += test_bpe_merge_order();
     failures += test_ignore_merges();
     failures += test_boundary_aware_tokenization();
     failures += test_rendered_special_tokens();
+    failures += test_effort_none_is_a_disable();
     failures += test_repeated_special_tokens_scan_linearly();
     failures += test_bounded_tokenizer_prefix();
     failures += test_context_capacity_guard();
@@ -2609,6 +2817,7 @@ int main() {
     failures += test_structured_tool_output();
     failures += test_reasoning_split(frontend);
     failures += test_thinking_budget_control(frontend);
+    failures += test_special_reasoning_markers();
     failures += test_utf8_and_hidden_eos(frontend);
     failures += test_media_cache_reuses_immutable_payload();
     failures += test_media_payload_outlives_frontend_cache();

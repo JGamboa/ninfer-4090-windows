@@ -30,7 +30,9 @@ constexpr std::int64_t kMaxTokenId = 1'000'000;
 constexpr std::string_view kQwenSplitPattern =
     R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
 
-void validate_pipeline(const Json& root, const Json& model) {
+// Returns true when the tokenizer declares the NFC normalizer. Omitted or null normalizers mean
+// the text reaches the pre-tokenizer unchanged (HF semantics), so no normalization may be applied.
+bool validate_pipeline(const Json& root, const Json& model) {
     const auto require = [](bool valid, const char* field) {
         if (!valid) {
             throw std::invalid_argument(std::string("tokenizer.json ") + field +
@@ -42,9 +44,10 @@ void validate_pipeline(const Json& root, const Json& model) {
     };
     // Omitted pipeline descriptions use the architecture's fixed tokenizer semantics.
     // An explicit description must agree with the implemented transformations.
-    // A null normalizer is accepted (the Qwen4 tokenizer.json declares none); text input is still
-    // NFC-normalized by this implementation, which does not change token-id scoring.
-    if (root.contains("normalizer") && !root["normalizer"].is_null()) { require(type(root["normalizer"], "NFC"), "normalizer"); }
+    // The only supported normalizer is NFC. Qwen3.5 declares it; the Qwen4 tokenizer declares none
+    // (null), and its text is then tokenized without normalization, as Hugging Face does.
+    const bool declares_nfc = root.contains("normalizer") && !root["normalizer"].is_null();
+    if (declares_nfc) { require(type(root["normalizer"], "NFC"), "normalizer"); }
     if (root.contains("pre_tokenizer")) {
         const auto& pre = root["pre_tokenizer"];
         require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
@@ -76,6 +79,7 @@ void validate_pipeline(const Json& root, const Json& model) {
         require(model["ignore_merges"].is_boolean() || model["ignore_merges"].is_null(),
                 "model.ignore_merges");
     }
+    return declares_nfc;
 }
 
 bool read_ignore_merges(const Json& model) {
@@ -722,7 +726,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           const BpeMergeTable& merge_rules,
                           const std::array<int, 256>& byte_token_ids,
                           const std::unordered_map<std::string, int>* whole_word_vocab,
-                          std::size_t max_tokens) {
+                          std::size_t max_tokens, bool nfc) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -732,7 +736,14 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         return true;
     }
 
-    const std::string normalized = uni::normalize_nfc(text);
+    // Without a declared normalizer the bytes pass through unchanged. They are still checked to be
+    // valid UTF-8 so that malformed input fails identically whether or not NFC is declared.
+    const auto normalize = [nfc](std::string_view piece) {
+        if (nfc) { return uni::normalize_nfc(piece); }
+        (void)uni::utf8_codepoints(piece, "Tokenizer::encode input");
+        return std::string(piece);
+    };
+    const std::string normalized = normalize(text);
     const bool has_internal_boundary =
         std::any_of(boundaries.begin(), boundaries.end(), [&](IndexedByteBoundary boundary) {
             const std::size_t local = boundary.offset - text_offset;
@@ -763,14 +774,13 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     for (std::size_t request = 0; request < boundaries.size(); ++request) {
         const std::size_t raw_end = boundaries[request].offset - text_offset;
         if (raw_end != raw_begin) {
-            independently_normalized +=
-                uni::normalize_nfc(text.substr(raw_begin, raw_end - raw_begin));
+            independently_normalized += normalize(text.substr(raw_begin, raw_end - raw_begin));
             raw_begin = raw_end;
         }
         normalized_boundaries[request] = independently_normalized.size();
     }
     if (raw_begin != text.size()) {
-        independently_normalized += uni::normalize_nfc(text.substr(raw_begin));
+        independently_normalized += normalize(text.substr(raw_begin));
     }
 
     if (independently_normalized != normalized) {
@@ -828,7 +838,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     const Json tokenizer_config =
         read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
     const Json& model = require_object_field(root, "model", tokenizer_label);
-    validate_pipeline(root, model);
+    normalize_nfc_ = validate_pipeline(root, model);
     ignore_merges_ = read_ignore_merges(model);
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
@@ -913,7 +923,8 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
                                  bpe_merge_rules_, byte_token_ids_,
-                                 ignore_merges_ ? &vocab_token_to_id_ : nullptr, options.max_tokens);
+                                 ignore_merges_ ? &vocab_token_to_id_ : nullptr, options.max_tokens,
+                                 normalize_nfc_);
         boundary_cursor = request_end;
         return complete;
     };
@@ -1002,6 +1013,15 @@ DecodedTokenView Tokenizer::decoded_token(int id) const {
 std::string_view Tokenizer::decode_token_bytes(int id, bool skip_special_tokens) const {
     const DecodedTokenView token = decoded_token(id);
     return skip_special_tokens && token.special ? std::string_view{} : token.bytes;
+}
+
+std::optional<int> Tokenizer::added_token_id(std::string_view content) const noexcept {
+    if (content.empty()) { return std::nullopt; }
+    const auto& candidates = added_token_candidates_[static_cast<unsigned char>(content.front())];
+    for (const std::size_t index : candidates) {
+        if (added_tokens_[index].content == content) { return added_tokens_[index].id; }
+    }
+    return std::nullopt;
 }
 
 bool Tokenizer::is_special_token(int id) const noexcept {

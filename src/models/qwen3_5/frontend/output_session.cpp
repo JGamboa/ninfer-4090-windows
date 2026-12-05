@@ -341,6 +341,7 @@ public:
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
+        think_close_token         = tokenizer->added_token_id(kThinkClose);
         state.in_reasoning        = split_reasoning;
         prefix_execution.tracking = starts_in_reasoning;
         semantic.budget           = thinking.budget;
@@ -350,9 +351,22 @@ public:
         semantic.in_reasoning = starts_in_reasoning && thinking.budget.has_value();
     }
 
+    // Bytes the presentation decoder sees for one generated token. Special tokens are hidden
+    // unless the caller preserves them, except the reasoning close marker while the reasoning
+    // phase is open: the channel split is defined by that marker whether or not the tokenizer
+    // flags it special (the stock Qwen4 tokenizer does, Qwen3.5 does not).
+    std::string_view presentation_bytes(TokenId token, const fi::DecodedTokenView& decoded) const {
+        if (preserve_special || !decoded.special) { return decoded.bytes; }
+        if (think_close_token && token == *think_close_token && preview_state.in_reasoning) {
+            return decoded.bytes;
+        }
+        return {};
+    }
+
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
+    std::optional<TokenId> think_close_token;
     bool preserve_special = false;
     bool split_reasoning  = false;
     DecoderState state;
@@ -479,8 +493,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
 
         StopMatch match;
-        const std::string_view bytes =
-            !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+        const std::string_view bytes = impl_->presentation_bytes(token, decoded);
         feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
                          &match);
 
@@ -563,8 +576,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
         }
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
         feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
-        const std::string_view presentation_bytes =
-            !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+        const std::string_view presentation_bytes = impl_->presentation_bytes(token, decoded);
         feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                          impl_->preview_output, static_cast<std::uint32_t>(index + 1), nullptr);
     }

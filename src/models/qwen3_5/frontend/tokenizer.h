@@ -148,6 +148,8 @@ public:
 
     [[nodiscard]] std::size_t vocab_size() const noexcept { return decoded_token_bytes_.size(); }
 
+    // Id of the added token whose content is exactly `content`, if the tokenizer defines one.
+    [[nodiscard]] std::optional<int> added_token_id(std::string_view content) const noexcept;
     [[nodiscard]] bool is_special_token(int id) const noexcept;
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
@@ -159,7 +161,9 @@ private:
     std::unordered_map<std::string, int> vocab_token_to_id_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
-    bool ignore_merges_ = false;
+    bool ignore_merges_  = false;
+    // True exactly when tokenizer.json declares the NFC normalizer.
+    bool normalize_nfc_ = false;
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
