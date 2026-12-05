@@ -48,6 +48,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       proposal_head(plan.proposal_head), vision_enabled(plan.features.vision),
       use_cuda_graph(plan.use_cuda_graph), causal_scoring(plan.causal_scoring),
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
+      host_kv_bytes(plan.persistent.host_kv_bytes),
       text_kv_bytes(plan.persistent.decoder.text_kv.payload_bytes()),
       mtp_kv_bytes(plan.persistent.decoder.mtp_kv ? plan.persistent.decoder.mtp_kv->payload_bytes()
                                                   : 0),
@@ -131,7 +132,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         return static_cast<std::uint32_t>(total);
     };
 
-    decoder = std::make_unique<qwen3_5::DecoderState>(backing, plan.persistent.decoder);
+    if (plan.persistent.host_kv_bytes != 0) {
+        kv_host_backing.emplace(plan.persistent.host_kv_bytes);
+    }
+    decoder = std::make_unique<qwen3_5::DecoderState>(
+        backing, plan.persistent.decoder,
+        kv_host_backing ? kv_host_backing->device_span() : DeviceSpan{});
     text_host_kv_page_stride =
         plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry()).page_stride;
     text_kv_pages = std::make_unique<LogicalKVPageStore>(
@@ -611,6 +617,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.workspace_logical_peak_bytes = workspace_logical_peak_bytes;
     out.cuda_graph_allowance_bytes   = graph_allowance_bytes;
     out.kv_payload_bytes             = kv_payload_bytes;
+    out.kv_host_resident_bytes       = host_kv_bytes;
     out.text_kv_bytes                = text_kv_bytes;
     out.mtp_kv_bytes                 = mtp_kv_bytes;
     out.gdn_state_bytes              = gdn_state_bytes;

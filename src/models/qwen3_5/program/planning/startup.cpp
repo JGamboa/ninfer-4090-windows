@@ -124,6 +124,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         checked_i32(static_cast<std::uint64_t>(physical_pages) + mtp_extra_pages,
                     "MTP Paged KV physical pages exceed int32"));
     LayoutBuilder builder;
+    LayoutBuilder host_builder;
     PersistentLayout out;
     out.decoder = qwen3_5::plan_decoder_state(
         builder, qwen3_5::DecoderStateSpec{
@@ -140,6 +141,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .index_head_dim = config.qsa ? dimension(config.qsa->index_head_dim) : 0,
                      .index_compress_ratio =
                          config.qsa ? dimension(config.qsa->compress_ratio) : 4,
+                     .text_kv_host_resident = plan.kv_host,
+                     .host_builder          = plan.kv_host ? &host_builder : nullptr,
                  });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =
@@ -296,6 +299,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     out.bytes = builder.finish(kArenaAlign, "persistent layout");
     out.kv_payload_bytes =
         out.decoder.kv_payload_bytes() + (out.dflash ? out.dflash->kv_payload_bytes() : 0);
+    if (plan.kv_host) { out.host_kv_bytes = host_builder.finish(kArenaAlign, "host KV layout"); }
     return out;
 }
 
@@ -870,6 +874,16 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         options.max_context > parameters.model.config().text.max_position_embeddings) {
         throw std::invalid_argument("max_context exceeds the configured position capacity");
     }
+    if (options.kv_host) {
+        const auto& text = parameters.model.config().text;
+        if (!text.qsa || options.kv_cache != KvCacheStorage::Fp8E4M3Row256) {
+            throw std::invalid_argument(
+                "host-resident KV requires a query-sparse-attention model and fp8 KV");
+        }
+        if (options.purpose != EnginePurpose::Generation) {
+            throw std::invalid_argument("host-resident KV is supported for generation only");
+        }
+    }
     if (const auto& text = parameters.model.config().text; text.qsa) {
         // Contexts beyond the dense-equivalent extent run query-sparse attention, which reads the
         // Main KV as BF16 or FP8 rows.
@@ -1003,6 +1017,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->device              = inputs.device;
     impl->context_cache       = inputs.context_cache;
     impl->kv_storage          = inputs.kv_storage;
+    impl->kv_host             = inputs.kv_host;
     impl->persistent          = persistent_layout(*impl);
     impl->workspace           = build_workspace_plan(*impl);
     if (impl->use_cuda_graph) {
@@ -1120,6 +1135,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .causal_scoring      = options.purpose == EnginePurpose::CausalScoring,
         .device              = options.device,
         .context_cache       = options.context_cache,
+        .kv_host             = options.kv_host,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);
@@ -1128,7 +1144,11 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     if (maximum_pages64 > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("maximum Main KV page count exceeds uint32");
     }
-    const auto maximum_pages = static_cast<std::uint32_t>(maximum_pages64);
+    // Host-resident KV sizes pinned host memory from the capacity, not from free Device memory,
+    // so automatic growth beyond the one max_context sequence is not offered.
+    const auto maximum_pages = options.kv_host && options.kv_capacity.mode == KvCapacityMode::Automatic
+                                   ? minimum_pages
+                                   : static_cast<std::uint32_t>(maximum_pages64);
 
     auto planner     = std::make_unique<qwen3_5::detail::SequencePlannerImpl>();
     planner->inputs  = inputs;

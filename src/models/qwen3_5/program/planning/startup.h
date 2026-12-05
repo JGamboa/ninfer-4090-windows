@@ -46,6 +46,8 @@ struct PersistentLayout {
     std::optional<TensorLayout> sampling_config;
     std::size_t bytes            = 0;
     std::size_t kv_payload_bytes = 0;
+    // Pinned host bytes of the host-resident Main KV planes (0 unless EngineOptions::kv_host).
+    std::size_t host_kv_bytes = 0;
 };
 
 struct VisionWorkspacePlan {
@@ -89,6 +91,7 @@ struct SequencePlanningInputs {
     bool causal_scoring = false;
     int device          = 0;
     ContextCacheOptions context_cache;
+    bool kv_host = false;
 };
 
 } // namespace ninfer::models::qwen3_5::detail
@@ -115,6 +118,7 @@ struct SequencePlanImpl {
     bool causal_scoring = false;
     int device          = 0;
     ContextCacheOptions context_cache;
+    bool kv_host = false;
     PersistentLayout persistent;
     WorkspacePlan workspace;
     std::size_t graph_allowance_bytes    = 0;

@@ -197,6 +197,9 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("kv cache dtype", format_kv_cache(memory.kv_cache));
     print_metric("kv cache payload (total)", format_bytes(memory.kv_payload_bytes));
     print_metric("  text kv payload", format_bytes(memory.text_kv_bytes));
+    if (memory.kv_host_resident_bytes > 0) {
+        print_metric("  host-resident kv (pinned)", format_bytes(memory.kv_host_resident_bytes));
+    }
     if (memory.mtp_kv_bytes > 0) {
         print_metric("  mtp kv payload", format_bytes(memory.mtp_kv_bytes));
     }
@@ -304,6 +307,7 @@ int main(int argc, char** argv) {
         engine_options.kv_capacity        = cli.kv_capacity;
         engine_options.prefill_chunk      = cli.prefill_chunk;
         engine_options.kv_cache           = cli.kv_cache;
+        engine_options.kv_host            = cli.kv_host;
         engine_options.speculative        = cli.speculative;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_max_tokens  = cli.vision_max_tokens;

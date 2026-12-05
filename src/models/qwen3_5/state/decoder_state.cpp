@@ -17,7 +17,8 @@ std::uint32_t page_count(std::uint32_t capacity) {
 PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
                               std::int32_t kv_heads, std::int32_t head_dim, KvCacheStorage storage,
                               std::int32_t table_rows, std::uint32_t physical_page_groups,
-                              std::int32_t index_head_dim, std::int32_t index_compress_ratio) {
+                              std::int32_t index_head_dim, std::int32_t index_compress_ratio,
+                              bool host_resident = false, LayoutBuilder* host_builder = nullptr) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0 || index_head_dim < 0) {
@@ -61,10 +62,22 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     for (std::uint32_t layer = 0; index_head_dim > 0 && layer < layers; ++layer) {
         geometry.planes.push_back({DType::BF16, index_head_dim / index_compress_ratio, 1, 256});
     }
+    std::vector<std::uint8_t> host_planes;
+    if (host_resident) {
+        // K/V data and scale planes, then the raw index keys; the pooled keys stay on the Device.
+        const std::size_t kv_planes =
+            static_cast<std::size_t>(layers) * layer_storage.planes_per_layer();
+        const std::size_t resident = kv_planes + (index_head_dim > 0 ? layers : 0U);
+        host_planes.assign(geometry.planes.size(), 0);
+        for (std::size_t i = 0; i < resident; ++i) { host_planes[i] = 1; }
+    }
     return PagedKVCacheLayout{
         .pages = plan_device_kv_page_pool(
-            builder, DeviceKVPagePoolSpec{.page_group_count = physical_page_groups,
-                                          .geometry         = std::move(geometry)}),
+            builder,
+            DeviceKVPagePoolSpec{.page_group_count     = physical_page_groups,
+                                 .geometry             = std::move(geometry),
+                                 .host_resident_planes = std::move(host_planes)},
+            host_builder),
         .execution_tables = plan_kv_execution_tables(
             builder,
             KVExecutionTableSpec{.logical_page_capacity = logical_pages, .table_rows = table_rows}),
@@ -93,7 +106,8 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
     layout.text_kv = plan_cache(builder, spec.full_attention_layers, spec.capacity, spec.kv_heads,
                                 spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
                                 spec.text_physical_page_groups, spec.index_head_dim,
-                                spec.index_compress_ratio);
+                                spec.index_compress_ratio, spec.text_kv_host_resident,
+                                spec.host_builder);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_heads,
                                    spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
@@ -103,8 +117,9 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
     return layout;
 }
 
-PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
-    : pages_(backing, layout.pages), execution_tables_(backing, layout.execution_tables, pages_),
+PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout,
+                           DeviceSpan host_backing)
+    : pages_(backing, layout.pages, host_backing), execution_tables_(backing, layout.execution_tables, pages_),
       layers_(layout.layers), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
       layer_storage_(layout.layer_storage), index_head_dim_(layout.index_head_dim),
       index_compress_ratio_(layout.index_compress_ratio) {
@@ -187,8 +202,9 @@ std::size_t DecoderStateLayout::kv_payload_bytes() const noexcept {
     return text_kv.payload_bytes() + (mtp_kv ? mtp_kv->payload_bytes() : 0);
 }
 
-DecoderState::DecoderState(DeviceSpan backing, const DecoderStateLayout& layout)
-    : text_kv(backing, layout.text_kv) {
+DecoderState::DecoderState(DeviceSpan backing, const DecoderStateLayout& layout,
+                           DeviceSpan host_backing)
+    : text_kv(backing, layout.text_kv, host_backing) {
     if (layout.mtp_kv) { mtp_kv.emplace(backing, *layout.mtp_kv); }
 }
 

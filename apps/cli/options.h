@@ -26,6 +26,7 @@ struct Options {
     int device                   = 0;
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    bool kv_host            = false;
     SpeculativeOptions speculative;
     bool enable_vision              = false;
     std::uint32_t vision_max_tokens = 8192;

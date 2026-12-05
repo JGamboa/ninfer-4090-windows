@@ -35,6 +35,11 @@ struct DecoderStateSpec {
     // qsa_index_append. Must divide page_tokens and index_head_dim; Qwen4State checks it against
     // the model config.
     std::int32_t index_compress_ratio = 4;
+    // Main (text) pool only: place the K/V (and scale) planes and the raw index-key planes of every
+    // layer in pinned host memory read zero-copy by the kernels; `host_builder` plans them. The
+    // pooled-key planes stay on the Device. The MTP pool is always Device-resident.
+    bool text_kv_host_resident  = false;
+    LayoutBuilder* host_builder = nullptr;
 };
 
 struct PagedKVCacheLayout {
@@ -53,6 +58,9 @@ struct PagedKVCacheLayout {
     [[nodiscard]] std::size_t bytes_per_token_layer() const;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pages.payload_bytes(); }
+    [[nodiscard]] std::size_t host_resident_bytes() const noexcept {
+        return pages.host_resident_bytes();
+    }
 };
 
 class PagedKVCache;
@@ -76,7 +84,8 @@ private:
 
 class PagedKVCache {
 public:
-    PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout);
+    PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout,
+                 DeviceSpan host_backing = {});
 
     PagedKVCache(const PagedKVCache&)            = delete;
     PagedKVCache& operator=(const PagedKVCache&) = delete;
@@ -132,6 +141,9 @@ struct DecoderStateLayout {
     std::optional<PagedKVCacheLayout> mtp_kv;
 
     [[nodiscard]] std::size_t kv_payload_bytes() const noexcept;
+    [[nodiscard]] std::size_t host_resident_bytes() const noexcept {
+        return text_kv.host_resident_bytes();
+    }
 };
 
 [[nodiscard]] DecoderStateLayout plan_decoder_state(LayoutBuilder& builder,
@@ -141,7 +153,7 @@ struct DecoderState {
     PagedKVCache text_kv;
     std::optional<PagedKVCache> mtp_kv;
 
-    DecoderState(DeviceSpan backing, const DecoderStateLayout& layout);
+    DecoderState(DeviceSpan backing, const DecoderStateLayout& layout, DeviceSpan host_backing = {});
 
     [[nodiscard]] PagedKVCache* mtp_cache() noexcept;
     [[nodiscard]] const PagedKVCache* mtp_cache() const noexcept;

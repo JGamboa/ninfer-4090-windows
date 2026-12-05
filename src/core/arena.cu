@@ -274,6 +274,46 @@ PinnedHostBuffer& PinnedHostBuffer::operator=(PinnedHostBuffer&& other) noexcept
     return *this;
 }
 
+MappedHostBuffer::MappedHostBuffer(std::size_t size_bytes) {
+    if (size_bytes == 0) { throw std::invalid_argument("MappedHostBuffer size must be nonzero"); }
+    void* ptr             = nullptr;
+    cudaError_t err = cudaHostAlloc(&ptr, size_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        throw std::runtime_error(cuda_error_message("cudaHostAlloc (mapped) failed", err));
+    }
+    void* device_ptr = nullptr;
+    err              = cudaHostGetDevicePointer(&device_ptr, ptr, 0);
+    if (err != cudaSuccess) {
+        (void)cudaFreeHost(ptr);
+        throw std::runtime_error(cuda_error_message("cudaHostGetDevicePointer failed", err));
+    }
+    host_   = ptr;
+    device_ = device_ptr;
+    size_   = size_bytes;
+}
+
+MappedHostBuffer::~MappedHostBuffer() { free_pinned(host_); }
+
+MappedHostBuffer::MappedHostBuffer(MappedHostBuffer&& other) noexcept
+    : host_(other.host_), device_(other.device_), size_(other.size_) {
+    other.host_   = nullptr;
+    other.device_ = nullptr;
+    other.size_   = 0;
+}
+
+MappedHostBuffer& MappedHostBuffer::operator=(MappedHostBuffer&& other) noexcept {
+    if (this == &other) { return *this; }
+    free_pinned(host_);
+    host_         = other.host_;
+    device_       = other.device_;
+    size_         = other.size_;
+    other.host_   = nullptr;
+    other.device_ = nullptr;
+    other.size_   = 0;
+    return *this;
+}
+
 void* PinnedHostBuffer::data() const noexcept { return data_; }
 
 std::size_t PinnedHostBuffer::size() const noexcept { return size_; }

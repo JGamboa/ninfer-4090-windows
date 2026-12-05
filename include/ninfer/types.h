@@ -211,6 +211,10 @@ struct EngineOptions {
     // Optional observer for auto-save outcomes; called on the writer thread.
     std::function<void(const SlotAutoSaveEvent&)> auto_save_listener;
     KvCacheStorage kv_cache       = KvCacheStorage::BFloat16;
+    // Place the Main K/V planes of a query-sparse-attention model (Qwen4) in pinned host memory
+    // that the kernels read zero-copy, so max_context is bounded by host RAM instead of Device
+    // memory. Requires fp8 KV and generation; see docs/maintainer/paged-kv-cache.md.
+    bool kv_host = false;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
@@ -958,6 +962,7 @@ struct MemorySummary {
     std::size_t workspace_logical_peak_bytes      = 0;
     std::size_t cuda_graph_allowance_bytes        = 0;
     std::size_t kv_payload_bytes                  = 0;
+    std::size_t kv_host_resident_bytes            = 0; // part of kv_payload_bytes in pinned host memory
     std::size_t text_kv_bytes                     = 0;
     std::size_t mtp_kv_bytes                      = 0;
     std::size_t gdn_state_bytes                   = 0;

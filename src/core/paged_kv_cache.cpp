@@ -67,11 +67,16 @@ PagedKVBatchLayerView single_row_paged_kv_batch_view(const PagedKVLayerView& cac
     };
 }
 
-DeviceKVPagePoolLayout plan_device_kv_page_pool(LayoutBuilder& builder,
-                                                const DeviceKVPagePoolSpec& spec) {
+DeviceKVPagePoolLayout plan_device_kv_page_pool(LayoutBuilder& device_builder,
+                                                const DeviceKVPagePoolSpec& spec,
+                                                LayoutBuilder* host_builder) {
     const std::int32_t physical_pages =
         checked_i32(spec.page_group_count, "Paged KV physical page count");
     validate_geometry(spec.geometry);
+    if (!spec.host_resident_planes.empty() &&
+        spec.host_resident_planes.size() != spec.geometry.planes.size()) {
+        throw std::invalid_argument("Paged KV host placement does not match the plane inventory");
+    }
 
     DeviceKVPagePoolLayout layout;
     layout.spec = spec;
@@ -79,7 +84,13 @@ DeviceKVPagePoolLayout plan_device_kv_page_pool(LayoutBuilder& builder,
     for (std::size_t index = 0; index < spec.geometry.planes.size(); ++index) {
         const KVPlaneGeometry& plane = spec.geometry.planes[index];
         DeviceKVPlaneLayout planned;
-        planned.geometry        = plane;
+        planned.geometry      = plane;
+        planned.host_resident =
+            !spec.host_resident_planes.empty() && spec.host_resident_planes[index] != 0;
+        if (planned.host_resident && host_builder == nullptr) {
+            throw std::invalid_argument("Paged KV host-resident plane needs a host layout builder");
+        }
+        LayoutBuilder& builder  = planned.host_resident ? *host_builder : device_builder;
         const std::string label = "Paged KV plane " + std::to_string(index);
         if (spec.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {
             planned.storage = builder.add_tensor(
@@ -95,6 +106,14 @@ DeviceKVPagePoolLayout plan_device_kv_page_pool(LayoutBuilder& builder,
         layout.planes.push_back(planned);
     }
     return layout;
+}
+
+std::size_t DeviceKVPagePoolLayout::host_resident_bytes() const noexcept {
+    std::size_t total = 0;
+    for (const DeviceKVPlaneLayout& plane : planes) {
+        if (plane.host_resident) { total += plane.storage.region.bytes; }
+    }
+    return total;
 }
 
 KVExecutionTableLayout plan_kv_execution_tables(LayoutBuilder& builder,
@@ -198,7 +217,8 @@ void DeviceKVPageReservation::release() noexcept {
     pages_ = 0;
 }
 
-DeviceKVPagePool::DeviceKVPagePool(DeviceSpan backing, const DeviceKVPagePoolLayout& layout)
+DeviceKVPagePool::DeviceKVPagePool(DeviceSpan backing, const DeviceKVPagePoolLayout& layout,
+                                   DeviceSpan host_backing)
     : spec_(layout.spec) {
     validate_geometry(spec_.geometry);
     if (layout.planes.size() != spec_.geometry.planes.size() || layout.planes.empty()) {
@@ -214,7 +234,10 @@ DeviceKVPagePool::DeviceKVPagePool(DeviceSpan backing, const DeviceKVPagePoolLay
         if (planned.geometry != expected) {
             throw std::logic_error("Paged KV device plane layout does not match its geometry");
         }
-        Tensor plane = planned.storage.bind(backing);
+        if (planned.host_resident && host_backing.data == nullptr) {
+            throw std::invalid_argument("Paged KV host-resident plane has no host backing");
+        }
+        Tensor plane = planned.storage.bind(planned.host_resident ? host_backing : backing);
         if (plane.dtype != expected.dtype || plane.ne[0] != expected.leading_extent ||
             plane.ne[1] != kPagedKVPageSize) {
             throw std::logic_error("Paged KV device plane tensor is inconsistent");
@@ -562,12 +585,12 @@ void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle d
             CUDA_CHECK(
                 cudaMemcpyAsync(base + static_cast<std::int64_t>(destination_index) * plane.nb[3],
                                 base + static_cast<std::int64_t>(source_index) * plane.nb[3],
-                                plane.nb[3], cudaMemcpyDeviceToDevice, stream));
+                                plane.nb[3], cudaMemcpyDefault, stream));
         } else {
             CUDA_CHECK(cudaMemcpy2DAsync(
                 base + static_cast<std::int64_t>(destination_index) * plane.nb[2], plane.nb[3],
                 base + static_cast<std::int64_t>(source_index) * plane.nb[2], plane.nb[3],
-                plane.nb[2], static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDeviceToDevice,
+                plane.nb[2], static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDefault,
                 stream));
         }
     }
@@ -605,7 +628,7 @@ void DeviceKVPagePool::copy_to_host(std::span<const DeviceKVPageHandle> source,
                 CUDA_CHECK(cudaMemcpy2DAsync(
                     host_base, host.page_stride,
                     device_base + static_cast<std::int64_t>(first) * plane.nb[3], plane.nb[3],
-                    host_plane.page_payload_bytes, count, cudaMemcpyDeviceToHost, stream));
+                    host_plane.page_payload_bytes, count, cudaMemcpyDefault, stream));
             } else {
                 for (std::int32_t head = 0; head < plane.ne[3]; ++head) {
                     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -613,7 +636,7 @@ void DeviceKVPagePool::copy_to_host(std::span<const DeviceKVPageHandle> source,
                         host.page_stride,
                         device_base + static_cast<std::int64_t>(head) * plane.nb[3] +
                             static_cast<std::int64_t>(first) * plane.nb[2],
-                        plane.nb[2], host_plane.head_payload_bytes, count, cudaMemcpyDeviceToHost,
+                        plane.nb[2], host_plane.head_payload_bytes, count, cudaMemcpyDefault,
                         stream));
                 }
             }
@@ -658,7 +681,7 @@ void DeviceKVPagePool::copy_from_host(const std::byte* source, const HostKVPageL
                 CUDA_CHECK(cudaMemcpy2DAsync(
                     device_base + static_cast<std::int64_t>(first) * plane.nb[3], plane.nb[3],
                     host_base, host.page_stride, host_plane.page_payload_bytes, count,
-                    cudaMemcpyHostToDevice, stream));
+                    cudaMemcpyDefault, stream));
             } else {
                 for (std::int32_t head = 0; head < plane.ne[3]; ++head) {
                     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -667,7 +690,7 @@ void DeviceKVPagePool::copy_from_host(const std::byte* source, const HostKVPageL
                         plane.nb[2],
                         host_base + static_cast<std::size_t>(head) * host_plane.head_payload_bytes,
                         host.page_stride, host_plane.head_payload_bytes, count,
-                        cudaMemcpyHostToDevice, stream));
+                        cudaMemcpyDefault, stream));
                 }
             }
         }

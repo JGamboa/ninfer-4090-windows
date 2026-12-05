@@ -585,6 +585,7 @@ public:
     const bool use_cuda_graph;
     const bool causal_scoring;
     const std::size_t kv_payload_bytes;
+    const std::size_t host_kv_bytes; // pinned host bytes of the host-resident Main KV planes
     const std::size_t text_kv_bytes;
     const std::size_t mtp_kv_bytes;
     const std::size_t gdn_state_bytes;
@@ -596,6 +597,7 @@ public:
     DeviceArena persistent;
     DeviceArena workspace_storage;
     WorkspaceArena work;
+    std::optional<MappedHostBuffer> kv_host_backing;
     std::unique_ptr<qwen3_5::DecoderState> decoder;
     std::unique_ptr<HostKVArena> host_kv_arena;
     std::unique_ptr<LogicalKVPageStore> text_kv_pages;

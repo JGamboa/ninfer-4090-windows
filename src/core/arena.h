@@ -108,6 +108,29 @@ private:
     std::size_t size_ = 0;
 };
 
+// Pinned, portable host memory that kernels address directly (zero-copy). `device_data()` is the
+// pointer to bind into Tensors consumed by kernels; `data()` is the CPU alias of the same bytes.
+class MappedHostBuffer {
+public:
+    explicit MappedHostBuffer(std::size_t size_bytes);
+    ~MappedHostBuffer();
+
+    MappedHostBuffer(const MappedHostBuffer&)            = delete;
+    MappedHostBuffer& operator=(const MappedHostBuffer&) = delete;
+    MappedHostBuffer(MappedHostBuffer&& other) noexcept;
+    MappedHostBuffer& operator=(MappedHostBuffer&& other) noexcept;
+
+    void* data() const noexcept { return host_; }
+    void* device_data() const noexcept { return device_; }
+    std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] DeviceSpan device_span() const noexcept { return {device_, size_}; }
+
+private:
+    void* host_       = nullptr;
+    void* device_     = nullptr;
+    std::size_t size_ = 0;
+};
+
 using WorkspaceArena = DeviceArena;
 
 } // namespace ninfer

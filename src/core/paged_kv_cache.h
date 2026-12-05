@@ -70,6 +70,11 @@ struct KVPageGeometry {
 struct DeviceKVPagePoolSpec {
     std::uint32_t page_group_count = 0;
     KVPageGeometry geometry;
+    // Optional, parallel to geometry.planes: nonzero marks a plane placed in pinned host memory
+    // that kernels read and write directly (zero-copy, see docs/maintainer/paged-kv-cache.md 4.6).
+    // Empty means every plane is Device-resident. Page-group identity, strides, block tables and
+    // transfers are identical for both placements.
+    std::vector<std::uint8_t> host_resident_planes;
 };
 
 struct KVExecutionTableSpec {
@@ -80,13 +85,16 @@ struct KVExecutionTableSpec {
 struct DeviceKVPlaneLayout {
     KVPlaneGeometry geometry;
     TensorRegion storage;
+    bool host_resident = false; // storage is a region of the host backing, not the Device backing
 };
 
 struct DeviceKVPagePoolLayout {
     DeviceKVPagePoolSpec spec;
     std::vector<DeviceKVPlaneLayout> planes;
 
+    // All planes, whatever their placement.
     [[nodiscard]] std::size_t payload_bytes() const noexcept;
+    [[nodiscard]] std::size_t host_resident_bytes() const noexcept;
 };
 
 struct KVExecutionTableLayout {
@@ -96,8 +104,10 @@ struct KVExecutionTableLayout {
     [[nodiscard]] std::size_t metadata_bytes() const noexcept;
 };
 
+// `host_builder` receives the planes the spec marks host-resident (required when any is marked).
 [[nodiscard]] DeviceKVPagePoolLayout plan_device_kv_page_pool(LayoutBuilder& builder,
-                                                              const DeviceKVPagePoolSpec& spec);
+                                                              const DeviceKVPagePoolSpec& spec,
+                                                              LayoutBuilder* host_builder = nullptr);
 
 [[nodiscard]] KVExecutionTableLayout plan_kv_execution_tables(LayoutBuilder& builder,
                                                               const KVExecutionTableSpec& spec);
@@ -189,7 +199,9 @@ private:
 
 class DeviceKVPagePool {
 public:
-    DeviceKVPagePool(DeviceSpan backing, const DeviceKVPagePoolLayout& layout);
+    // `host_backing` is the device-visible alias of the pinned host region for host-resident planes.
+    DeviceKVPagePool(DeviceSpan backing, const DeviceKVPagePoolLayout& layout,
+                     DeviceSpan host_backing = {});
 
     DeviceKVPagePool(const DeviceKVPagePool&)            = delete;
     DeviceKVPagePool& operator=(const DeviceKVPagePool&) = delete;
