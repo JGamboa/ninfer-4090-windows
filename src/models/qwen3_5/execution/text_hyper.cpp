@@ -21,6 +21,7 @@
 #include "ninfer/ops/ple.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/rmsnorm.h"
+#include "ninfer/ops/scatter.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/softmax_attention.h"
 
@@ -48,11 +49,18 @@ std::size_t linear_scratch(const LinearParameters& p, std::int32_t first, std::i
 
 } // namespace
 
-void TextContext::hyper_embed(const Tensor& ids, Tensor& x, Tensor& embedded) {
+void TextContext::hyper_embed(const Tensor& ids, Tensor& x, Tensor& embedded,
+                              const Tensor* visual_indices, const Tensor* visual_embeddings) {
     cudaStream_t s = ctx_.stream;
     const auto hc  = *config_.hyper_connection;
     const auto t   = ids.ne[0];
     ops::embedding(ids, *embed_, embedded, s);
+    if (visual_indices != nullptr) {
+        if (visual_embeddings == nullptr) {
+            throw std::logic_error("visual indices without visual embeddings");
+        }
+        ops::scatter(*visual_embeddings, *visual_indices, embedded, s);
+    }
     // Every stream starts as the token embedding.
     if (qwen4_ != nullptr && qwen4_->stream_ones.data != nullptr &&
         qwen4_->stream_ones.ne[1] >= t) {

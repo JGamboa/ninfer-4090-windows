@@ -12,8 +12,8 @@ transcribed from it.
 partial MRoPE and routed-expert SwiGLU that Qwen4 reuses unchanged unless stated here. The model
 and the converter are adapted from
 [sybrix/qwen3.8-flash-next-ninfer](https://github.com/sybrix/qwen3.8-flash-next-ninfer)@`a2fd69b`
-(Apache-2.0); files derived from it carry a provenance line. Vision is not part of this reference:
-Qwen4 reuses the Qwen3.5 tower, and the Qwen4 Vision path is not yet qualified.
+(Apache-2.0); files derived from it carry a provenance line. Vision input reuses the Qwen3.5 tower; the
+Vision section below records what differs and how it was qualified.
 
 ## Architecture and configuration
 
@@ -142,9 +142,10 @@ When `V <= budget + compress_ratio - 1 = 2051` every complete block is selected 
 dense causal attention, so layers run the dense path (no indexer work) up to 2051 visible tokens
 and switch to `qsa_select` plus `qsa_sparse_attention` beyond it. The switch is per call, so decode
 CUDA Graph tiers past the extent form their own topology class. The indexer projections stay BF16:
-their scores select tokens. The index keys live in the paged KV pool (see
-[Paged KV context store](paged-kv-cache.md), "QSA index-key plane"); `max_context` above 2051 needs
-that plane, and requires `--kv-dtype` `bf16` or `fp8` (the Row256 FP8 profile); the other KV profiles
+their scores select tokens. The raw index keys and their pooled blocks live in the paged KV pool
+(see [Paged KV context store](paged-kv-cache.md), "QSA index-key and pooled-key planes"):
+`qsa_index_append` stores the raw keys and re-pools each block a live column completes, so
+`qsa_select` scores cached pooled keys instead of re-pooling the context every step; `max_context` above 2051 needs those planes, and requires `--kv-dtype` `bf16` or `fp8` (the Row256 FP8 profile); the other KV profiles
 are rejected at startup beyond 2051 tokens.
 
 ## Sparse MoE
@@ -200,10 +201,12 @@ properties differ from Qwen3.5 and are handled in `src/models/qwen3_5/frontend/`
 | PLE token history | none | read from the sequence ledger |
 | Main KV | 10 layers x 2 heads x 256 (K and V) per token | |
 | QSA index keys | 10 layers x 128 BF16 per token | plane of the KV page, see below |
+| QSA pooled keys | 10 layers x 32 BF16 per token (128 per block of 4) | plane of the KV page |
 | Carried hidden | `[S*H] = [8192]` pre-mixer streams | |
 
-Main KV bytes per token and layer including the index key: BF16 2304 B, FP8 row 1288 B
-(22.5 / 12.6 KiB per token over the 10 attention layers; BF16 without the index key: 20 KiB).
+Main KV bytes per token and layer including the index key and pooled keys: BF16 2368 B, FP8 row
+1352 B (23.1 / 13.2 KiB per token over the 10 attention layers; BF16 without the index planes:
+20 KiB).
 
 ## Artifact layout and recipe
 
@@ -250,7 +253,101 @@ All on an RTX 4090 with the locally converted `qwen4_35b_a3b` text+MTP artifact
   server's mean decode rate over the suite is about 141 tok/s on these short answers; that is a
   task-suite mean, not a decode benchmark.
 
+## Vision
+
+Qwen4 images and video use the Qwen3.5 Vision route unchanged; no Vision Op, kernel or parameter
+name is Qwen4-specific. Source of truth: `Qwen4MoeVisionModel` in transformers
+`modeling_qwen4_moe.py` and the checkpoint's `config.json`, `preprocessor_config.json`,
+`video_preprocessor_config.json` and `processing_qwen4.py`.
+
+| Item | Qwen4-35B-A3B checkpoint | Difference from the NInfer Qwen3.5 tower |
+|---|---|---|
+| Depth / width / heads / MLP | 27 / 1152 / 16 (head 72) / 4304, `gelu_pytorch_tanh`, LayerNorm eps 1e-6 | none |
+| Patch embedding | Conv3d `[1152, 3, 2, 16, 16]` + bias (patch 16, temporal 2) | none (stored as `[1152, 1536]`) |
+| Position embedding | learned 48x48 table, bilinear with `align_corners=True`, added after patch embedding | none |
+| Rotary | `axial` 2-D, theta 10000 (default of `rope_parameters`), the h and w angles (18 each) repeated over the whole 72-wide head, split-half rotation | none |
+| Attention | bidirectional, one segment per frame (`h*w` patches), packed QKV with bias | none |
+| Merger | LayerNorm(1152), 2x2 merge to 4608, fc1 + exact GELU, fc2 to 2048 (`out_hidden_size` = text H) | none |
+| Deepstack | `deepstack_visual_indexes: []` (none) | none |
+| Config `model_type` | `qwen4_moe_vision` | the converter writes `qwen3_5_moe_vision` |
+| Preprocessing | resize to multiples of 32 (images: 65,536..16,777,216 px; video: 4,096..25,165,824), bicubic, mean/std 0.5 | none; read from the artifact resources |
+| Video | `<t seconds><|vision_start|>pads<|vision_end|>` per frame pair, midpoint timestamps | none |
+
+Integration with the text stack (the only Qwen4-specific part):
+
+- **Embedding.** The merged visual embedding replaces the token embedding at each placeholder column
+  before the hyper-connection broadcast, so all S streams start from the visual embedding
+  (transformers builds `inputs_embeds` and `hidden_states.repeat(1, 1, S)`).
+  `TextContext::hyper_embed` scatters into the `[H,T]` embedding, then broadcasts.
+- **PLE.** The n-gram hash reads token ids, and image columns keep their placeholder ids
+  (`<|image_pad|>` 248056, `<|video_pad|>` 248057), as transformers' `ple_input_ids`. The prompt
+  ledger therefore already contains the right ids for prefill and decode.
+- **MRoPE.** Text positions are `(p,p,p)`, an image takes `T=start`, `H=start+row`, `W=start+col`,
+  the next text token starts at `start + max(h,w)/2`; decode adds the stored `rope_delta`. This is
+  the frontend's existing Qwen3.5 construction and transformers' `get_rope_index`.
+- **Attention RoPE** uses the 3-axis positions (interleaved sections `[11,11,10]`, rotary 0.25).
+  Up to 2051 visible tokens QSA is dense and exact.
+- **QSA beyond 2051 tokens.** transformers rotates the index query with the token's MRoPE position
+  and each pooled key with the MRoPE position of its first token. NInfer stores no RoPE-position
+  plane, so both use the sequence position: exact for prompts without media and for pairs inside
+  one media-free span, different from transformers only for query/key pairs on opposite sides of
+  an image (by the image's position shrink). This changes which blocks the indexer selects, not the
+  attention mathematics over the selected tokens. Exactness needs a position plane in the KV page.
+- **MTP.** The draft stem takes the same visual embedding for image columns (existing
+  shifted-window scatter).
+
+`--components text,vision[,mtp]` converts the tower with the official Vision formats (patch
+embedding Q6, q/k/v and fc1 Q4, projection and fc2 Q5, merger Q8). Load with `--vision`.
+
+## Context budget
+
+RTX 4090 (24564 MiB), Qwen4-35B-A3B text+MTP artifact, `--kv-dtype fp8`. Weights are resident
+on the GPU except the PLE table (host-mapped). Sizes below are computed from the recipe formats
+(Q4 4.25, Q5 5.25, Q6 6.25, Q8 8.5 bits/weight) and agree with the loader's 20.8 GiB (20.3 GiB
+without the MTP layer and proposal head, which load only when selected).
+
+| Resident weights | MiB |
+|---|---:|
+| Routed experts gate+up Q4 (40 layers) | 10880 |
+| Routed experts down Q5 (37) + Q6 (3) | 6216 + 600 |
+| GDN projections Q8 (30 layers) | 1020 |
+| Attention projections Q8 (10 layers) | 276 |
+| Shared experts Q8 | 128 |
+| Embedding Q8 / output head Q6 | 515 / 379 |
+| Hyper-connection mixers BF16 | 654 |
+| Router, GDN a/b, PLE projections, index q/k BF16 | 113 |
+| MTP layer / proposal head (only with `--spec mtp`) | 520 / 136 |
+
+Routed experts are 85 % of the weights. Runtime reservation measured at `--max-context 16384`
+(MTP 3): 711 MiB = KV 221.5 + GDN state 61.4 + replay records 3.3 + workspace 126 + CUDA Graph
+allowance 278 + ~20 other; free after weights 1.70 GiB. The only part that grows with context is
+KV: about 12.6 KiB/token (FP8, index plane included) plus 1.3 KiB/token for the MTP layer; the
+QSA pooled-key plane adds 64 B per layer and token (1352 B FP8 per layer, 13.2 KiB/token).
+Fixed overhead is therefore about 0.5 GiB and a 4090 leaves about 1.7 GiB after the MTP weights
+(2.2 GiB without them). Measured on the RTX 4090 (FP8 KV, MTP 2, `--lm-head-draft`,
+`--kv-capacity auto`, QSA pooled plane included; reservation fits 307 MiB + 15.5 KiB per token):
+the largest `--max-context` that starts is 86,016 tokens with the official artifact and 101,376
+with `tools/convert/qwen4_ctx_override.py` (232 MiB less on the GPU; perplexity on the quick
+corpus 5.33814 vs 5.33853), and a needle prompt of 85K and 98K tokens respectively was answered
+correctly. Without MTP and the proposal head the limit is higher (about 130-150K, estimated, not
+measured). 262144 tokens does not fit (about 3.5 GiB of KV alone against 1.6-1.8 GiB free).
+
+Supported ways to spend less, from the Op dispatch tables:
+
+- The routed MoE routes accept only gate-up/down Q4/Q5, Q4/Q6 and Q8/Q8, and the dense H=2048
+  projections only Q8 and BF16: Q4 expert-down and lower dense formats need new kernels.
+- `tools/convert/qwen4_ctx_override.py` (`--override`): expert down Q5 everywhere (-96 MiB) and
+  Q6 embedding (-136 MiB), about +17K tokens. Not measured for quality or maximum context (the
+  shared tree crashed at startup during the measurement window).
+- Do not select `mtp`/`--proposal` (text-only artifact, or no `--spec mtp`): +0.66 GiB.
+- `--no-cuda-graph`: +278 MiB, at a decode-speed cost.
+- `--kv-capacity auto` keeps the 1 GiB headroom only for growth beyond the one `max_context`
+  sequence; the minimum capacity needs no headroom (see `resolve_kv_capacity`).
+- Not done: FP8 index plane or an index plane reduced to the pooled keys (QSA Ops and state
+  layout); moving the embedding off the GPU (the gather and MTP draft run on the device).
+
 ## Not yet qualified
 
-Vision for Qwen4, DFlash/DFlash2 (rejected for this architecture), prefill speed, long-context
-speed and speculative decode speed: the README model table states what has been measured.
+DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051
+visible tokens (the indexer uses sequence positions, see Vision), and quality of any recipe beyond
+the perplexity and needle checks above: the README model table states what has been measured.

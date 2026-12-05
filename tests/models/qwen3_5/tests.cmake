@@ -159,6 +159,7 @@ ninfer_add_test(ninfer_qwen3_5_ple_rows_test
   LIBRARIES ninfer_model_runtime)
 
 include("${CMAKE_CURRENT_LIST_DIR}/qwen4_state_tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/qwen4_vision_tests.cmake")
 
 # GPU composition of the Qwen4 gated residual and PLE layer against FP64 oracles.
 ninfer_add_op_test(ninfer_qwen4_hyper_connection_test

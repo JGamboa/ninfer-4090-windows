@@ -181,7 +181,13 @@ private:
 
     // Qwen4 hyper-connection path (text_hyper.cpp); `x` is the [S*H,T] residual stream state.
     [[nodiscard]] bool hyper() const noexcept { return config_.hyper_connection.has_value(); }
-    void hyper_embed(const Tensor& ids, Tensor& x, Tensor& embedded);
+    // Embeds `ids` and starts every stream from the embedding. Vision: `visual_indices` (I32 [V],
+    // columns of this call) and `visual_embeddings` ([H,V]) overwrite those embedding columns
+    // before the broadcast, so every stream starts from the visual embedding (the PLE still
+    // hashes the placeholder id).
+    void hyper_embed(const Tensor& ids, Tensor& x, Tensor& embedded,
+                     const Tensor* visual_indices = nullptr,
+                     const Tensor* visual_embeddings = nullptr);
     void hyper_layers(Tensor& x, Phase phase);
     void hyper_block(const BlockParameters& block, Tensor& x, Phase phase, std::size_t layer,
                      int compact, std::uint32_t& ple_index);

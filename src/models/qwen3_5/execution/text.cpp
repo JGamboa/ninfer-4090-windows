@@ -1286,8 +1286,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     const int chunk          = static_cast<int>(prefill_chunk_);
     const std::uint32_t base = text_kv_base_;
 
-    if (hyper() && (multimodal != nullptr || text_prefill == nullptr)) {
-        throw std::invalid_argument("Qwen4 prefill takes text prompts only (PLE hashes the ids)");
+    if (hyper() && multimodal == nullptr && text_prefill == nullptr) {
+        throw std::invalid_argument("Qwen4 prefill requires the prompt token ids (PLE hashes them)");
     }
     if (text_prefill != nullptr) {
         if (multimodal != nullptr || base != text_prefill->begin ||
@@ -1402,22 +1402,32 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             Tensor x        = roots.residual;
             Tensor ple_rows = roots.ple_rows;
             std::optional<ScopedValue<const Tensor*>> ple_binding;
+            Tensor visual_indices_device;
+            Tensor visual_embeddings;
+            if (!local_scatter_indices.empty()) {
+                visual_indices_device = roots.scatter_indices;
+                copy_i32(local_scatter_indices.data(), visual_indices_device, s);
+                visual_embeddings = vision_chunk.embeddings.slice(
+                    1, visual_begin, static_cast<std::int32_t>(local_scatter_indices.size()));
+            }
             if (hyper()) {
                 if (config_.ple) {
-                    hyper_stage_ple_rows(text_prefill->token_ids, prompt_t0, len, ple_rows);
+                    // Image positions hash their placeholder ids, as transformers' ple_input_ids.
+                    hyper_stage_ple_rows(multimodal != nullptr ? multimodal->token_ids
+                                                               : text_prefill->token_ids,
+                                         prompt_t0, len, ple_rows);
                     ple_binding.emplace(active_ple_rows_, &ple_rows);
                 }
                 Tensor embedded = roots.embedded;
-                hyper_embed(ids_device, x, embedded);
+                hyper_embed(ids_device, x, embedded,
+                            visual_indices_device.data != nullptr ? &visual_indices_device
+                                                                  : nullptr,
+                            visual_embeddings.data != nullptr ? &visual_embeddings : nullptr);
             } else {
                 ops::embedding(ids_device, *embed_, x, s);
-            }
-            if (!local_scatter_indices.empty()) {
-                Tensor indices_device = roots.scatter_indices;
-                copy_i32(local_scatter_indices.data(), indices_device, s);
-                Tensor embeddings = vision_chunk.embeddings.slice(
-                    1, visual_begin, static_cast<std::int32_t>(local_scatter_indices.size()));
-                ops::scatter(embeddings, indices_device, x, s);
+                if (visual_indices_device.data != nullptr) {
+                    ops::scatter(visual_embeddings, visual_indices_device, x, s);
+                }
             }
             if constexpr (Tap::enabled) { tap.begin(x); }
             run_layers(x, Phase::Prefill, tap);

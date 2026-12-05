@@ -493,13 +493,13 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
         if (out.text.architecture == Architecture::Qwen4Moe &&
-            (options.vision || (options.speculative != SpeculativeBackend::None &&
-                                options.speculative != SpeculativeBackend::Mtp))) {
-            // Qwen4 Text generation and MTP self-speculation are implemented; its vision tower
-            // and masked drafts are not (docs/maintainer/qwen4-model.md, implementation status).
+            options.speculative != SpeculativeBackend::None &&
+            options.speculative != SpeculativeBackend::Mtp) {
+            // Qwen4 Text generation, the Qwen3.5 Vision tower and MTP self-speculation are
+            // implemented; masked drafts are not (docs/maintainer/qwen4-model.md).
             throw ArtifactError(
-                "Qwen4 supports Text generation with optional MTP speculation, without Vision "
-                "or masked drafts");
+                "Qwen4 supports Text generation and Vision with optional MTP speculation, "
+                "without masked drafts");
         }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
