@@ -71,11 +71,16 @@ void validate_pipeline(const Json& root, const Json& model) {
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
-    // TODO(qwen4): ignore_merges=true (Qwen4 tokenizer.json) emits a whole pre-token directly when
-    // it is a vocabulary entry; the encoder below always applies merges, which differs only for
-    // pre-tokens that exist in the vocabulary but are not reachable by merges. Token-id scoring is
-    // unaffected; text encoding is not yet verified against the reference tokenizer.
-    (void)model.value("ignore_merges", Json(false));
+    // ignore_merges is implemented by the encoder (Tokenizer reads it); it must be boolean or null.
+    if (model.contains("ignore_merges")) {
+        require(model["ignore_merges"].is_boolean() || model["ignore_merges"].is_null(),
+                "model.ignore_merges");
+    }
+}
+
+bool read_ignore_merges(const Json& model) {
+    return model.contains("ignore_merges") && model["ignore_merges"].is_boolean() &&
+           model["ignore_merges"].get<bool>();
 }
 
 struct VocabMetadata {
@@ -599,17 +604,39 @@ std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, i
     return ids;
 }
 
+// `whole_word_vocab` is non-null exactly when model.ignore_merges is true: a pre-token whose
+// byte-level form is itself a vocabulary entry is then emitted as that single token without merging.
 bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalized,
                                const BpeMergeTable& merge_rules,
-                               const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
+                               const std::array<int, 256>& byte_token_ids,
+                               const std::unordered_map<std::string, int>* whole_word_vocab,
+                               std::size_t max_tokens,
                                std::vector<std::size_t>* token_ends = nullptr,
                                std::vector<BpeWordEnd>* word_ends   = nullptr) {
     if (normalized.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
 
+    static const std::array<std::string, 256> byte_encoder = build_byte_level_encoder();
+    std::string mapped;
     for (std::size_t begin = 0; begin < normalized.size();) {
         const std::size_t end = qwen_word_end(normalized, begin);
         const std::string_view word(normalized.data() + begin, end - begin);
+        if (whole_word_vocab != nullptr) {
+            mapped.clear();
+            for (const char byte : word) { mapped += byte_encoder[static_cast<unsigned char>(byte)]; }
+            const auto whole = whole_word_vocab->find(mapped);
+            if (whole != whole_word_vocab->end()) {
+                ids.push_back(whole->second);
+                if (token_ends != nullptr) { token_ends->push_back(end); }
+                if (ids.size() == max_tokens) { return false; }
+                if (word_ends != nullptr) {
+                    word_ends->push_back(
+                        BpeWordEnd{.normalized_offset = end, .token_frontier = ids.size()});
+                }
+                begin = end;
+                continue;
+            }
+        }
         std::vector<BpeNode> nodes(word.size());
         for (std::size_t index = 0; index < word.size(); ++index) {
             const unsigned char byte = static_cast<unsigned char>(word[index]);
@@ -693,7 +720,9 @@ struct IndexedByteBoundary {
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           const BpeMergeTable& merge_rules,
-                          const std::array<int, 256>& byte_token_ids, std::size_t max_tokens) {
+                          const std::array<int, 256>& byte_token_ids,
+                          const std::unordered_map<std::string, int>* whole_word_vocab,
+                          std::size_t max_tokens) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -713,7 +742,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
     if (!append_normalized_bpe_ids(encoded.input_ids, normalized, merge_rules, byte_token_ids,
-                                   max_tokens, has_internal_boundary ? &token_ends : nullptr,
+                                   whole_word_vocab, max_tokens, has_internal_boundary ? &token_ends : nullptr,
                                    has_internal_boundary ? &word_ends : nullptr)) {
         return false;
     }
@@ -800,6 +829,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
     const Json& model = require_object_field(root, "model", tokenizer_label);
     validate_pipeline(root, model);
+    ignore_merges_ = read_ignore_merges(model);
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
     decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
@@ -882,7 +912,8 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
             append_ordinary_text(encoded, text.substr(begin, end - begin), begin,
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
-                                 bpe_merge_rules_, byte_token_ids_, options.max_tokens);
+                                 bpe_merge_rules_, byte_token_ids_,
+                                 ignore_merges_ ? &vocab_token_to_id_ : nullptr, options.max_tokens);
         boundary_cursor = request_end;
         return complete;
     };

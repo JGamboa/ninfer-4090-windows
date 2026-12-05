@@ -437,7 +437,8 @@ int test_declared_frontend_semantics() {
              {"/pre_tokenizer/pretokenizers/1/add_prefix_space", true},
              {"/decoder/type", "WordPiece"},
              {"/model/dropout", 0.1},
-             {"/model/ignore_merges", true}}) {
+             {"/model/ignore_merges", "yes"},
+             {"/model/ignore_merges", 1}}) {
         auto changed                                = tokenizer;
         changed[nlohmann::json::json_pointer(path)] = value;
         source.tokenizer_json                       = changed.dump();
@@ -447,6 +448,17 @@ int test_declared_frontend_semantics() {
                                            source.generation_config_json});
                   }),
                   "unsupported declared tokenizer algorithm was accepted");
+    }
+    // ignore_merges is a supported boolean; the fixture has no multi-byte vocab entries, so it
+    // must not change the encoding here (see test_ignore_merges for the semantic cases).
+    for (const bool flag : {true, false}) {
+        auto changed                    = tokenizer;
+        changed["model"]["ignore_merges"] = flag;
+        source.tokenizer_json           = changed.dump();
+        const fi::Tokenizer flagged({source.tokenizer_json, source.tokenizer_config_json,
+                                     source.generation_config_json});
+        failures += check(flagged.encode("ABC e\xcc\x81") == supported.encode("ABC e\xcc\x81"),
+                          "boolean ignore_merges was rejected or changed a merge-free encoding");
     }
     source.tokenizer_json = tokenizer.dump();
     for (auto member : {&FrontendResources::preprocessor_config_json,
@@ -529,6 +541,48 @@ int test_bpe_merge_order() {
                      tokenizer.encode("aaaa") == std::vector<int>({1, 1}) &&
                      tokenizer.encode("abc") == std::vector<int>{6},
                  "priority BPE changed rank or leftmost merge semantics");
+}
+
+// Pre-token "abc" is a vocabulary entry that no merge produces. HF ignore_merges=true emits it as
+// one token; with the flag false (or absent) the byte symbols are merged only through the rules.
+int test_ignore_merges() {
+    const auto make = [](const nlohmann::json& flag) {
+        nlohmann::json model = {
+            {"type", "BPE"},
+            {"vocab", {{"a", 0}, {"b", 1}, {"c", 2}, {"abc", 3}, {"ab", 4}, {"d", 5}}},
+            {"merges", nlohmann::json::array({nlohmann::json::array({"a", "b"})})}};
+        if (!flag.is_null()) { model["ignore_merges"] = flag; }
+        const std::string tokenizer_json =
+            nlohmann::json{{"model", model}, {"added_tokens", nlohmann::json::array()}}.dump();
+        const std::string tokenizer_config_json =
+            nlohmann::json{{"added_tokens_decoder", nlohmann::json::object()}}.dump();
+        return fi::Tokenizer({.tokenizer_json         = tokenizer_json,
+                              .tokenizer_config_json  = tokenizer_config_json,
+                              .generation_config_json = R"({"eos_token_id":0})"});
+    };
+    const fi::Tokenizer on  = make(true);
+    const fi::Tokenizer off = make(false);
+    const fi::Tokenizer absent = make(nlohmann::json());
+    int failures = check(on.encode("abc") == std::vector<int>{3} &&
+                             off.encode("abc") == std::vector<int>({4, 2}) &&
+                             absent.encode("abc") == off.encode("abc"),
+                         "ignore_merges did not emit a whole vocabulary pre-token");
+    // A pre-token that is not itself a vocabulary entry still goes through merges.
+    failures += check(on.encode("abd") == std::vector<int>({4, 5}) &&
+                          on.encode("abcd") == std::vector<int>({4, 2, 5}),
+                      "ignore_merges changed pre-tokens that are not vocabulary entries");
+    constexpr std::array<std::size_t, 3> boundaries{1, 3, 0};
+    const fi::BoundaryEncodedText encoded = on.encode_with_boundaries("abc", boundaries);
+    failures += check(encoded.input_ids == std::vector<int>{3} &&
+                          !encoded.boundaries[0].exact_frontier &&
+                          encoded.boundaries[0].stable_frontier == 0 &&
+                          encoded.boundaries[1].exact_frontier == 1 &&
+                          encoded.boundaries[1].stable_frontier == 1 &&
+                          encoded.boundaries[2].exact_frontier == 0,
+                      "ignore_merges broke token/word boundary bookkeeping");
+    const fi::BoundaryEncodedText capped = on.encode_with_boundaries("abc", {}, {.max_tokens = 1});
+    failures += check(capped.input_ids == std::vector<int>{3}, "ignore_merges broke max_tokens");
+    return failures;
 }
 
 int test_boundary_aware_tokenization() {
@@ -2521,6 +2575,7 @@ int main() {
     failures += test_declared_frontend_semantics();
     failures += test_tokenizer_config_merge();
     failures += test_bpe_merge_order();
+    failures += test_ignore_merges();
     failures += test_boundary_aware_tokenization();
     failures += test_rendered_special_tokens();
     failures += test_repeated_special_tokens_scan_linearly();
