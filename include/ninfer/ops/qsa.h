@@ -42,8 +42,11 @@ void qsa_index_append(const Tensor& keys, const Tensor& positions, const Tensor&
 /// Also records each column's RoPE position (rope_positions I32 [W*B] or [W*B,3]) into
 /// `position_pages` (I32 [4,64,1,pages]: three axes and a zero pad, sharing the block tables), so
 /// qsa_select can rotate pooled blocks with their first token's multimodal position.
-void qsa_index_append(const Tensor& keys, const Tensor& positions, const Tensor& rows,
-                      const Tensor& index_pages, const Tensor& block_tables,
+/// `valid_columns` is contiguous device I32 [B] or an empty Tensor (all W columns live): column c
+/// of sequence b is written only when c < valid_columns[b], so a speculative verify window whose
+/// tail columns repeat a live position leaves that slot to its live column.
+void qsa_index_append(const Tensor& keys, const Tensor& positions, const Tensor& valid_columns,
+                      const Tensor& rows, const Tensor& index_pages, const Tensor& block_tables,
                       const Tensor& rope_positions, const Tensor& position_pages,
                       cudaStream_t stream);
 

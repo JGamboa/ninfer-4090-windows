@@ -228,7 +228,7 @@ int select_case(const std::string& label, int width, const std::vector<int>& las
                     for (int i = 0; i < n; ++i) axes[a * n + i] = int(rope[s][start + i][a]);
                 auto da = to_device_i32(axes);
                 Tensor ta(da.p, DType::I32, {n, 3});
-                ops::qsa_index_append(tk, tp, tr, tpages, ttable, ta, tpositions, nullptr);
+                ops::qsa_index_append(tk, tp, Tensor{}, tr, tpages, ttable, ta, tpositions, nullptr);
             } else {
                 ops::qsa_index_append(tk, tp, tr, tpages, ttable, nullptr);
             }
@@ -720,6 +720,45 @@ void bench_case(int visible, int width, int iters, std::mt19937& rng) {
               << " us\n";
 }
 
+// Verify windows whose tail columns repeat a live position must leave that slot to its live
+// column: exact comparison of every written slot against the live keys, untouched slots stay 0.
+int append_valid_columns_case(std::mt19937& rng) {
+    const int seqs = 3, width = 5, logical = 2;
+    const std::vector<int> valid{2, 5, 1}, base{20, 60, 7};
+    Cache cache = make_cache(seqs, logical, rng);
+    std::uniform_real_distribution<float> u(-2, 2);
+    std::vector<float> keys(std::size_t(kDi) * width * seqs);
+    for (auto& v : keys) v = bfr(u(rng));
+    std::vector<int> positions(width * seqs), rows(seqs);
+    std::iota(rows.begin(), rows.end(), 0);
+    for (int s = 0; s < seqs; ++s)
+        for (int w = 0; w < width; ++w)
+            positions[s * width + w] = base[s] + std::min(w, valid[s] - 1);
+    GuardedDeviceBuffer dindex(std::size_t(cache.pages) * kPage * kDi * 2);
+    dindex.fill(0);
+    auto dtable = to_device_i32(cache.table);
+    auto dk = to_device(bits(keys));
+    auto dp = to_device_i32(positions), dr = to_device_i32(rows), dv = to_device_i32(valid);
+    Tensor tindex(dindex.data(), DType::BF16, {kDi, kPage, 1, cache.pages});
+    Tensor ttable(dtable.p, DType::I32, {logical, seqs});
+    ops::qsa_index_append(Tensor(dk.p, DType::BF16, {kDi, width, seqs}),
+                          Tensor(dp.p, DType::I32, {width, seqs}),
+                          Tensor(dv.p, DType::I32, {seqs}), Tensor(dr.p, DType::I32, {seqs}),
+                          tindex, ttable, Tensor{}, Tensor{}, nullptr);
+    std::vector<std::uint16_t> out(std::size_t(cache.pages) * kPage * kDi);
+    cuda_check(cudaMemcpy(out.data(), dindex.data(), out.size() * 2, cudaMemcpyDeviceToHost),
+               "copy index pages");
+    const auto expected = bits(keys);
+    std::vector<std::uint16_t> want(out.size(), 0);
+    for (int s = 0; s < seqs; ++s)
+        for (int w = 0; w < valid[s]; ++w)
+            std::copy_n(expected.begin() + (std::size_t(s) * width + w) * kDi, kDi,
+                        want.begin() + std::size_t(cache.slot(s, positions[s * width + w])) * kDi);
+    const bool ok = out == want;
+    std::cout << (ok ? "OK" : "FAIL") << " qsa_index_append valid_columns" << std::endl;
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -735,6 +774,7 @@ int main(int argc, char** argv) {
     }
     int failures = prepare_query_case(rng);
     failures += prepare_query_mrope_case(rng);
+    failures += append_valid_columns_case(rng);
     // Prefill chunk crossing the dense-equivalent boundary (positions 1950..2149).
     failures += select_case("qsa_select prefill", 200, {2149}, rng);
     // Decode rows: dense, exactly at the boundary (2051 visible), first sparse (2052), long.

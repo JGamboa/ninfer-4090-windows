@@ -73,11 +73,12 @@ void qsa_prepare_query(const Tensor& q, const Tensor& weight, const Tensor& posi
 
 void qsa_index_append(const Tensor& keys, const Tensor& positions, const Tensor& rows,
                       const Tensor& index_pages, const Tensor& block_tables, cudaStream_t stream) {
-    qsa_index_append(keys, positions, rows, index_pages, block_tables, Tensor{}, Tensor{}, stream);
+    qsa_index_append(keys, positions, Tensor{}, rows, index_pages, block_tables, Tensor{}, Tensor{},
+                     stream);
 }
 
-void qsa_index_append(const Tensor& keys, const Tensor& positions, const Tensor& rows,
-                      const Tensor& index_pages, const Tensor& block_tables,
+void qsa_index_append(const Tensor& keys, const Tensor& positions, const Tensor& valid_columns,
+                      const Tensor& rows, const Tensor& index_pages, const Tensor& block_tables,
                       const Tensor& rope_positions, const Tensor& position_pages,
                       cudaStream_t stream) {
     constexpr const char* op = "qsa_index_append";
@@ -88,6 +89,7 @@ void qsa_index_append(const Tensor& keys, const Tensor& positions, const Tensor&
     require(keys, DType::BF16, {di, width, seqs}, op, "keys");
     require(positions, DType::I32, {width, seqs}, op, "positions");
     require(rows, DType::I32, {seqs}, op, "rows");
+    if (valid_columns.data != nullptr) { require(valid_columns, DType::I32, {seqs}, op, "valid_columns"); }
     require_index_cache(index_pages, block_tables, di, op);
     if (position_pages.data != nullptr) {
         require_position_pages(position_pages, index_pages, op);
@@ -98,7 +100,7 @@ void qsa_index_append(const Tensor& keys, const Tensor& positions, const Tensor&
             throw std::invalid_argument("qsa_index_append: rope positions must be I32 [W*B] or [W*B,3]");
         }
     }
-    detail::qsa_index_append_launch(keys, positions, rows, index_pages, block_tables,
+    detail::qsa_index_append_launch(keys, positions, valid_columns, rows, index_pages, block_tables,
                                     rope_positions, position_pages, stream);
 }
 

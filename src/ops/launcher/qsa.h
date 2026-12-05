@@ -17,7 +17,8 @@ namespace ninfer::ops::detail {
 void qsa_prepare_query_launch(const Tensor& q, const Tensor& weight, const Tensor& positions,
                               std::int32_t rotary_dim, float theta, float eps, Tensor& out,
                               cudaStream_t stream);
-void qsa_index_append_launch(const Tensor& keys, const Tensor& positions, const Tensor& rows,
+void qsa_index_append_launch(const Tensor& keys, const Tensor& positions,
+                             const Tensor& valid_columns, const Tensor& rows,
                              const Tensor& index_pages, const Tensor& block_tables,
                              const Tensor& rope_positions, const Tensor& position_pages,
                              cudaStream_t stream);

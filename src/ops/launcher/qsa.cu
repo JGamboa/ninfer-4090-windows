@@ -116,6 +116,7 @@ __device__ __forceinline__ std::int64_t index_slot(const std::int32_t* block_tab
 
 __global__ void index_append_kernel(const __nv_bfloat16* __restrict__ keys,
                                     const std::int32_t* __restrict__ positions,
+                                    const std::int32_t* __restrict__ valid_columns,
                                     const std::int32_t* __restrict__ rows,
                                     const std::int32_t* __restrict__ block_tables,
                                     int logical_pages, int di, int width,
@@ -123,7 +124,9 @@ __global__ void index_append_kernel(const __nv_bfloat16* __restrict__ keys,
                                     const std::int32_t* __restrict__ rope, int axes, int tokens,
                                     std::int32_t* __restrict__ position_pages) {
     const int column = blockIdx.x;
-    const int row    = rows[column / width];
+    const int sequence = column / width;
+    if (valid_columns != nullptr && column % width >= valid_columns[sequence]) { return; }
+    const int row = rows[sequence];
     const std::int64_t slot =
         index_slot(block_tables, logical_pages, row, positions[column]);
     for (int d = threadIdx.x; d < di; d += blockDim.x) {
@@ -579,7 +582,8 @@ void qsa_prepare_query_launch(const Tensor& q, const Tensor& weight, const Tenso
     CUDA_CHECK(cudaGetLastError());
 }
 
-void qsa_index_append_launch(const Tensor& keys, const Tensor& positions, const Tensor& rows,
+void qsa_index_append_launch(const Tensor& keys, const Tensor& positions,
+                             const Tensor& valid_columns, const Tensor& rows,
                              const Tensor& index_pages, const Tensor& block_tables,
                              const Tensor& rope_positions, const Tensor& position_pages,
                              cudaStream_t stream) {
@@ -589,6 +593,7 @@ void qsa_index_append_launch(const Tensor& keys, const Tensor& positions, const 
     index_append_kernel<<<tokens, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(keys.data),
         static_cast<const std::int32_t*>(positions.data),
+        static_cast<const std::int32_t*>(valid_columns.data),
         static_cast<const std::int32_t*>(rows.data),
         static_cast<const std::int32_t*>(block_tables.data), block_tables.ne[0], di, width,
         static_cast<__nv_bfloat16*>(index_pages.data),
