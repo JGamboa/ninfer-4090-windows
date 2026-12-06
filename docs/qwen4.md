@@ -1,0 +1,120 @@
+# Qwen4-35B-A3B on the RTX 4090
+
+User guide for the `qwen4_moe` model: how to get it, run it, choose flags, and what it measured.
+Architecture, memory budget and every measurement table are in the
+[maintainer reference](maintainer/qwen4-model.md); the exact option spelling is in
+[CLI](cli.md), [HTTP serving](serving.md) and the executables' `--help`.
+
+## Artifact
+
+[jgamboa/Qwen4-35B-A3B-NInfer-4090](https://huggingface.co/jgamboa/Qwen4-35B-A3B-NInfer-4090):
+`qwen4_35b_a3b.ninfer` plus `qwen4_35b_a3b.ninfer.part-0001`. Keep both files in the same folder
+(the first refers to the second by name). The file holds text, the vision tower, the official MTP
+layer and an indexed proposal head; the vision tower loads only with `--vision`, the MTP layer and
+head only with `--spec mtp`.
+
+Converted by this project from the official BF16 checkpoint
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0) with the `qwen4_35b_a3b`
+recipe; the 40 GiB download is two files:
+
+```powershell
+hf download jgamboa/Qwen4-35B-A3B-NInfer-4090 --local-dir E:\models\qwen4
+```
+
+Memory needs:
+
+| Resource | Amount |
+|---|---|
+| GPU | about 20.6 GiB of weights with MTP (24 GB card) |
+| Host RAM | about 21 GiB free for the per-layer n-gram embedding table, mapped read-only from the file |
+| Host RAM with `--kv-host` | plus about 12.6 KiB per context token (12 GiB at 1M tokens) |
+
+The n-gram table is read from the file mapping as text is processed. The first pass over new text
+reads from disk (a prefetch hides most of it); a fast NVMe drive or enough free RAM to keep the file
+cached avoids the slowdown.
+
+## Quick start
+
+```powershell
+.\build\apps\ninfer.exe qwen4_35b_a3b.ninfer --prompt "Explain CUDA graphs." `
+  --kv-dtype fp8 --max-context 32768 `
+  --spec mtp --draft-tokens 2 --lm-head-draft
+```
+
+Image input: add `--vision` and pass `--messages chat.json` (see [CLI](cli.md)). Contexts above
+2,051 tokens need `--kv-dtype fp8` or `bf16`: the query-sparse attention accepts no other KV format.
+
+## Choosing flags
+
+| Goal | Flags |
+|---|---|
+| Plain decode | `--kv-dtype fp8` |
+| Chat | `--spec mtp --draft-tokens 2 --lm-head-draft` |
+| Code edits and long documents | the chat flags plus `--ngram chain --ngram-max 15` |
+| Context above ~106K tokens | `--kv-host` (see below) |
+| Faster prefill | `--prefill-chunk 2048` (device KV, up to 93K context) or `4096` (with `--kv-host`) |
+
+`--draft-tokens 3` is slower than 2, with or without the n-gram chain. `--ngram chain` leaves chat
+unchanged and costs about 150 MiB of runtime memory, so with device KV the largest context that
+starts drops from 106,752 to 96,768 tokens.
+
+### KV in host RAM (`--kv-host`)
+
+Without it, the KV cache lives on the GPU and the largest `--max-context` that starts is **106,496
+tokens** (MTP 2, `--kv-capacity auto`). `--kv-host` keeps the K/V and raw index-key planes of the
+ten query-sparse attention layers in pinned host memory that the kernels read over PCIe. Pooled
+keys, GDN state and weights stay on the GPU. Results are bit-identical to the device path.
+
+Enable it with `--kv-host --kv-dtype fp8` on `ninfer` or `ninfer-serve` and raise `--max-context`;
+automatic capacity growth is not offered. Two tuning options exist, and the defaults are usually
+right: `--kv-host-cache-blocks` (device block cache per layer for decode, default 8192) and
+`--kv-host-stage-blocks` (device staging for prefill, default 131072, 512 MiB, clamped to what the
+context can hold).
+
+The limit becomes device memory (pooled keys, staging, workspace), not RAM. Largest
+`--max-context` that starts with MTP 2 + `--lm-head-draft`:
+
+| `--prefill-chunk` | Device KV | `--kv-host` |
+|---:|---:|---:|
+| 1024 (default) | 106,752 | 331,776 |
+| 2048 | 93,440 | 241,664 |
+| 4096 | 71,680 | 139,264 |
+
+Needle prompts were answered correctly up to 989,639 tokens (253K to 709K at 118 to 80 tok/s decode;
+the million-token prefill took 83 minutes, so that is a demonstration, not a workflow).
+
+## Measurements
+
+One RTX 4090 at stock clocks, PCIe 4.0 x16, Windows 11, CUDA 13.4, KV fp8, greedy, thinking off.
+Own prompts, not the standard benchmark protocol of the other models: indicative figures.
+
+| Measurement | Result |
+|---|---:|
+| Decode, no speculation (short chat / 8K context) | 172 / 160 tok/s |
+| Decode at 65K / 98K context, device KV | 150 / 147 tok/s |
+| Decode at 65K / 98K context, `--kv-host` | 146 / 140 tok/s |
+| MTP 2 + `--lm-head-draft`, chat / code edit after 8K | 285 / 340 tok/s |
+| MTP 2 + n-gram chain, code edit 8K / 35K / 70K (`--kv-host`) | 508 / 493 / 454 tok/s |
+| Prefill, 10K prompt, chunk 1024 / 2048 / 4096, device KV | 8.9k / 10.5k / 10.9k tok/s |
+| Prefill at 65K-70K, `--kv-host`, chunk 1024 / 4096 | 6.5k / 8.6k tok/s |
+| Perplexity, quick corpus (261,217 tokens, 4096 context, KV fp8) | 5.3385 |
+
+No standard accuracy benchmark was run on this quantization; a 45-task suite through `ninfer-serve`
+scored 44/45 on an earlier build. Video input was not tested. MTP above 65K with `--kv-host`,
+perplexity with `--kv-host` and the n-gram chain with more than one lane were not measured.
+
+## Launchers
+
+[`scripts/qwen4-serve.bat`](../scripts/qwen4-serve.bat) starts `ninfer-serve` (OpenAI and Anthropic
+APIs on `http://localhost:8080/v1`) with MTP 2 and the n-gram chain at a 90K context on the GPU;
+[`scripts/qwen4-serve-host-kv.bat`](../scripts/qwen4-serve-host-kv.bat) uses `--kv-host` with a 200K
+context and `--prefill-chunk 2048`. Set `MODEL` to the artifact path; both resolve the binaries from
+this checkout's `build\` folder.
+
+## Limits
+
+- One lane is the measured configuration; concurrency above one is untested for Qwen4.
+- A larger prefill chunk is numerically equivalent to 1024, not bit-identical (a near-tied token can
+  change after the first few dozen tokens).
+- The file runs only on this fork; it does not load in llama.cpp, vLLM, Transformers or other NInfer
+  builds.
