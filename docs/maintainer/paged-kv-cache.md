@@ -342,6 +342,43 @@ Startup physical bytes 由各 plane slab 的完整 span 与 alignment 得到。�
 metadata 和 bounded tail slack。Prefix hit granularity不参与 page-size 选择。改变 page size、grouping
 或 closed plane order 都是架构变更。
 
+### 4.6 Host-resident Main KV（Qwen4，`--kv-host`）
+
+Qwen4 的 QSA 每步只读 \(\le 2048\) 个被选 token，所以 K/V 不必常驻 Device。`EngineOptions::kv_host`
+把 Main pool 的 K、V、scale planes 和 raw index-key plane 放进一块 pinned、mapped 的 host 内存
+（`MappedHostBuffer`，`cudaHostAlloc(Mapped|Portable)`；kernel 通过 `cudaHostGetDevicePointer` 得到的
+Device 指针直接读）。**Pooled-key plane、MTP pool、GDN state 与权重仍在 Device**：selection 只读
+pooled keys，因此完全不触碰 host。
+
+- **所有权与 layout。** `DeviceKVPagePoolSpec::host_resident_planes` 标记 plane；`plan_device_kv_page_pool`
+  把它们排进第二个 `LayoutBuilder`（host slab），其余仍在 Device slab。Plane order、page group、
+  block table、frontier、lifetime 与 Device-resident 完全一致，只是 plane 基址在 host 上；page
+  内的 slot 公式不变。`ProgramImpl` 先分配 host backing，再构造 `DecoderState`；host planes 不计入
+  Device persistent layout，所以 capacity curve 只含 Device 部分。`kv_host` 要求 Qwen4 QSA 模型、
+  fp8 KV 和 Generation purpose；`--kv-capacity auto` 不提供超出 `max_context` 单序列的增长
+  （容量由 host 内存而非空闲 Device 内存决定）。所有 plane 的 page 间拷贝使用 `cudaMemcpyDefault`。
+- **Device block cache。** 每个 attention layer 有一个 4-token block 的 cache（`QsaHotCacheLayer`，
+  默认 8192 slots，`--kv-host-cache-blocks`）：K、V（FP8）、两个 scale plane，加三张表
+  `slot_of[physical block]`、`block_of[slot]`、`stamp[slot]`。physical block id =
+  `page * 16 + (pos % 64) / 4`，它在 page group 内唯一，与 logical position 无关。block 的字节与 host
+  planes 完全相同，所以经 cache 的 attention 与 paged 路径逐位一致。
+- **一步的顺序**（`TextContext::hyper_attention`，MTP draft layer 不用 cache）：
+  1. `qsa_hot_invalidate`：K/V append 之前丢弃将被覆盖位置所在的 block。
+  2. K/V append 与 `qsa_index_append`（写 host planes / Device pooled plane）。
+  3. `qsa_select`（Device）。
+  4. `qsa_hot_resolve`：`hot_mark_kernel` 对被选 block 做 hit/miss 判定（miss 经 step marker 去重并列出），
+     `hot_fetch_kernel` 为每个 miss 以 CAS 抢占 ring（hand）上的 slot 并从 host planes 零拷贝复制 4 个
+     token 的 K/V/scale。本步已被使用（hit 或已抢占）的 slot 受 `stamp` 保护；没有空闲 slot 的 miss 不进
+     cache，attention 直接读 host planes（`dropped` 计数）。
+  5. `qsa_sparse_attention`：token slot 带 `kHotSlotBit` 时读 cache，否则读 host planes。
+  全部 kernel 静态 shape，计数器和 miss list 驻留 Device（最后一个 CTA 复位），可被 CUDA Graph 捕获。
+- **一致性。** 唯一的写入路径是 K/V append，它之前总有 `qsa_hot_invalidate`。绕过 Op 的写入者
+  （`zero_pages`、`copy_page`、`copy_from_host`）通过 `PagedKVCache::set_external_write_hook`
+  清空整个 cache（`Qwen4State::flush_hot_cache`）。Context checkpoint、host replica 与 prefix reuse
+  传输的是 host planes，因此不需要额外账目。
+- **统计。** `MemorySummary::kv_host_{selected,hit,fetched,dropped}_blocks` 自启动累计；CLI summary
+  打印命中率。
+
 ---
 
 ## 5. Logical page 与 replicas

@@ -165,6 +165,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         qwen4_runtime->qsa.pooled_pages  = qwen4_state->pooled_index_pages();
         qwen4_runtime->qsa.hot_layers    = qwen4_state->hot_layers();
         qwen4_runtime->qsa.hot_scratch   = qwen4_state->hot_scratch();
+        qwen4_runtime->qsa.hot_has_stage = qwen4_state->has_hot_stage();
         qwen4_runtime->mtp_index_pages   = qwen4_state->mtp_index_pages();
         qwen4_runtime->mtp_pooled_pages  = qwen4_state->mtp_pooled_index_pages();
         qwen4_runtime->stream_ones       = qwen4_state->stream_ones();

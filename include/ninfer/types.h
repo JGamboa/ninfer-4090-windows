@@ -218,6 +218,10 @@ struct EngineOptions {
     // Host-resident KV: 4-token blocks per attention layer of the Device block cache that serves
     // repeated selections without PCIe reads (0 disables it; each block costs 1040 B per layer).
     std::uint32_t kv_host_cache_blocks = 8192;
+    // Host-resident KV: slots of the one Device staging cache that wide calls (prefill chunks) fill
+    // from empty for each layer, so a chunk's union of selected blocks is read over PCIe once
+    // instead of once per column (0 disables it; needs kv_host_cache_blocks != 0).
+    std::uint32_t kv_host_stage_blocks = 32768;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;

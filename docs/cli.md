@@ -226,6 +226,8 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
 | `--kv-dtype bf16\|int8\|fp8\|nvfp4\|k8v4\|rk8v4\|rk4v4\|rk4v4-e8\|rk2v4-e8` | KV-cache storage; rotated and E8-lattice modes trade key/value precision for capacity; `nvfp4` and `k8v4` are upstream sm_120a modes, not available on the RTX 4090 | `bf16` |
+| `--kv-host` | Qwen4 only (query-sparse attention, `--kv-dtype fp8`): keep the K/V and raw index-key planes in pinned host memory that the kernels read over PCIe, so `--max-context` is bounded by host RAM (about 12.6 KiB per token) instead of GPU memory; automatic capacity growth is not offered. Decode and prefill stay exact; see [Qwen4](maintainer/qwen4-model.md), "Host-resident KV" | off |
+| `--kv-host-cache-blocks N` | with `--kv-host`: 4-token K/V blocks per attention layer in the Device block cache that serves repeated selections without PCIe reads (4 KiB per block and layer; `0` disables it, otherwise at least 64) | `8192` |
 | `--spec mtp\|dflash\|dflash2` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` | unset |
 | `--lm-head-draft` | optimized proposal head | off |

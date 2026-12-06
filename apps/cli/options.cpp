@@ -88,7 +88,7 @@ std::string usage_text(const char* argv0) {
            " <model.ninfer> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
-           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N]]\n"
+           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N] [--kv-host-stage-blocks N]]\n"
            "       [--spec mtp|dflash|dflash2 --draft-tokens N]\n"
            "       [--lm-head-draft]\n"
            "       [--ngram chain [--ngram-max V] [--ngram-n N] [--ngram-min N]\n"
@@ -113,7 +113,8 @@ std::string usage_text(const char* argv0) {
            "--kv-host keeps the K/V planes of a query-sparse-attention model (Qwen4, fp8 KV) in "
            "pinned host memory read by the kernels over PCIe, so --max-context is bounded by RAM; "
            "--kv-host-cache-blocks sets the Device block cache per attention layer (4-token "
-           "blocks, default 8192, 0 disables it).\n"
+           "blocks, default 8192, 0 disables it); --kv-host-stage-blocks sizes the Device staging "
+           "cache that prefill chunks fill per layer (default 32768, 0 disables it).\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom.\n"
@@ -159,6 +160,8 @@ Options parse_options(int argc, char** argv) {
             options.kv_cache = parse_kv_cache(value(arg));
         } else if (arg == "--kv-host") {
             options.kv_host = true;
+        } else if (arg == "--kv-host-stage-blocks") {
+            options.kv_host_stage_blocks = parse_u32(value(arg), "kv-host-stage-blocks");
         } else if (arg == "--kv-host-cache-blocks") {
             options.kv_host_cache_blocks = parse_u32(value(arg), "kv-host-cache-blocks");
         } else if (arg == "--spec") {

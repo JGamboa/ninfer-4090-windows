@@ -841,6 +841,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8\|fp8\|nvfp4\|k8v4\|rk8v4\|rk4v4\|rk4v4-e8\|rk2v4-e8` | KV-cache storage; rotated and E8-lattice modes trade key/value precision for capacity; `nvfp4` and `k8v4` are upstream sm_120a modes, not available on the RTX 4090 | `bf16` |
+| `--kv-host` | Qwen4 only (`--kv-dtype fp8`): K/V and raw index-key planes in pinned host memory read over PCIe, so `--max-context` is bounded by host RAM; same semantics as the CLI option in [cli.md](cli.md) | off |
+| `--kv-host-cache-blocks N` | with `--kv-host`: Device block cache size per attention layer in 4-token blocks (`0` disables it, otherwise at least 64) | `8192` |
 | `--spec mtp\|dflash\|dflash2` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` | unset |
 | `--lm-head-draft` | optimized proposal head | off |

@@ -64,6 +64,9 @@ inline constexpr std::uint32_t kPleRowBytes = 2048;
 // Device block cache of a host-resident Main KV (ops::QsaHotCacheLayer); slots == 0 means none.
 struct Qwen4HotCacheSpec {
     std::uint32_t slots         = 0; // 4-token blocks per attention layer
+    // Slots of the one prefill staging cache shared by all layers (0 = none): wide calls (prefill
+    // chunks) fill it from empty for each layer instead of using the per-layer caches.
+    std::uint32_t stage_slots   = 0;
     std::uint32_t layers        = 0;
     std::int32_t kv_heads       = 0;
     std::uint32_t physical_pages = 0; // Main pool page groups
@@ -77,6 +80,7 @@ struct Qwen4HotCacheLayerLayout {
 struct Qwen4StateLayout {
     TensorRegion stream_ones; // FP32 [S, ones_columns]
     std::vector<Qwen4HotCacheLayerLayout> hot_layers;
+    bool hot_stage = false; // the last entry of hot_layers is the shared staging cache
     TensorRegion hot_marker, hot_misses, hot_control;
     // Speculative verify: BF16 [S*H, record_columns] per PLE layer (absent without PLE or
     // speculation); a round of W columns over B lanes uses the first W*B columns.
@@ -129,9 +133,11 @@ public:
     [[nodiscard]] const Tensor& stream_ones() const noexcept { return stream_ones_; }
     // Host-resident Main KV: per attention layer in compact order the Device block cache, and the
     // state they share. Empty / null without a hot cache.
+    // Per-layer caches followed, when `has_hot_stage()`, by the shared prefill staging cache.
     [[nodiscard]] const std::vector<ops::QsaHotCacheLayer>& hot_layers() const noexcept {
         return hot_layers_;
     }
+    [[nodiscard]] bool has_hot_stage() const noexcept { return hot_stage_; }
     [[nodiscard]] const ops::QsaHotCacheScratch* hot_scratch() const noexcept {
         return hot_layers_.empty() ? nullptr : &hot_scratch_;
     }
@@ -154,6 +160,7 @@ private:
     Tensor stream_ones_;
     std::vector<ops::QsaHotCacheLayer> hot_layers_;
     ops::QsaHotCacheScratch hot_scratch_;
+    bool hot_stage_ = false;
     std::optional<PinnedHostBuffer> ple_staging_;
     std::uint8_t* ple_staging_pointer_ = nullptr;
     std::size_t ple_staging_bytes_     = 0;

@@ -319,6 +319,7 @@ int main(int argc, char** argv) {
         engine_options.kv_cache           = cli.kv_cache;
         engine_options.kv_host            = cli.kv_host;
         engine_options.kv_host_cache_blocks = cli.kv_host_cache_blocks;
+        engine_options.kv_host_stage_blocks = cli.kv_host_stage_blocks;
         engine_options.speculative        = cli.speculative;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_max_tokens  = cli.vision_max_tokens;

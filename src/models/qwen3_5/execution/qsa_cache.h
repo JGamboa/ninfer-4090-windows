@@ -32,9 +32,15 @@ struct QsaCacheView {
     // and the state they share (empty / null when the Main KV is Device-resident).
     std::span<const ops::QsaHotCacheLayer> hot_layers;
     const ops::QsaHotCacheScratch* hot_scratch = nullptr;
+    bool hot_has_stage                          = false; // hot_layers ends with the staging cache
 
     [[nodiscard]] const ops::QsaHotCacheLayer* hot_layer(std::uint32_t compact) const {
-        return compact < hot_layers.size() ? &hot_layers[compact] : nullptr;
+        const std::size_t layers = hot_layers.size() - (hot_has_stage ? 1U : 0U);
+        return compact < layers ? &hot_layers[compact] : nullptr;
+    }
+    // Shared prefill staging cache, or null.
+    [[nodiscard]] const ops::QsaHotCacheLayer* hot_stage() const {
+        return hot_has_stage ? &hot_layers.back() : nullptr;
     }
 
     [[nodiscard]] const Tensor& pooled_layer(std::uint32_t compact) const {

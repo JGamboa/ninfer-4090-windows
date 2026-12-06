@@ -284,6 +284,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             const std::uint64_t per_column = config.qsa->budget / config.qsa->compress_ratio + 1U;
             hot.slots = static_cast<std::uint32_t>(
                 std::min<std::uint64_t>(plan.kv_host_cache_blocks, pool_blocks));
+            hot.stage_slots = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(plan.kv_host_stage_blocks, pool_blocks));
             hot.layers         = config.full_attention_layers;
             hot.kv_heads       = dimension(config.attention->num_key_value_heads);
             hot.physical_pages = physical_pages;
@@ -903,6 +905,9 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         if (options.kv_host_cache_blocks != 0 && options.kv_host_cache_blocks < 64) {
             throw std::invalid_argument("kv_host_cache_blocks must be 0 or at least 64");
         }
+        if (options.kv_host_stage_blocks != 0 && options.kv_host_stage_blocks < 64) {
+            throw std::invalid_argument("kv_host_stage_blocks must be 0 or at least 64");
+        }
     }
     if (const auto& text = parameters.model.config().text; text.qsa) {
         // Contexts beyond the dense-equivalent extent run query-sparse attention, which reads the
@@ -1039,6 +1044,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_storage          = inputs.kv_storage;
     impl->kv_host             = inputs.kv_host;
     impl->kv_host_cache_blocks = inputs.kv_host_cache_blocks;
+    impl->kv_host_stage_blocks = inputs.kv_host_stage_blocks;
     impl->persistent          = persistent_layout(*impl);
     impl->workspace           = build_workspace_plan(*impl);
     if (impl->use_cuda_graph) {
@@ -1158,6 +1164,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .context_cache       = options.context_cache,
         .kv_host             = options.kv_host,
         .kv_host_cache_blocks = options.kv_host_cache_blocks,
+        .kv_host_stage_blocks = options.kv_host_stage_blocks,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);

@@ -58,6 +58,7 @@ struct ServeOptions {
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_host                           = false;
     std::uint32_t kv_host_cache_blocks     = 8192;
+    std::uint32_t kv_host_stage_blocks     = 32768;
     SpeculativeOptions speculative;
     ContextCacheOptions context_cache;
     bool enable_vision              = false;

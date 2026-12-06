@@ -33,6 +33,10 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
+// Calls with more columns than this (prefill chunks) use the shared staging cache of a host-resident
+// Main KV; decode and verify rounds (at most 8 sequences x 6 columns) use the per-layer caches.
+constexpr int kHotStageMinColumns = 64;
+
 ops::QsaGeometry qsa_geometry(const TextConfig& config) {
     const auto& qsa = *config.qsa;
     return {.compress_ratio = static_cast<std::int32_t>(qsa.compress_ratio),
@@ -270,6 +274,15 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
                         geometry,
                         static_cast<std::int32_t>(active_causal_attention_envelope_->max_visible_keys),
                         work_, selected, counts, s);
+        // Wide calls (prefill chunks) select most of the context across their columns, far more
+        // blocks than a per-layer cache holds: they fill the one staging cache from empty for this
+        // layer, so the union is read over PCIe once. Narrow calls (decode, verify) keep using the
+        // layer's persistent cache.
+        const ops::QsaHotCacheLayer* stage = hot != nullptr ? qwen4_->qsa.hot_stage() : nullptr;
+        if (stage != nullptr && T > kHotStageMinColumns) {
+            ops::qsa_hot_flush(*stage, s);
+            hot = stage;
+        }
         if (hot != nullptr) {
             // Make the selected blocks resident (misses are read from the host planes here, hits
             // cost nothing); attention then reads every resident block from the Device cache.

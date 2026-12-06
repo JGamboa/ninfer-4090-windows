@@ -81,12 +81,17 @@ Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& conf
             hot_cache.physical_pages == 0 || hot_cache.miss_capacity == 0) {
             throw std::invalid_argument("Qwen4 hot cache geometry is invalid");
         }
-        const auto slots = checked_dimension(hot_cache.slots, "hot cache slots exceed int32");
         const auto d     = checked_dimension(config.attention->head_dim, "head dimension exceeds int32");
         const auto blocks = checked_dimension(static_cast<std::uint64_t>(hot_cache.physical_pages) * 16U,
                                               "hot cache block count exceeds int32");
         const auto heads = hot_cache.kv_heads;
-        for (std::uint32_t layer = 0; layer < hot_cache.layers; ++layer) {
+        const std::uint32_t entries = hot_cache.layers + (hot_cache.stage_slots != 0 ? 1U : 0U);
+        out.hot_stage               = hot_cache.stage_slots != 0;
+        for (std::uint32_t layer = 0; layer < entries; ++layer) {
+            const bool stage = layer == hot_cache.layers;
+            const auto slots = stage ? checked_dimension(hot_cache.stage_slots,
+                                                         "hot cache stage slots exceed int32")
+                                     : checked_dimension(hot_cache.slots, "hot cache slots exceed int32");
             Qwen4HotCacheLayerLayout one;
             one.k = builder.add_tensor(DType::FP8_E4M3FN, {d, 4, heads, slots}, kAlignment,
                                        "Qwen4 hot cache K");
@@ -142,6 +147,7 @@ Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
         layer.stamp    = one.stamp.bind(backing);
         hot_layers_.push_back(layer);
     }
+    hot_stage_ = layout.hot_stage;
     if (!layout.hot_layers.empty()) {
         hot_scratch_.marker  = layout.hot_marker.bind(backing);
         hot_scratch_.misses  = layout.hot_misses.bind(backing);

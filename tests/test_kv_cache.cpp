@@ -90,7 +90,7 @@ std::vector<std::vector<unsigned char>> fill_device_pool(ninfer::DeviceKVPagePoo
                 static_cast<unsigned char>((index * 29U + plane_index * 61U + 17U) & 0xffU);
         }
         const cudaError_t err =
-            cudaMemcpyAsync(plane.data, host.data(), host.size(), cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(plane.data, host.data(), host.size(), cudaMemcpyDefault, stream);
         if (err != cudaSuccess) {
             throw std::runtime_error(std::string("device pool fill failed: ") +
                                      cudaGetErrorString(err));
@@ -417,6 +417,99 @@ int exercise_layout_and_transfer(ninfer::DeviceContext& context, ninfer::KVPageG
     return failures;
 }
 
+// A pool whose first plane lives in pinned host memory must behave exactly like a Device-resident
+// pool through every pool operation (page-group copy, zero, canonical Host records, restore), and
+// the external-write hook must fire for the operations that write plane bytes outside the Ops.
+int exercise_host_resident_planes(ninfer::DeviceContext& context) {
+    int failures = 0;
+    const ninfer::KVPageGeometry geometry{
+        .device_plane_order = ninfer::PagedKVPlaneOrder::PageMajor,
+        .planes             = {{ninfer::DType::I8, 8, 2, 256}, {ninfer::DType::FP16, 1, 2, 256}},
+    };
+    PlannedCache reference_plan = plan_cache(10, 8, 1, geometry);
+    ninfer::DeviceArena reference_arena(reference_plan.bytes);
+    ninfer::DeviceKVPagePool reference({reference_arena.base(), reference_arena.capacity()},
+                                       reference_plan.pages);
+
+    ninfer::LayoutBuilder builder, host_builder;
+    const ninfer::DeviceKVPagePoolLayout layout = ninfer::plan_device_kv_page_pool(
+        builder, {.page_group_count = 10, .geometry = geometry, .host_resident_planes = {1, 0}},
+        &host_builder);
+    const std::size_t device_bytes = builder.finish(256);
+    const std::size_t host_bytes   = host_builder.finish(256);
+    failures += expect(host_bytes == layout.host_resident_bytes() && host_bytes > 0,
+                       "host-resident plane bytes are planned in the host layout");
+    ninfer::DeviceArena arena(device_bytes);
+    ninfer::MappedHostBuffer host(host_bytes);
+    ninfer::DeviceKVPagePool pool({arena.base(), arena.capacity()}, layout, host.device_span());
+
+    const auto in_host = [&](const ninfer::Tensor& plane) {
+        const auto* begin = static_cast<const std::byte*>(host.device_data());
+        const auto* at    = static_cast<const std::byte*>(plane.data);
+        return at >= begin && at + plane.bytes() <= begin + host.size();
+    };
+    failures += expect(in_host(pool.plane(0)) && !in_host(pool.plane(1)),
+                       "plane placement follows host_resident_planes");
+
+    int hook_calls = 0;
+    pool.set_external_write_hook([&](cudaStream_t) { ++hook_calls; });
+    const auto ref_pages  = materialize(reference, 5);
+    const auto pool_pages = materialize(pool, 5);
+    const auto ref_handles  = handles(ref_pages);
+    const auto pool_handles = handles(pool_pages);
+
+    const auto reference_bytes = fill_device_pool(reference, context.stream);
+    const auto pool_bytes      = fill_device_pool(pool, context.stream);
+    context.synchronize();
+    // Zero-copy: the pinned region itself holds the plane bytes the Device-visible alias wrote.
+    failures += expect(std::memcmp(host.data(), pool_bytes[0].data(), pool_bytes[0].size()) == 0,
+                       "host-resident plane bytes are visible in the pinned region");
+
+    const ninfer::HostKVPageLayout host_layout = ninfer::plan_host_kv_page_layout(geometry);
+    const ninfer::HostKVPageLayout layouts[]   = {host_layout};
+    ninfer::HostKVArena host_arena(host_layout.page_stride * 16,
+                                   std::span<const ninfer::HostKVPageLayout>(layouts));
+    const auto snapshot = [&](ninfer::DeviceKVPagePool& source,
+                              std::span<const ninfer::DeviceKVPageHandle> pages) {
+        auto allocation = host_arena.allocate(host_layout, static_cast<std::uint32_t>(pages.size()));
+        ninfer::HostKVAllocationView view = host_arena.writable_view(*allocation);
+        std::memset(view.data(), 0, host_layout.page_stride * pages.size());
+        source.copy_to_host(pages, view, context.stream);
+        context.synchronize();
+        std::vector<std::byte> bytes(host_layout.page_stride * pages.size());
+        std::memcpy(bytes.data(), view.data(), bytes.size());
+        allocation->release();
+        return bytes;
+    };
+    failures += expect(snapshot(reference, ref_handles) == snapshot(pool, pool_handles),
+                       "canonical Host records of a host-resident pool equal the Device pool");
+
+    failures += expect(hook_calls == 0, "reads do not fire the external-write hook");
+    for (auto* target : {&reference, &pool}) {
+        const auto& h = target == &reference ? ref_handles : pool_handles;
+        target->copy_page(h[0], h[4], context.stream);
+        const ninfer::DeviceKVPageHandle zeroed[] = {h[1]};
+        target->zero_pages(zeroed, context.stream);
+    }
+    context.synchronize();
+    failures += expect(hook_calls == 2, "copy_page and zero_pages fire the external-write hook");
+    failures += expect(snapshot(reference, ref_handles) == snapshot(pool, pool_handles),
+                       "page copy and zero agree between host-resident and Device pools");
+
+    // Restore from a canonical Host snapshot: host-resident destination pages equal the source.
+    auto restore_source = host_arena.allocate(host_layout, 5);
+    ninfer::HostKVAllocationView restore_view = host_arena.writable_view(*restore_source);
+    reference.copy_to_host(ref_handles, restore_view, context.stream);
+    context.synchronize();
+    pool.zero_pages(pool_handles, context.stream);
+    pool.copy_from_host(host_arena.view(*restore_source), pool_handles, context.stream);
+    context.synchronize();
+    failures += expect(hook_calls == 4, "zero_pages and copy_from_host fire the external-write hook");
+    failures += expect(snapshot(reference, ref_handles) == snapshot(pool, pool_handles),
+                       "restore into a host-resident pool reproduces the Device pool");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -434,6 +527,7 @@ int main() {
     try {
         ninfer::DeviceContext context(0);
         int failures = exercise_reservation_and_mapping(context);
+        failures += exercise_host_resident_planes(context);
         failures += exercise_layout_and_transfer(
             context,
             ninfer::KVPageGeometry{
