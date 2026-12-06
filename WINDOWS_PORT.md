@@ -142,6 +142,8 @@ cmake --build build -j
 Products: `build/apps/ninfer.exe`, `build/apps/ninfer-serve.exe`,
 `build/apps/ninfer-perplexity.exe`. At runtime, put the vcpkg `bin` and CUDA `bin` on PATH.
 
+**Non-English MSVC: header dependencies.** Ninja tracks headers by parsing cl's `/showIncludes` lines against the prefix CMake detected (UTF-8). When the installed MSVC ships only non-English resources (Spanish here: `Nota: inclusión del archivo:`), cl prints that line in the OEM code page (850) whenever its output is redirected, the prefix does not match, and `.ninja_deps` records zero headers for every `.cpp`: header edits then leave stale objects (heap corruption at startup). `VSLANG=1033` has no effect when the English resources are not installed. Run `chcp 65001` before `cmake --build` (restore the previous code page afterwards); cl then prints the UTF-8 prefix and `ninja -t deps` lists the headers of each `.cpp`. Do the first build after the change from a clean tree. This is a build-environment setting, not repository CMake: CMake cannot write the code-page byte portably.
+
 ## Model artifact — v2 and v3 both work (on `main`)
 
 This branch reads both **v2** (`NINFER\0\2`) and **v3** (`NINFER\0\3`) `.ninfer`
