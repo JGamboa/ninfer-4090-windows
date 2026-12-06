@@ -277,6 +277,7 @@ not change; only the speed does.
 | Model | Recommended | When to change |
 |---|---|---|
 | Bonsai | `--spec mtp --draft-tokens 3 --lm-head-draft --ngram chain` | Default since 2026-10-05: against `--draft-tokens 2` it is 20 % faster on edit-style prompts (368 against 308 tok/s), 2-3 % faster with n-gram and between -2 % and +7 % on prose (CLI, greedy, thinking off, 4090 headless) |
+| Qwen4 | `--spec mtp --draft-tokens 2 --lm-head-draft --ngram chain --ngram-max 15` | Code edits after 8K to 70K tokens go from 306-340 to 454-508 tok/s (device or `--kv-host`, greedy, thinking off, 4090); chat is unchanged (285) and `--draft-tokens 3` is slower than 2 even with the chain. The chain needs about 150 MiB more runtime memory, so with device KV the largest context that starts drops from 106,752 to 96,768 tokens; leave it off at 106,496 or use `--kv-host` ([details](docs/maintainer/qwen4-model.md#mtp)) |
 | Qwen3.8 | `--spec mtp --draft-tokens 3 --lm-head-draft --ngram chain` | `--spec dflash2 --draft-tokens 6` is faster on free-form prose (99 against 85 tok/s through the server); `--draft-tokens 12` peaks at 402 tok/s on code (server, quicksort/mergesort request, 2026-11-16). DFlash2 loads 1.6 GiB more weights; with three lanes, `--no-cuda-graph` frees about 1.1 GiB of graph memory for about 4 % of decode speed |
 
 `--ngram chain` extends each MTP proposal with text copied from the context, so rounds that

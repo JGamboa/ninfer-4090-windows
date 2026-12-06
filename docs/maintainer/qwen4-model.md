@@ -174,6 +174,28 @@ state instead of committing it. The stem projections (`mtp/embedding_projection`
 `mtp/hidden_projection`, 2048x2048) are BF16 because the Q8 Linear route has no registered shape
 for them.
 
+**N-gram chain.** `--ngram chain --ngram-max 15` works with Qwen4 and never changes the text: on
+every prompt below the output equals the run without it at the same `--draft-tokens` (the one
+different pair, chat at `--draft-tokens 3` against `--draft-tokens 2`, differs from the ordinary
+decode as well, from near-tie verify-shape numerics). RTX 4090, greedy, KV fp8, MTP + `--lm-head-draft`,
+thinking off, 400 new tokens, mean of 3 warm runs (a fourth, discarded run warmed the file cache):
+
+| Prompt | MTP 2 | MTP 2 + chain 15 | MTP 3 + chain 15 |
+|---|---|---|---|
+| chat, 44 tokens | 285 tok/s, 2.17 tok/round | 285, 2.17 | 264, 2.27 |
+| code edit, 8.9K tokens | 340, 2.81 | 508, 4.99 | 433, 4.64 |
+| code edit, 35K tokens | 326, 2.77 | 493, 4.93 | 434, 4.69 |
+| code edit, 35K, `--kv-host` | 318, 2.77 | 473, 4.93 | not run |
+| code edit, 70K, `--kv-host` | 306, 2.79 | 454, 4.99 | not run |
+| code edit, 70K, device KV | 318, 2.79 | 478, 4.99 | not run |
+
+`--draft-tokens 3` loses to 2 with the chain (its proposal head runs one more column on every
+round, and the chain already supplies the long accepted runs). The chain costs workspace for the
+16-wide verify: the runtime reservation grows by about 130-150 MiB at `--max-context` 40,960
+(1.04 against 0.91 GiB) and the largest `--max-context` that starts with device KV on the 24 GiB
+card falls from 106,752 to 96,768 tokens (`--prefill-chunk` 1024), so the chain does not fit at the
+106,496 context without `--kv-host`.
+
 ## Frontend, tokenizer and chat template
 
 The artifact embeds the stock Qwen4 `tokenizer-compat/` resources (`tokenizer.json`,
