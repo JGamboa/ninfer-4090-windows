@@ -314,7 +314,7 @@ without the MTP layer and proposal head, which load only when selected).
 | Attention projections Q8 (10 layers) | 276 |
 | Shared experts Q8 | 128 |
 | Embedding Q8 / output head Q6 | 515 / 379 |
-| Hyper-connection mixers BF16 | 654 |
+| Hyper-connection mixers Q8 `down`/`up` + BF16 `inject` (all mixers, final and MTP included; conversion report) | 366 |
 | Router, GDN a/b, PLE projections, index q/k BF16 | 113 |
 | MTP layer / proposal head (only with `--spec mtp`) | 520 / 136 |
 
@@ -326,10 +326,12 @@ QSA pooled-key plane adds 64 B per layer and token (1352 B FP8 per layer, 13.2 K
 Fixed overhead is therefore about 0.5 GiB and a 4090 leaves about 1.7 GiB after the MTP weights
 (2.2 GiB without them). Measured on the RTX 4090 (FP8 KV, MTP 2, `--lm-head-draft`,
 `--kv-capacity auto`, QSA pooled plane included; reservation fits 307 MiB + 15.5 KiB per token):
-the largest `--max-context` that starts is 86,016 tokens with the official artifact and 101,376
-with `tools/convert/qwen4_ctx_override.py` (232 MiB less on the GPU; perplexity on the quick
-corpus 5.33814 vs 5.33853), and a needle prompt of 85K and 98K tokens respectively was answered
-correctly. Without MTP and the proposal head the limit is higher (about 130-150K, estimated, not
+the largest `--max-context` that starts with the current release artifact (text+vision+MTP, Q8
+hyper-connection mixers) is 106,496 tokens; 114,688 fails. History: with the earlier BF16-mixer
+artifact the limits were 86,016 tokens (official) and 101,376 with `tools/convert/qwen4_ctx_override.py`
+(232 MiB less on the GPU; perplexity on the quick corpus 5.33814 vs 5.33853), and needle prompts of
+85K and 98K tokens were answered correctly; the override was not re-measured on the Q8-mixer
+artifact. Without MTP and the proposal head the limit is higher (about 130-150K, estimated, not
 measured). 262144 tokens does not fit (about 3.5 GiB of KV alone against 1.6-1.8 GiB free).
 
 Supported ways to spend less, from the Op dispatch tables:
@@ -364,8 +366,46 @@ step (about 152-155 tok/s by the model above), 0.79-0.84 versus the union of the
 for 10 layers), 0.85-0.89 for the last 8. A per-layer block LRU of 2048 blocks (85 MB) reaches 0.89-0.94
 (165-167 tok/s); 4096 blocks (170 MB) 0.95-0.975. Selected blocks are sticky, not recent: only 6-8 % fall
 in the last 2048 tokens beyond 27K, so a local-window cache adds 1-2 points. The tok/s figures use the
-linear miss-cost model and ignore cache lookup and update cost. Not measured: MTP (several columns per
-step), real multi-turn sessions, and an actual host-resident implementation.
+linear miss-cost model and ignore cache lookup and update cost. Not measured at that stage: MTP and
+real multi-turn sessions.
+
+### Host-resident KV: implementation and measurements
+
+`--kv-host` places the K, V, scale and raw index-key planes of the 10 QSA layers in pinned mapped
+host memory (about 12.6 KiB per token); the pooled keys, MTP pool, GDN state and weights stay on the
+GPU. Decode and verify (up to 64 columns) go through a per-layer device block cache
+(`--kv-host-cache-blocks`, default 8192 blocks of 4 tokens): exact selection, GPU-side lookup,
+zero-copy fetch of misses, attention reading cached blocks; all kernels are static-shape and
+CUDA-Graph capturable. Wider calls (prefill) use one shared staging cache (`--kv-host-stage-blocks`,
+default 131072 blocks) filled per layer, because the union of blocks a 1024-column chunk selects is
+about 60 % of the context at 65K and overflows a per-layer cache: with 8192 slots per layer prefill
+collapsed to 1.44k tok/s at 65K and 0.78k at 98K (device 8.3k and 7.7k). Staging costs 4 KiB of device memory per slot (default 131072 slots: 512 MiB; measured as the
+difference in `gpu sequence used` between 131072 and 4096 slots at `--max-context 524288`: 504 MiB) and
+is clamped to the number of 4-token blocks the context can hold, so contexts up to 524,288 tokens pay
+about `max-context / 1024` MiB and a short `--max-context` almost nothing. Without `--kv-host` the
+staging default is not read: `--max-context 106,496` starts and 114,688 fails exactly as before, and with
+`--kv-host` at 106,496 the device has 968 MiB free after startup. The result is bit-identical
+to the paged GPU path (`ninfer_qsa_hot_test`: cold, warm and mixed caches, cache smaller than the
+working set, rewrite plus invalidation, block and page edges).
+
+RTX 4090, PCIe 4.0 x16, KV fp8, greedy, MTP off, median of warm runs (runs 2-3 of 3; run 1 is
+warm-up), tok/s (decode / prefill). `--kv-host` rows at 65K and 98K use the default staging of 131072
+blocks; the 31.5K row is the same setting:
+
+| Prompt tokens | Device | `--kv-host` |
+|---:|---|---|
+| 10K | 157.5 / 8.1k | 156.1 / 6.7k |
+| 31.5K | 157.9 / 9.0k | 151.1 / 7.44k |
+| 65K | 150.5 / 8.35k | 145.9 / 6.48k |
+| 98K | 147.4 / 7.7k | 139.8 / 5.71k |
+
+Decode hit rate is 73 % at 10K, 87.5 % at 31K and 95.7 % in a 1024-token generation at 65K.
+Needle prompts answered correctly with `--kv-host` (decode / prefill): 253,529 tokens 117.8 / 3.77k,
+350,933 tokens 103.5 / 3.19k, 708,477 tokens 79.7 / 2.10k, 989,639 tokens (staging 65536 to leave
+device memory) 66.7 / 0.196k with an 83-minute prefill. The limit is device memory (pooled keys 640 B
+per token, staging, workspace), not RAM (12 GiB of KV at 1M tokens). MTP (`--draft-tokens 2`) gives
+identical output and acceptance statistics at 21K and 65K; MTP above 65K, other prefill chunk sizes
+and contexts beyond 1M were not measured.
 
 ## Not yet qualified
 

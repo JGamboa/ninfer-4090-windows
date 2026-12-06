@@ -371,6 +371,11 @@ pooled keys，因此完全不触碰 host。
      token 的 K/V/scale。本步已被使用（hit 或已抢占）的 slot 受 `stamp` 保护；没有空闲 slot 的 miss 不进
      cache，attention 直接读 host planes（`dropped` 计数）。
   5. `qsa_sparse_attention`：token slot 带 `kHotSlotBit` 时读 cache，否则读 host planes。
+  **宽调用（prefill chunk，列数 > 64）改用 staging cache**：所有 layer 共用的一个 `QsaHotCacheLayer`
+  （`--kv-host-stage-blocks`，默认 131072 slots，上限为 context 能容纳的 block 数），每个 layer 的该步
+  先 `qsa_hot_flush` 再 resolve，因此 chunk 的被选 block 并集只经 PCIe 读一次。per-layer cache 只服务
+  窄调用（decode、MTP verify），否则一个 chunk 在 64K 以上的并集（约 context 的 60 %）远超 per-layer
+  slots，每列都从 host 重读 512 个 block。invalidate 仍只作用于 per-layer cache（staging 每次从空开始）。
   全部 kernel 静态 shape，计数器和 miss list 驻留 Device（最后一个 CTA 复位），可被 CUDA Graph 捕获。
 - **一致性。** 唯一的写入路径是 K/V append，它之前总有 `qsa_hot_invalidate`。绕过 Op 的写入者
   （`zero_pages`、`copy_page`、`copy_from_host`）通过 `PagedKVCache::set_external_write_hook`

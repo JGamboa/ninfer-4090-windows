@@ -114,7 +114,7 @@ std::string usage_text(const char* argv0) {
            "pinned host memory read by the kernels over PCIe, so --max-context is bounded by RAM; "
            "--kv-host-cache-blocks sets the Device block cache per attention layer (4-token "
            "blocks, default 8192, 0 disables it); --kv-host-stage-blocks sizes the Device staging "
-           "cache that prefill chunks fill per layer (default 32768, 0 disables it).\n"
+           "cache that prefill chunks fill per layer (default 131072, 0 disables it).\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom.\n"
