@@ -237,11 +237,28 @@ public:
                (!have_decode || previous_unit_was_decode);
     }
 
+    // Decode rounds the other lanes are owed after one prefill step of `step_tokens`, where a full
+    // `chunk` owes `rounds_per_chunk`: proportionally fewer for a shorter step, never fewer than
+    // one, so a prompt's tail step cannot starve the lanes that decode beside it.
+    [[nodiscard]] static std::uint32_t decode_rounds_after_prefill(std::uint32_t rounds_per_chunk,
+                                                                   std::uint32_t step_tokens,
+                                                                   std::uint32_t chunk) noexcept {
+        if (rounds_per_chunk <= 1 || chunk == 0) { return 1; }
+        const std::uint64_t tokens = step_tokens < chunk ? step_tokens : chunk;
+        const std::uint64_t owed   = (std::uint64_t{rounds_per_chunk} * tokens + chunk - 1) / chunk;
+        return owed == 0 ? 1U : static_cast<std::uint32_t>(owed);
+    }
+
+    // `decode_rounds_owed` counts the rounds still due since the last prefill step. While it is
+    // positive the decoding lanes run before the next prefill step; with no step run yet, one
+    // round precedes it.
     [[nodiscard]] ExecutionAction choose_execution(bool have_decode, bool prefill_runnable,
-                                                   bool previous_unit_was_decode) const noexcept {
+                                                   bool previous_unit_was_decode,
+                                                   std::uint32_t decode_rounds_owed) const noexcept {
         if (prefill_runnable) {
-            return have_decode && !previous_unit_was_decode ? ExecutionAction::Decode
-                                                            : ExecutionAction::Prefill;
+            return have_decode && (decode_rounds_owed > 0 || !previous_unit_was_decode)
+                       ? ExecutionAction::Decode
+                       : ExecutionAction::Prefill;
         }
         return have_decode ? ExecutionAction::Decode : ExecutionAction::Wait;
     }

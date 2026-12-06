@@ -826,6 +826,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
 | `--prefill-chunk N` | text-prefill chunk | `1024` |
+| `--decode-rounds-per-prefill N` | decode rounds the other lanes run after each full prefill chunk while one request prefills (`1`..`1024`); a shorter step owes proportionally fewer, at least one. `1` alternates one round with one chunk, so a lane decoding beside a long prompt gets about one round per chunk; a larger value keeps it generating and slows that prompt's prefill (Bonsai 2.5, 260K prompt, one streaming lane: 2.2, 8.2 and at least 18.6 rounds per second for `1`, `4` and `16`, with the prompt's first token 109, 119 and 136 s after it arrives) | `1` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--log-level trace\|debug\|info\|warning\|error\|critical\|off` | pretty stderr verbosity | `info` |
 | `--device N` | CUDA device index | `0` |

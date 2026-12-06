@@ -1574,3 +1574,32 @@ K=12 352.2 -> 402.5 tok/s (+14 %, 10.72 tokens per round in both); K=6 234.5 -> 
 (+9 %, 6.62 -> 6.35 tokens per round: the greedy text diverges slightly under the new kernels'
 accumulation order, +14 % per round). README rows updated from the 211 tok/s of 2026-09-21; that
 number was already stale: the original binary measures 352 tok/s today.
+
+## Decode beside a long prefill: `--decode-rounds-per-prefill` (2026-11-28)
+
+The engine runs one prefill chunk between two decode rounds, so a lane generating next to a long prompt
+gets about one round per chunk. `ninfer-all` (and its RTX 4090 fork `spk-c/ninfer-all-rtx4090`) has
+`--decode-rounds-per-prefill`; this tree now has it too: after each prefill step the decoding lanes run
+that many rounds (scaled down for a step shorter than the chunk, never below one). Default `1` is the
+previous behavior. The fork's other pacing option, `--prefill-stall-budget-ms`, is not ported: it needs
+the Program to cut a prefill step to a token cap and a cost model to choose the cap.
+
+`ninfer-serve` with the Bonsai 2.5 artifact, three lanes, `--max-context 262144 --kv-capacity auto`,
+`rk4v4-e8`, MTP 3 + n-gram, `--prefill-chunk 1024`. One request streams integers (thinking off, 12,000
+tokens, about 96 events per second alone, one event per round); after 300 events a 260K-token needle prompt
+arrives. Single run each.
+
+| `--decode-rounds-per-prefill` | 260K prompt, start to first token | Streaming lane during that prefill |
+|---:|---:|---:|
+| 1 | 108.7 s | 2.2 events/s (2.3 %) |
+| 4 | 118.8 s (+9 %) | 8.2 events/s (8.5 %) |
+| 16 | 136.1 s (+25 %) | at least 18.6 events/s (the stream ended before the first token) |
+
+With two streaming lanes and `--device-state-slots 4`, `4` gives 121.3 s and 8.1 events/s each.
+
+A related finding: with the default device state slots (equal to the lanes, 3), a 260K prompt was **not
+admitted** while two other lanes were decoding; it waited in the queue until they finished (36 s to 179 s in
+three runs) even though the KV pool and a lane were free. With one decoding lane it was admitted at once. With
+`--device-state-slots 4` it is admitted at once (queue 38 ms) and the pool stays at 786,432 tokens; 6 slots
+also admit it but shrink the pool to 769,792 tokens (each slot is 154 MiB of GDN state). I did not trace why
+the default gates it. The 3x256K Bonsai launchers use `--device-state-slots 4 --decode-rounds-per-prefill 4`.

@@ -362,7 +362,9 @@ FIFO head 暂时受 active incumbents 阻塞时，Scheduler 记录 protected hea
 Scheduler 保证：
 
 - 同时最多一个 staged-prefill request；
-- 已有 decode work 不会被连续 prefill 饿死；
+- 已有 decode work 不会被连续 prefill 饿死；一个 prefill step 之后，decode-ready requests 先运行
+  `decode_rounds_per_prefill`（默认 1）个 decode round，该值按完整 `prefill_chunk` 计，较短的 step
+  按比例减少且不少于一个；没有 prefill owner 或没有 decode-ready request 时不欠 round；
 - decode round 包含所有且仅包含当前 decode-ready requests；
 - batch 使用精确 `B`，不以 inactive lane padding 到 `max_concurrency`。
 

@@ -178,14 +178,36 @@ int main() {
                           !scheduler.should_attempt_admission(true, true, true, false, false) &&
                           scheduler.should_attempt_admission(true, true, true, true, false) &&
                           !scheduler.should_attempt_admission(true, true, false, false, true) &&
-                          scheduler.choose_execution(true, false, false) == ExecutionAction::Decode,
+                          scheduler.choose_execution(true, false, false, 0) == ExecutionAction::Decode,
                       "admission and GPU-unit fairness gates changed");
     scheduler.set_prefill_lane(0);
     failures +=
         check(!scheduler.should_attempt_admission(true, true, true, true, false) &&
-                  scheduler.choose_execution(true, true, false) == ExecutionAction::Decode &&
-                  scheduler.choose_execution(true, true, true) == ExecutionAction::Prefill,
+                  scheduler.choose_execution(true, true, false, 1) == ExecutionAction::Decode &&
+                  scheduler.choose_execution(true, true, true, 0) == ExecutionAction::Prefill,
               "prefill/decode alternation changed");
+    // Decode rounds owed per prefill chunk: the lanes keep decoding until the debt is paid, a
+    // prompt with no decoding lane never waits, and a prefix with nothing owed still alternates.
+    failures += check(scheduler.choose_execution(true, true, true, 3) == ExecutionAction::Decode &&
+                          scheduler.choose_execution(true, true, true, 1) == ExecutionAction::Decode &&
+                          scheduler.choose_execution(true, true, true, 0) == ExecutionAction::Prefill &&
+                          scheduler.choose_execution(false, true, true, 5) == ExecutionAction::Prefill &&
+                          scheduler.choose_execution(false, false, true, 5) == ExecutionAction::Wait &&
+                          scheduler.choose_execution(true, false, false, 5) == ExecutionAction::Decode,
+                      "decode rounds owed to decoding lanes changed");
+    {
+        using Sched = Scheduler;
+        failures += check(Sched::decode_rounds_after_prefill(1, 1024, 1024) == 1 &&
+                              Sched::decode_rounds_after_prefill(16, 1024, 1024) == 16 &&
+                              Sched::decode_rounds_after_prefill(16, 512, 1024) == 8 &&
+                              Sched::decode_rounds_after_prefill(16, 64, 1024) == 1 &&
+                              Sched::decode_rounds_after_prefill(16, 1, 1024) == 1 &&
+                              Sched::decode_rounds_after_prefill(16, 4096, 1024) == 16 &&
+                              Sched::decode_rounds_after_prefill(16, 0, 1024) == 1 &&
+                              Sched::decode_rounds_after_prefill(16, 1024, 0) == 1 &&
+                              Sched::decode_rounds_after_prefill(1024, 1024, 1024) == 1024,
+                          "decode rounds owed after a prefill step changed");
+    }
     scheduler.clear_prefill_lane(0);
 
     std::array<std::shared_ptr<SchedulerRequest>, ninfer::kMaximumConcurrency> slots{};

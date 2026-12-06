@@ -18,6 +18,7 @@ namespace ninfer {
 using TokenId = std::int32_t;
 
 inline constexpr std::uint32_t kMaximumConcurrency               = 8;
+inline constexpr std::uint32_t kMaximumDecodeRoundsPerPrefill    = 1024;
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
 // Aggregate encoded image/video payload retained by one prompt, independent of item count.
@@ -198,6 +199,13 @@ struct EngineOptions {
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 1024;
+    // Decode rounds the other lanes run after each full prefill chunk while one request prefills
+    // (one prefill unit and `decode_rounds_per_prefill` decode rounds alternate). A step shorter
+    // than the chunk owes proportionally fewer rounds, at least one. 1 alternates one round with
+    // one chunk, which leaves a lane decoding next to a long prompt about one round per chunk;
+    // a larger value keeps that lane generating at the cost of a slower prefill. Valid range
+    // [1, kMaximumDecodeRoundsPerPrefill].
+    std::uint32_t decode_rounds_per_prefill = 1;
     // Retained host-side turn checkpoints per lane (0 disables the ring). Each entry snapshots
     // the linear-attention state at a past turn boundary so a prompt that diverges mid-history
     // re-prefills from the nearest checkpoint instead of from zero. Host memory cost per entry

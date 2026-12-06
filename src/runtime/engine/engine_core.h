@@ -72,6 +72,8 @@ public:
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
+          prefill_chunk_(options.prefill_chunk),
+          decode_rounds_per_prefill_(options.decode_rounds_per_prefill),
           context_cache_enabled_(options.context_cache.enabled),
           resources_(max_concurrency_, options.context_cache.max_private_continuations.value(),
                      options.context_cache.max_shared_prefixes.value(),
@@ -1683,7 +1685,9 @@ private:
         progress.pending.reset();
     }
 
-    void run_prefill_step(const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
+    // Returns the prompt tokens the step consumed, which sets the decode rounds the other lanes owe.
+    [[nodiscard]] std::uint32_t run_prefill_step(
+        const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange prefill_range(nvtx::Name::Prefill, nvtx::Category::Prefill);
         EnginePhaseScope setup(*this, EngineHostPhase::CommitOutput);
         const auto prefill_lane = scheduler_.prefill_lane();
@@ -1704,8 +1708,10 @@ private:
         cumulative_stats_.prefill_seconds_total +=
             std::chrono::duration<double>(Clock::now() - prefill_started).count();
         program_call.finish(progress.timing);
+        const std::uint32_t processed_tokens = progress.processed_prompt_tokens;
         resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
         publish_runtime_stats();
+        return processed_tokens;
     }
 
     [[nodiscard]] FifoSnapshot pending_snapshot() const {
@@ -2248,6 +2254,7 @@ private:
 
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
+        std::uint32_t decode_rounds_owed = 0;
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex_);
@@ -2314,12 +2321,18 @@ private:
                     }
                     prefill_runnable = !slots_[*lane]->capture_pending;
                 }
+                // Rounds owed to the decoding lanes belong to a prefill step; with none running
+                // the debt is void.
+                if (!prefill_runnable) { decode_rounds_owed = 0; }
                 const ExecutionAction action = scheduler_.choose_execution(
-                    !membership.empty(), prefill_runnable, previous_unit_was_decode);
+                    !membership.empty(), prefill_runnable, previous_unit_was_decode,
+                    decode_rounds_owed);
                 if (action == ExecutionAction::Prefill) {
                     set_host_work_class(HostWorkClass::Prefill);
                     finish_engine_phase(boundary, EngineHostPhase::Boundary);
-                    run_prefill_step(cancelled_at_unit_start);
+                    const std::uint32_t step_tokens = run_prefill_step(cancelled_at_unit_start);
+                    decode_rounds_owed = Scheduling::decode_rounds_after_prefill(
+                        decode_rounds_per_prefill_, step_tokens, prefill_chunk_);
                     previous_unit_was_decode = false;
                     continue;
                 }
@@ -2327,6 +2340,7 @@ private:
                     set_host_work_class(HostWorkClass::Decode, membership.lane_span());
                     finish_engine_phase(boundary, EngineHostPhase::Boundary);
                     run_decode_round(membership, cancelled_at_unit_start);
+                    if (decode_rounds_owed > 0) { --decode_rounds_owed; }
                     previous_unit_was_decode = true;
                     continue;
                 }
@@ -2354,6 +2368,8 @@ private:
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;
+    const std::uint32_t prefill_chunk_;
+    const std::uint32_t decode_rounds_per_prefill_;
     const bool context_cache_enabled_;
     ResourceManagement resources_;
 
