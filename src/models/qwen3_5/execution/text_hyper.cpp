@@ -117,6 +117,15 @@ void TextContext::hyper_stage_ple_rows(std::span<const int> prompt, std::uint32_
                                ctx_.stream));
 }
 
+void TextContext::hyper_prefetch_ple_rows(std::span<const int> prompt, std::uint32_t begin,
+                                          std::uint32_t len) {
+    if (begin >= prompt.size()) { return; }
+    len = static_cast<std::uint32_t>(std::min<std::size_t>(len, prompt.size() - begin));
+    const auto& ple = *config_.ple;
+    prefetch_ple_rows(*parameters_.text.layers[ple.layers[0].layer].hyper->ple, ple, prompt, 0,
+                      begin, len);
+}
+
 void TextContext::hyper_ple(const PleParameters& p, std::uint32_t ple_index, Tensor& x,
                             Phase ph) {
     if (qwen4_ == nullptr || ple_index >= qwen4_->ple.conv_states.size()) {

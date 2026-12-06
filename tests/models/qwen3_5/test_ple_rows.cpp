@@ -177,6 +177,20 @@ int main() {
         }
         check(prefix_ok, "parallel gather prefix matches the oracle");
     }
+    // Prefetch is a pure hint: it validates like a gather, never changes a later gather, and
+    // tolerates memory that is not a file mapping.
+    {
+        const auto before = f.gather(tokens, 0, 0, 20);
+        prefetch_ple_rows(f.parameters, f.config, tokens, 0, 0, 20);
+        check(f.gather(tokens, 0, 0, 20) == before, "gather after prefetch is unchanged");
+        bool threw = false;
+        try {
+            prefetch_ple_rows(f.parameters, f.config, tokens.subspan(4), 4, 5, 1);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "prefetch with a short window throws");
+    }
     if (failures != 0) { return 1; }
     std::cout << "PASS: ple_rows\n";
     return 0;

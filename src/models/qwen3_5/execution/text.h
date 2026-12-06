@@ -197,6 +197,10 @@ private:
     // `rows` (FP8 [embed_dim,len]) through the pinned staging buffer.
     void hyper_stage_ple_rows(std::span<const int> prompt, std::uint32_t begin, std::int32_t len,
                               Tensor& rows);
+    // Queues the OS page-in of the PLE rows of the prompt columns [begin, begin+len) (the next
+    // chunk) so its hyper_stage_ple_rows does not wait on storage; clipped to the prompt.
+    void hyper_prefetch_ple_rows(std::span<const int> prompt, std::uint32_t begin,
+                                 std::uint32_t len);
     void hyper_ple(const PleParameters& p, std::uint32_t ple_index, Tensor& x, Phase phase);
     // Final stream mixer of the carried streams: mixed [H,T] feeds the output head.
     void hyper_final(const Tensor& streams, Tensor& mixed);

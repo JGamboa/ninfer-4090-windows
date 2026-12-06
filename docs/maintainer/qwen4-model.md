@@ -105,6 +105,15 @@ to the GPU. Per token the host hashes the n-gram, copies the 16 head rows (16 x 
 and speculative verify columns carry theirs in the MTP round ingress. The `ple_dequantize` Op decodes the rows on the
 device with `table_scale`. `execution/ple_rows.{h,cpp}` is the host half.
 
+Every row is a 128-byte random read of a table that is never cached up front, so on unseen text each
+row is a storage page fault (about 135 us). A gather therefore hashes all its rows first and queues
+them with one `artifact::prefetch_pages` call (`PrefetchVirtualMemory` / `MADV_WILLNEED`), so a decode
+step or MTP round pays one storage round trip instead of 16 or 48 serial ones; the prefill chunk
+loop queues the next chunk's rows (`prefetch_ple_rows`) while the GPU runs the current one. On the
+RTX 4090 with never-seen text this took decode from 129-131 to 166 tok/s (172 on a cached table),
+MTP 2 from 131-159 to 211-231 tok/s (224-252 cached) and a 10K-token prefill from 4.3-4.9k to
+7.9-8.2k tok/s (8.9k cached). Benchmarks that repeat a prompt see none of it.
+
 **Gated injection** (device, `ple` Op):
 
 ```text

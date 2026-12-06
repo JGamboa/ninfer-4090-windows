@@ -25,4 +25,13 @@ void gather_ple_rows(const PleParameters& ple, const PleConfig& config,
                      std::span<const int> window, std::size_t origin, std::size_t begin,
                      std::size_t count, std::uint8_t* out);
 
+/**
+ * Hash and OS-prefetch the same rows as gather_ple_rows without copying them, so a later gather
+ * (the next prefill chunk, which is known while the GPU runs the current one) finds them in
+ * memory. A hint: it never changes a result.
+ */
+void prefetch_ple_rows(const PleParameters& ple, const PleConfig& config,
+                       std::span<const int> window, std::size_t origin, std::size_t begin,
+                       std::size_t count);
+
 } // namespace ninfer::models::qwen3_5::execution

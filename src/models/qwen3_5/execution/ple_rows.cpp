@@ -1,7 +1,11 @@
 // Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): src/models/qwen3_5/execution/ple_rows.cpp.
 // Changes: the token history is a window with an explicit absolute origin; hashing uses unsigned
-// wrapping arithmetic; rows are bounds-checked against the configured table size.
+// wrapping arithmetic; rows are bounds-checked against the configured table size; the gather is
+// split into hashing, an OS prefetch of every row, and the copy (prefetch_ple_rows is the
+// first two steps alone).
 #include "models/qwen3_5/execution/ple_rows.h"
+
+#include "artifact/file_io.h"
 
 #include <algorithm>
 #include <cstring>
@@ -15,8 +19,14 @@ namespace {
 
 constexpr std::uint32_t kMaximumOrder = 8;
 
-void gather_range(const PleParameters& ple, const PleConfig& config, std::span<const int> window,
-                  std::size_t origin, std::size_t begin, std::size_t count, std::uint8_t* out) {
+// Hashes the n-grams ending at positions [begin, begin+count) and stores the address of each
+// table row, column-major: sources[i * heads + head].
+void hash_sources(const PleParameters& ple, const PleConfig& config, std::span<const int> window,
+                  std::size_t origin, std::size_t begin, std::size_t count,
+                  const std::uint8_t** sources) {
+    if (ple.config == nullptr || ple.shard_rows == 0 || ple.row_bytes == 0) {
+        throw std::invalid_argument("PLE row gather: parameters are not bound");
+    }
     const auto& layer       = *ple.config;
     const std::uint32_t n   = config.ngram_size;
     const std::uint32_t per = config.heads_per_ngram;
@@ -41,7 +51,7 @@ void gather_range(const PleParameters& ple, const PleConfig& config, std::span<c
             for (std::uint32_t q = 1; valid && q < j; ++q) { valid = window[p - q - origin] != eos; }
             shifted[j] = valid ? window[p - j - origin] : eos;
         }
-        std::uint8_t* column = out + i * static_cast<std::size_t>(config.heads()) * ple.row_bytes;
+        const std::uint8_t** column = sources + i * static_cast<std::size_t>(config.heads());
         for (std::uint32_t order = 2; order <= n; ++order) {
             // int64 wrapping multiply and XOR, as the checkpoint's reference computes them.
             auto mixed = static_cast<std::uint64_t>(shifted[0]) *
@@ -65,33 +75,57 @@ void gather_range(const PleParameters& ple, const PleConfig& config, std::span<c
                 if (shard >= ple.table.size()) {
                     throw std::out_of_range("PLE row is outside the mapped table");
                 }
-                std::memcpy(column + static_cast<std::size_t>(head) * ple.row_bytes,
-                            ple.table[shard] + (row - shard * ple.shard_rows) * ple.row_bytes,
-                            ple.row_bytes);
+                column[head] = ple.table[shard] + (row - shard * ple.shard_rows) * ple.row_bytes;
             }
         }
     }
 }
 
+void prefetch_sources(const PleParameters& ple, const std::vector<const std::uint8_t*>& sources) {
+    std::vector<artifact::PrefetchRange> ranges;
+    ranges.reserve(sources.size());
+    for (const std::uint8_t* source : sources) { ranges.push_back({source, ple.row_bytes}); }
+    artifact::prefetch_pages(ranges);
+}
+
+void copy_columns(const PleParameters& ple, std::size_t heads, const std::uint8_t* const* sources,
+                  std::size_t count, std::uint8_t* out) {
+    for (std::size_t i = 0; i < count * heads; ++i) {
+        std::memcpy(out + i * ple.row_bytes, sources[i], ple.row_bytes);
+    }
+}
+
 } // namespace
+
+void prefetch_ple_rows(const PleParameters& ple, const PleConfig& config,
+                       std::span<const int> window, std::size_t origin, std::size_t begin,
+                       std::size_t count) {
+    std::vector<const std::uint8_t*> sources(count * config.heads());
+    hash_sources(ple, config, window, origin, begin, count, sources.data());
+    prefetch_sources(ple, sources);
+}
 
 void gather_ple_rows(const PleParameters& ple, const PleConfig& config,
                      std::span<const int> window, std::size_t origin, std::size_t begin,
                      std::size_t count, std::uint8_t* out) {
-    if (ple.config == nullptr || ple.shard_rows == 0 || ple.row_bytes == 0) {
-        throw std::invalid_argument("PLE row gather: parameters are not bound");
-    }
+    const std::size_t heads = config.heads();
+    std::vector<const std::uint8_t*> sources(count * heads);
+    hash_sources(ple, config, window, origin, begin, count, sources.data());
     // Every row is a random read from the (possibly memory-mapped) table; with a cold page cache
-    // each is a synchronous page fault. Prefill-sized gathers therefore fan out across threads so
-    // the faults overlap; each thread writes its own columns, so the result is identical to the
-    // serial gather.
+    // each is a synchronous page fault. A few rows (a decode step, a verify round) queue all
+    // their faults at once so the storage reads overlap: one round trip for the gather instead
+    // of one per row. Prefill-sized gathers instead fan the copies out across threads, whose
+    // faults overlap on their own (soft faults of cached pages still cost about a microsecond
+    // each), and their rows were queued by prefetch_ple_rows during the previous chunk; each
+    // thread writes its own columns, so the result is identical to the serial gather.
     constexpr std::size_t kParallelMinimum = 128;
     constexpr std::size_t kMaximumThreads  = 16;
     if (count < kParallelMinimum) {
-        gather_range(ple, config, window, origin, begin, count, out);
+        prefetch_sources(ple, sources);
+        copy_columns(ple, heads, sources.data(), count, out);
         return;
     }
-    const std::size_t column = static_cast<std::size_t>(config.heads()) * ple.row_bytes;
+    const std::size_t column = heads * ple.row_bytes;
     const std::size_t threads =
         std::min<std::size_t>(kMaximumThreads,
                               (count + kParallelMinimum / 2 - 1) / (kParallelMinimum / 2));
@@ -105,7 +139,7 @@ void gather_ple_rows(const PleParameters& ple, const PleConfig& config,
         const std::size_t n = std::min(per, count - first);
         workers.emplace_back([&, t, first, n] {
             try {
-                gather_range(ple, config, window, origin, begin + first, n, out + first * column);
+                copy_columns(ple, heads, sources.data() + first * heads, n, out + first * column);
             } catch (...) {
                 errors[t] = std::current_exception();
             }

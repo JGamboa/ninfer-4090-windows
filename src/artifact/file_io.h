@@ -36,6 +36,18 @@ private:
     std::uint64_t bytes_   = 0;
 };
 
+// Byte range of a mapped region, for prefetch_pages.
+struct PrefetchRange {
+    const void* address = nullptr;
+    std::size_t bytes   = 0;
+};
+
+// Asks the OS to bring the pages under `ranges` of file mappings into memory without waiting for
+// them: all ranges are queued at once, so a set of scattered rows costs one storage round trip
+// instead of one per row. Purely a hint (PrefetchVirtualMemory on Windows, madvise(MADV_WILLNEED)
+// elsewhere); failures are ignored and the first real access then faults the page in.
+void prefetch_pages(std::span<const PrefetchRange> ranges) noexcept;
+
 // Direct reads require aligned offsets and buffers. A short final direct block is allowed;
 // read_exact always requires the complete requested byte range.
 class InputFile {

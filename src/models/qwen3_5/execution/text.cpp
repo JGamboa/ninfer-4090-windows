@@ -1585,6 +1585,15 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
 
     prefill_split_frontier_ = -1;
 
+    // The GPU is busy with this chunk; page in the PLE rows of the next one meanwhile.
+    if (hyper() && config_.ple) {
+        const std::span<const int> prompt = multimodal != nullptr     ? multimodal->token_ids
+                                            : text_prefill != nullptr ? text_prefill->token_ids
+                                                                      : std::span<const int>{};
+        hyper_prefetch_ple_rows(prompt, base + static_cast<std::uint32_t>(t0),
+                                static_cast<std::uint32_t>(chunk));
+    }
+
     timing.begin_wait();
     ctx_.synchronize();
     timing.end_wait();

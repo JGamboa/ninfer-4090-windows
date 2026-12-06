@@ -8,8 +8,10 @@
 #include "artifact/schema.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -301,6 +303,28 @@ MappedRegion InputFile::map(std::uint64_t offset, std::uint64_t bytes) const {
 }
 
 #endif
+
+void prefetch_pages(std::span<const PrefetchRange> ranges) noexcept {
+    if (ranges.empty()) { return; }
+#ifdef _WIN32
+    try {
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+        entries.reserve(ranges.size());
+        for (const PrefetchRange& range : ranges) {
+            entries.push_back({const_cast<void*>(range.address), range.bytes});
+        }
+        (void)::PrefetchVirtualMemory(::GetCurrentProcess(), entries.size(), entries.data(), 0);
+    } catch (...) {
+    }
+#else
+    const auto page = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+    for (const PrefetchRange& range : ranges) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(range.address) / page * page;
+        const auto end   = reinterpret_cast<std::uintptr_t>(range.address) + range.bytes;
+        (void)::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_WILLNEED);
+    }
+#endif
+}
 
 MappedRegion::~MappedRegion() { release(); }
 
