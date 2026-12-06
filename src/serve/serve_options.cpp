@@ -85,7 +85,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-long-anchors-per-continuation N] [--auto-long-anchors N] "
            "[--request-log-jsonl FILE] [--slot-save-path DIR] [--auto-save-evicted] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host] "
+           "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N]] "
            "[--spec mtp|dflash|dflash2 --draft-tokens N] "
            "[--ngram chain [--ngram-max V] [--ngram-n N] [--ngram-min N] [--ngram-pool-mib M]] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
@@ -309,6 +309,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
         } else if (arg == "--kv-host") {
             options.kv_host = true;
+        } else if (arg == "--kv-host-cache-blocks") {
+            options.kv_host_cache_blocks = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--kv-host-cache-blocks"), "kv-host-cache-blocks"));
         } else if (arg == "--spec") {
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));

@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -240,6 +241,12 @@ public:
                        std::vector<DeviceKVPageLease>& source);
     void dematerialize_one(DeviceKVPageReservation& reservation, DeviceKVPageLease&& page);
 
+    // Called after a pool operation that writes plane bytes outside the Ops (zero, page copy,
+    // host restore) so a Device cache of plane contents can drop its copies on `stream`.
+    void set_external_write_hook(std::function<void(cudaStream_t)> hook) {
+        external_write_hook_ = std::move(hook);
+    }
+
     void zero_pages(std::span<const DeviceKVPageHandle> pages, cudaStream_t stream = nullptr) const;
     void copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                    cudaStream_t stream = nullptr) const;
@@ -287,6 +294,7 @@ private:
     mutable std::uint32_t validation_stamp_ = 0;
     std::uint32_t allocated_pages_          = 0;
     std::uint32_t reserved_pages_           = 0;
+    std::function<void(cudaStream_t)> external_write_hook_;
 };
 
 struct DeviceKVPageReservationRequest {

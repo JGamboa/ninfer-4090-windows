@@ -91,7 +91,8 @@ struct SequencePlanningInputs {
     bool causal_scoring = false;
     int device          = 0;
     ContextCacheOptions context_cache;
-    bool kv_host = false;
+    bool kv_host                       = false;
+    std::uint32_t kv_host_cache_blocks = 0;
 };
 
 } // namespace ninfer::models::qwen3_5::detail
@@ -118,7 +119,8 @@ struct SequencePlanImpl {
     bool causal_scoring = false;
     int device          = 0;
     ContextCacheOptions context_cache;
-    bool kv_host = false;
+    bool kv_host                       = false;
+    std::uint32_t kv_host_cache_blocks = 0;
     PersistentLayout persistent;
     WorkspacePlan workspace;
     std::size_t graph_allowance_bytes    = 0;

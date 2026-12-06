@@ -57,6 +57,7 @@ struct ServeOptions {
     int device                             = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_host                           = false;
+    std::uint32_t kv_host_cache_blocks     = 8192;
     SpeculativeOptions speculative;
     ContextCacheOptions context_cache;
     bool enable_vision              = false;

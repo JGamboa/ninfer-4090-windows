@@ -215,6 +215,9 @@ struct EngineOptions {
     // that the kernels read zero-copy, so max_context is bounded by host RAM instead of Device
     // memory. Requires fp8 KV and generation; see docs/maintainer/paged-kv-cache.md.
     bool kv_host = false;
+    // Host-resident KV: 4-token blocks per attention layer of the Device block cache that serves
+    // repeated selections without PCIe reads (0 disables it; each block costs 1040 B per layer).
+    std::uint32_t kv_host_cache_blocks = 8192;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
@@ -963,6 +966,11 @@ struct MemorySummary {
     std::size_t cuda_graph_allowance_bytes        = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::size_t kv_host_resident_bytes            = 0; // part of kv_payload_bytes in pinned host memory
+    std::uint32_t kv_host_cache_blocks            = 0; // Device block cache slots per attention layer
+    std::uint64_t kv_host_selected_blocks         = 0; // block cache statistics since startup:
+    std::uint64_t kv_host_hit_blocks              = 0; //   selected blocks, of which resident,
+    std::uint64_t kv_host_fetched_blocks          = 0; //   blocks copied in,
+    std::uint64_t kv_host_dropped_blocks          = 0; //   blocks that did not fit
     std::size_t text_kv_bytes                     = 0;
     std::size_t mtp_kv_bytes                      = 0;
     std::size_t gdn_state_bytes                   = 0;

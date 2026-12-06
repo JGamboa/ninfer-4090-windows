@@ -35,6 +35,7 @@
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/state/state_image.h"
+#include "ninfer/ops/qsa.h"
 
 #include <cuda_runtime_api.h>
 
@@ -60,8 +61,23 @@ inline constexpr std::uint32_t kPleRowBytes = 2048;
 [[nodiscard]] std::size_t qwen4_kv_bytes_per_token_layer(const TextConfig& config,
                                                          KvCacheStorage storage);
 
+// Device block cache of a host-resident Main KV (ops::QsaHotCacheLayer); slots == 0 means none.
+struct Qwen4HotCacheSpec {
+    std::uint32_t slots         = 0; // 4-token blocks per attention layer
+    std::uint32_t layers        = 0;
+    std::int32_t kv_heads       = 0;
+    std::uint32_t physical_pages = 0; // Main pool page groups
+    std::uint32_t miss_capacity = 0;  // distinct blocks one call can list (<= physical_pages * 16)
+};
+
+struct Qwen4HotCacheLayerLayout {
+    TensorRegion k, v, k_scale, v_scale, slot_of, block_of, stamp;
+};
+
 struct Qwen4StateLayout {
     TensorRegion stream_ones; // FP32 [S, ones_columns]
+    std::vector<Qwen4HotCacheLayerLayout> hot_layers;
+    TensorRegion hot_marker, hot_misses, hot_control;
     // Speculative verify: BF16 [S*H, record_columns] per PLE layer (absent without PLE or
     // speculation); a round of W columns over B lanes uses the first W*B columns.
     std::vector<TensorRegion> ple_records;
@@ -76,7 +92,8 @@ struct Qwen4StateLayout {
 [[nodiscard]] Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& config,
                                                 std::uint32_t prefill_chunk,
                                                 std::uint32_t ones_columns,
-                                                std::uint32_t record_columns);
+                                                std::uint32_t record_columns,
+                                                const Qwen4HotCacheSpec& hot_cache = {});
 
 class Qwen4State {
 public:
@@ -110,6 +127,18 @@ public:
     }
     // FP32 [S, ones_columns] of ones.
     [[nodiscard]] const Tensor& stream_ones() const noexcept { return stream_ones_; }
+    // Host-resident Main KV: per attention layer in compact order the Device block cache, and the
+    // state they share. Empty / null without a hot cache.
+    [[nodiscard]] const std::vector<ops::QsaHotCacheLayer>& hot_layers() const noexcept {
+        return hot_layers_;
+    }
+    [[nodiscard]] const ops::QsaHotCacheScratch* hot_scratch() const noexcept {
+        return hot_layers_.empty() ? nullptr : &hot_scratch_;
+    }
+    // Empties every layer's block cache on `stream` (after a write that bypasses invalidation).
+    void flush_hot_cache(cudaStream_t stream) const;
+    // Counters accumulated since construction (synchronises `stream`).
+    [[nodiscard]] ops::QsaHotCacheStats hot_cache_stats(cudaStream_t stream) const;
     // Pinned host staging for the FP8 rows one Prefill chunk gathers: at least
     // prefill_chunk * PleConfig::embed_dim bytes; null without PLE.
     [[nodiscard]] std::uint8_t* ple_staging() const noexcept { return ple_staging_pointer_; }
@@ -123,6 +152,8 @@ private:
     Tensor mtp_index_pages_;
     Tensor mtp_pooled_index_pages_;
     Tensor stream_ones_;
+    std::vector<ops::QsaHotCacheLayer> hot_layers_;
+    ops::QsaHotCacheScratch hot_scratch_;
     std::optional<PinnedHostBuffer> ple_staging_;
     std::uint8_t* ple_staging_pointer_ = nullptr;
     std::size_t ple_staging_bytes_     = 0;

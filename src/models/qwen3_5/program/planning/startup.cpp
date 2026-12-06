@@ -271,12 +271,29 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         const std::uint32_t round_columns =
             plan.max_concurrency *
             (plan.speculative_backend == SpeculativeBackend::None ? 1U : plan.draft_window + 1U);
+        const std::uint32_t record_columns = plan.speculative_backend == SpeculativeBackend::Mtp
+                                                 ? plan.max_concurrency * (plan.verify_window + 1U)
+                                                 : 0U;
+        qwen3_5::Qwen4HotCacheSpec hot;
+        if (plan.kv_host && plan.kv_host_cache_blocks != 0) {
+            // One call lists at most (budget blocks + the tail block) per column, and never more
+            // distinct blocks than the pool holds.
+            const std::uint64_t pool_blocks = static_cast<std::uint64_t>(physical_pages) * 16U;
+            const std::uint64_t columns = std::max<std::uint64_t>(
+                {static_cast<std::uint64_t>(effective_prefill_chunk), round_columns, record_columns});
+            const std::uint64_t per_column = config.qsa->budget / config.qsa->compress_ratio + 1U;
+            hot.slots = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(plan.kv_host_cache_blocks, pool_blocks));
+            hot.layers         = config.full_attention_layers;
+            hot.kv_heads       = dimension(config.attention->num_key_value_heads);
+            hot.physical_pages = physical_pages;
+            hot.miss_capacity  = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(columns * per_column, pool_blocks));
+        }
         out.qwen4 = qwen3_5::plan_qwen4_state(
             builder, config, static_cast<std::uint32_t>(effective_prefill_chunk),
             std::max(static_cast<std::uint32_t>(effective_prefill_chunk), round_columns),
-            plan.speculative_backend == SpeculativeBackend::Mtp
-                ? plan.max_concurrency * (plan.verify_window + 1U)
-                : 0U);
+            record_columns, hot);
     }
     if (plan.causal_scoring) {
         out.score_hidden =
@@ -883,6 +900,9 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         if (options.purpose != EnginePurpose::Generation) {
             throw std::invalid_argument("host-resident KV is supported for generation only");
         }
+        if (options.kv_host_cache_blocks != 0 && options.kv_host_cache_blocks < 64) {
+            throw std::invalid_argument("kv_host_cache_blocks must be 0 or at least 64");
+        }
     }
     if (const auto& text = parameters.model.config().text; text.qsa) {
         // Contexts beyond the dense-equivalent extent run query-sparse attention, which reads the
@@ -1018,6 +1038,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->context_cache       = inputs.context_cache;
     impl->kv_storage          = inputs.kv_storage;
     impl->kv_host             = inputs.kv_host;
+    impl->kv_host_cache_blocks = inputs.kv_host_cache_blocks;
     impl->persistent          = persistent_layout(*impl);
     impl->workspace           = build_workspace_plan(*impl);
     if (impl->use_cuda_graph) {
@@ -1136,6 +1157,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .device              = options.device,
         .context_cache       = options.context_cache,
         .kv_host             = options.kv_host,
+        .kv_host_cache_blocks = options.kv_host_cache_blocks,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);

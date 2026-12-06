@@ -182,7 +182,11 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
     auto sequence   = std::move(planner).finalize(resolution.main_page_groups);
     if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
         sequence.kv_capacity() != resolution.resolved_tokens) {
-        throw std::logic_error("resolved KV capacity does not match the finalized Program plan");
+        throw std::logic_error("resolved KV capacity does not match the finalized Program plan: " +
+                               std::to_string(sequence.device_reservation_bytes()) + " vs " +
+                               std::to_string(resolution.runtime_reservation_bytes) + ", " +
+                               std::to_string(sequence.kv_capacity()) + " vs " +
+                               std::to_string(resolution.resolved_tokens));
     }
     instance->kv_capacity_resolution = resolution;
     planning.complete();

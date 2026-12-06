@@ -50,7 +50,8 @@ std::size_t qwen4_kv_bytes_per_token_layer(const TextConfig& config, KvCacheStor
 
 Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& config,
                                   std::uint32_t prefill_chunk, std::uint32_t ones_columns,
-                                  std::uint32_t record_columns) {
+                                  std::uint32_t record_columns,
+                                  const Qwen4HotCacheSpec& hot_cache) {
     if (!config.hyper_connection || prefill_chunk == 0 || ones_columns == 0) {
         throw std::invalid_argument("Qwen4 state geometry is invalid");
     }
@@ -75,6 +76,37 @@ Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& conf
     }
     out.ple_staging_bytes =
         config.ple ? static_cast<std::size_t>(config.ple->embed_dim) * prefill_chunk : 0U;
+    if (hot_cache.slots != 0) {
+        if (!config.attention || hot_cache.layers == 0 || hot_cache.kv_heads <= 0 ||
+            hot_cache.physical_pages == 0 || hot_cache.miss_capacity == 0) {
+            throw std::invalid_argument("Qwen4 hot cache geometry is invalid");
+        }
+        const auto slots = checked_dimension(hot_cache.slots, "hot cache slots exceed int32");
+        const auto d     = checked_dimension(config.attention->head_dim, "head dimension exceeds int32");
+        const auto blocks = checked_dimension(static_cast<std::uint64_t>(hot_cache.physical_pages) * 16U,
+                                              "hot cache block count exceeds int32");
+        const auto heads = hot_cache.kv_heads;
+        for (std::uint32_t layer = 0; layer < hot_cache.layers; ++layer) {
+            Qwen4HotCacheLayerLayout one;
+            one.k = builder.add_tensor(DType::FP8_E4M3FN, {d, 4, heads, slots}, kAlignment,
+                                       "Qwen4 hot cache K");
+            one.v = builder.add_tensor(DType::FP8_E4M3FN, {d, 4, heads, slots}, kAlignment,
+                                       "Qwen4 hot cache V");
+            one.k_scale = builder.add_tensor(DType::FP16, {1, 4, heads, slots}, kAlignment,
+                                             "Qwen4 hot cache K scales");
+            one.v_scale = builder.add_tensor(DType::FP16, {1, 4, heads, slots}, kAlignment,
+                                             "Qwen4 hot cache V scales");
+            one.slot_of  = builder.add_tensor(DType::I32, {blocks}, kAlignment, "Qwen4 hot cache slot map");
+            one.block_of = builder.add_tensor(DType::I32, {slots}, kAlignment, "Qwen4 hot cache block map");
+            one.stamp    = builder.add_tensor(DType::I32, {slots}, kAlignment, "Qwen4 hot cache stamps");
+            out.hot_layers.push_back(one);
+        }
+        out.hot_marker = builder.add_tensor(DType::I32, {blocks}, kAlignment, "Qwen4 hot cache marker");
+        out.hot_misses = builder.add_tensor(
+            DType::I32, {checked_dimension(hot_cache.miss_capacity, "hot cache miss list exceeds int32")},
+            kAlignment, "Qwen4 hot cache miss list");
+        out.hot_control = builder.add_tensor(DType::I32, {16}, kAlignment, "Qwen4 hot cache control");
+    }
     return out;
 }
 
@@ -99,6 +131,25 @@ Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
         }
     }
     for (const auto& region : layout.ple_records) { ple_records_.push_back(region.bind(backing)); }
+    for (const auto& one : layout.hot_layers) {
+        ops::QsaHotCacheLayer layer;
+        layer.k        = one.k.bind(backing);
+        layer.v        = one.v.bind(backing);
+        layer.k_scale  = one.k_scale.bind(backing);
+        layer.v_scale  = one.v_scale.bind(backing);
+        layer.slot_of  = one.slot_of.bind(backing);
+        layer.block_of = one.block_of.bind(backing);
+        layer.stamp    = one.stamp.bind(backing);
+        hot_layers_.push_back(layer);
+    }
+    if (!layout.hot_layers.empty()) {
+        hot_scratch_.marker  = layout.hot_marker.bind(backing);
+        hot_scratch_.misses  = layout.hot_misses.bind(backing);
+        hot_scratch_.control = layout.hot_control.bind(backing);
+        CUDA_CHECK(cudaMemsetAsync(hot_scratch_.marker.data, 0, hot_scratch_.marker.bytes(), stream));
+        CUDA_CHECK(cudaMemsetAsync(hot_scratch_.control.data, 0, hot_scratch_.control.bytes(), stream));
+        for (const auto& layer : hot_layers_) { ops::qsa_hot_flush(layer, stream); }
+    }
     if (mtp_kv != nullptr && config.qsa) {
         if (mtp_kv->index_head_dim() != static_cast<std::int32_t>(config.qsa->index_head_dim) ||
             mtp_kv->layers() != 1) {
@@ -119,6 +170,15 @@ Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
     CUDA_CHECK(cudaMemcpyAsync(stream_ones_.data, ones.data(), stream_ones_.bytes(),
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void Qwen4State::flush_hot_cache(cudaStream_t stream) const {
+    for (const auto& layer : hot_layers_) { ops::qsa_hot_flush(layer, stream); }
+}
+
+ops::QsaHotCacheStats Qwen4State::hot_cache_stats(cudaStream_t stream) const {
+    if (hot_layers_.empty()) { return {}; }
+    return ops::qsa_hot_stats(hot_scratch_, stream);
 }
 
 } // namespace ninfer::models::qwen3_5

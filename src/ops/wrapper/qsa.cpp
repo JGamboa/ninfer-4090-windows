@@ -3,7 +3,10 @@
 // ninfer::ops - QSA wrappers: validate the public contracts and dispatch to the launcher.
 #include "ninfer/ops/qsa.h"
 
+#include "core/device.h"
 #include "ops/launcher/qsa.h"
+
+#include <cstddef>
 
 #include <cmath>
 #include <cstdint>
@@ -20,6 +23,26 @@ void require(const Tensor& t, DType dtype, std::initializer_list<std::int32_t> s
     for (const auto extent : shape) { ok = ok && t.ne[i++] == extent; }
     for (; i < 4; ++i) { ok = ok && t.ne[i] == 1; }
     if (!ok) { throw std::invalid_argument(std::string(op) + ": invalid " + name); }
+}
+
+void require_hot_layer(const QsaHotCacheLayer& hot, const PagedKVBatchLayerView& cache,
+                       const char* op) {
+    const auto heads = cache.num_kv_heads;
+    const bool ok = hot.k.dtype == DType::FP8_E4M3FN && hot.v.dtype == DType::FP8_E4M3FN &&
+                    hot.k.ne[0] == 256 && hot.k.ne[1] == 4 && hot.k.ne[2] == heads &&
+                    hot.v.ne[0] == 256 && hot.v.ne[1] == 4 && hot.v.ne[2] == heads &&
+                    hot.k.ne[3] == hot.v.ne[3] && hot.k_scale.dtype == DType::FP16 &&
+                    hot.v_scale.dtype == DType::FP16 && hot.k_scale.ne[3] == hot.k.ne[3] &&
+                    hot.v_scale.ne[3] == hot.k.ne[3] && hot.slot_of.dtype == DType::I32 &&
+                    hot.block_of.dtype == DType::I32 && hot.block_of.numel() == hot.k.ne[3] &&
+                    hot.stamp.dtype == DType::I32 && hot.stamp.numel() == hot.k.ne[3] &&
+                    hot.slot_of.numel() ==
+                        std::int64_t(cache.k_pages.ne[3]) * (kPagedKVPageSize / 4) &&
+                    hot.k.data && hot.v.data && hot.k_scale.data && hot.v_scale.data &&
+                    hot.slot_of.data && hot.block_of.data && hot.stamp.data &&
+                    hot.k.is_contiguous() && hot.v.is_contiguous() &&
+                    hot.k_scale.is_contiguous() && hot.v_scale.is_contiguous();
+    if (!ok) { throw std::invalid_argument(std::string(op) + ": invalid hot cache layer"); }
 }
 
 void require_rope(std::int32_t rotary_dim, std::int32_t di, float theta, float eps,
@@ -175,8 +198,15 @@ std::size_t qsa_sparse_attention_workspace_bytes(std::int32_t q_heads, std::int3
 
 void qsa_sparse_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,
                           const Tensor& rows, const PagedKVBatchLayerView& cache, float scale,
-                          WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+                          WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
+                          const QsaHotCacheLayer* hot) {
     constexpr const char* op = "qsa_sparse_attention";
+    if (hot != nullptr) {
+        require_hot_layer(*hot, cache, op);
+        if (cache.storage != KvCacheStorage::Fp8E4M3Row256) {
+            throw std::invalid_argument("qsa_sparse_attention: a hot cache requires fp8 KV");
+        }
+    }
     const auto d = q.ne[0], heads = q.ne[1], width = q.ne[2], seqs = q.ne[3];
     if (d != 256 || cache.head_dim != 256 || cache.num_kv_heads <= 0 ||
         heads % cache.num_kv_heads || heads / cache.num_kv_heads > 16 || width <= 0 ||
@@ -205,7 +235,61 @@ void qsa_sparse_attention(const Tensor& q, const Tensor& selected, const Tensor&
         }
         scratch = workspace.alloc_bytes(bytes).data;
     }
-    detail::qsa_sparse_attention_launch(q, selected, counts, rows, cache, scale, scratch, out, stream);
+    detail::qsa_sparse_attention_launch(q, selected, counts, rows, cache, scale, scratch, out, stream,
+                                        hot);
+}
+
+void qsa_hot_invalidate(const QsaHotCacheLayer& layer, const Tensor& positions,
+                        const Tensor& valid_columns, const Tensor& rows, const Tensor& block_tables,
+                        cudaStream_t stream) {
+    constexpr const char* op = "qsa_hot_invalidate";
+    const auto seqs = positions.ne[1];
+    if (layer.slot_of.data == nullptr || positions.dtype != DType::I32 || !positions.is_contiguous() ||
+        positions.data == nullptr || positions.ne[2] != 1 || rows.dtype != DType::I32 ||
+        rows.numel() != seqs || rows.data == nullptr || block_tables.dtype != DType::I32 ||
+        block_tables.data == nullptr || block_tables.ne[2] != 1) {
+        throw std::invalid_argument(std::string(op) + ": invalid operands");
+    }
+    if (valid_columns.data != nullptr &&
+        (valid_columns.dtype != DType::I32 || valid_columns.numel() != seqs)) {
+        throw std::invalid_argument(std::string(op) + ": invalid valid columns");
+    }
+    detail::qsa_hot_invalidate_launch(layer, positions, valid_columns, rows, block_tables, stream);
+}
+
+void qsa_hot_resolve(const QsaHotCacheLayer& layer, const QsaHotCacheScratch& scratch,
+                     const Tensor& selected, const Tensor& counts, const Tensor& rows,
+                     const PagedKVBatchLayerView& host_cache, cudaStream_t stream) {
+    constexpr const char* op = "qsa_hot_resolve";
+    require_hot_layer(layer, host_cache, op);
+    if (host_cache.storage != KvCacheStorage::Fp8E4M3Row256 || scratch.marker.data == nullptr ||
+        scratch.misses.data == nullptr || scratch.control.data == nullptr ||
+        scratch.control.numel() < 16 || scratch.marker.numel() != layer.slot_of.numel() ||
+        selected.dtype != DType::I32 || !selected.is_contiguous() ||
+        counts.dtype != DType::I32 || rows.dtype != DType::I32 || selected.ne[1] != counts.ne[0] ||
+        selected.ne[2] != counts.ne[1]) {
+        throw std::invalid_argument(std::string(op) + ": invalid operands");
+    }
+    detail::qsa_hot_resolve_launch(layer, scratch, selected, counts, rows, host_cache, stream);
+}
+
+void qsa_hot_flush(const QsaHotCacheLayer& layer, cudaStream_t stream) {
+    if (layer.slot_of.data == nullptr || layer.block_of.data == nullptr ||
+        layer.stamp.data == nullptr) {
+        throw std::invalid_argument("qsa_hot_flush: invalid cache");
+    }
+    detail::qsa_hot_flush_launch(layer, stream);
+}
+
+QsaHotCacheStats qsa_hot_stats(const QsaHotCacheScratch& scratch, cudaStream_t stream) {
+    if (scratch.control.data == nullptr || scratch.control.numel() < 16) {
+        throw std::invalid_argument("qsa_hot_stats: invalid scratch");
+    }
+    std::uint64_t values[4] = {};
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpy(values, static_cast<const std::byte*>(scratch.control.data) + 32,
+                          sizeof(values), cudaMemcpyDeviceToHost));
+    return {values[0], values[1], values[2], values[3]};
 }
 
 } // namespace ninfer::ops

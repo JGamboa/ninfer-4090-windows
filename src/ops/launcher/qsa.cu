@@ -415,7 +415,16 @@ __device__ __forceinline__ unsigned pack_bf16x2(float a, float b) {
     return *reinterpret_cast<const unsigned*>(&v);
 }
 
-template <bool Fp8>
+// Hot-cache token slots carry this flag; a cache slot index never reaches it.
+constexpr int kHotSlotBit = 1 << 30;
+constexpr int kHotBlock   = 4;  // tokens per hot-cache block
+constexpr int kHotBlocksPerPage = kPage / kHotBlock;
+
+// Hot = true (FP8 only): a selected token whose 4-token block is resident in the Device block
+// cache (hot_slot_of, indexed by physical block = page * 16 + block-in-page) is read from the
+// cache planes, any other token from the paged planes; the bytes are identical, so the result is
+// bit-identical to Hot = false.
+template <bool Fp8, bool Hot>
 __global__ void __launch_bounds__(kSparseThreads, 2)
     sparse_attention_kernel(const __nv_bfloat16* __restrict__ q,
                             const std::int32_t* __restrict__ selected,
@@ -427,7 +436,10 @@ __global__ void __launch_bounds__(kSparseThreads, 2)
                             const __half* __restrict__ v_scales, int kv_heads, int q_heads,
                             int width, int max_selected, float scale, int splits, int max_tiles,
                             int columns_total, float* __restrict__ partial_o,
-                            float* __restrict__ partial_ml, __nv_bfloat16* __restrict__ out) {
+                            float* __restrict__ partial_ml, __nv_bfloat16* __restrict__ out,
+                            const std::int32_t* __restrict__ hot_slot_of,
+                            const void* __restrict__ hot_k, const void* __restrict__ hot_v,
+                            const __half* __restrict__ hot_ks, const __half* __restrict__ hot_vs) {
     constexpr int D = kAttnHeadDim;
     __shared__ __align__(16) SparseShared sh;
     const int column = blockIdx.x;
@@ -483,8 +495,32 @@ __global__ void __launch_bounds__(kSparseThreads, 2)
         const std::int64_t pos = sel[index];
         const std::int32_t page =
             block_tables[static_cast<std::int64_t>(row) * logical_pages + pos / kPage];
+        if constexpr (Hot) {
+            const std::int32_t cached =
+                hot_slot_of[static_cast<std::int64_t>(page) * kHotBlocksPerPage +
+                            (pos % kPage) / kHotBlock];
+            if (cached >= 0) {
+                return ((cached * kv_heads + kvh) * kHotBlock + (pos % kHotBlock)) | kHotSlotBit;
+            }
+        }
         return static_cast<int>((static_cast<std::int64_t>(page) * kv_heads + kvh) * kPage +
                                 pos % kPage);
+    };
+    // Base pointers of one slot's K/V rows and scales (cache planes or paged planes).
+    auto fp8_row = [&](const void* paged, const void* hot, int slot) -> const __nv_fp8_e4m3* {
+        if constexpr (Hot) {
+            if (slot & kHotSlotBit) {
+                return static_cast<const __nv_fp8_e4m3*>(hot) +
+                       static_cast<std::int64_t>(slot & ~kHotSlotBit) * D;
+            }
+        }
+        return static_cast<const __nv_fp8_e4m3*>(paged) + static_cast<std::int64_t>(slot) * D;
+    };
+    auto scale_of = [&](const __half* paged, const __half* hot, int slot) -> float {
+        if constexpr (Hot) {
+            if (slot & kHotSlotBit) { return __half2float(hot[slot & ~kHotSlotBit]); }
+        }
+        return __half2float(paged[slot]);
     };
 
     for (int base = tok_lo + warp * kChunk; base < tok_hi; base += kSparseWarps * kChunk) {
@@ -501,9 +537,8 @@ __global__ void __launch_bounds__(kSparseThreads, 2)
                 uint4 packed = make_uint4(0, 0, 0, 0);
                 if (slot >= 0) {
                     const uint2 raw = *reinterpret_cast<const uint2*>(
-                        static_cast<const __nv_fp8_e4m3*>(v_pages) +
-                        static_cast<std::int64_t>(slot) * D + lane * 8);
-                    const float vs = __half2float(v_scales[slot]);
+                        fp8_row(v_pages, hot_v, slot) + lane * 8);
+                    const float vs = scale_of(v_scales, hot_vs, slot);
                     const auto* bytes = reinterpret_cast<const __nv_fp8_e4m3*>(&raw);
                     __half2 h2[4];
 #pragma unroll
@@ -525,20 +560,18 @@ __global__ void __launch_bounds__(kSparseThreads, 2)
         // K rows g and g + 8 straight into A fragments: ka[b] = K[g][32b + 8 lid .. +7].
         uint4 ka[8], kb[8];
         if constexpr (Fp8) {
-            const float ks_a = slot_a >= 0 ? __half2float(k_scales[slot_a]) : 0.0f;
-            const float ks_b = slot_b >= 0 ? __half2float(k_scales[slot_b]) : 0.0f;
+            const float ks_a = slot_a >= 0 ? scale_of(k_scales, hot_ks, slot_a) : 0.0f;
+            const float ks_b = slot_b >= 0 ? scale_of(k_scales, hot_ks, slot_b) : 0.0f;
 #pragma unroll
             for (int b = 0; b < 8; ++b) {
                 uint2 ra = make_uint2(0, 0), rb = make_uint2(0, 0);
                 if (slot_a >= 0) {
-                    ra = *reinterpret_cast<const uint2*>(
-                        static_cast<const __nv_fp8_e4m3*>(k_pages) +
-                        static_cast<std::int64_t>(slot_a) * D + 32 * b + 8 * lid);
+                    ra = *reinterpret_cast<const uint2*>(fp8_row(k_pages, hot_k, slot_a) +
+                                                         32 * b + 8 * lid);
                 }
                 if (slot_b >= 0) {
-                    rb = *reinterpret_cast<const uint2*>(
-                        static_cast<const __nv_fp8_e4m3*>(k_pages) +
-                        static_cast<std::int64_t>(slot_b) * D + 32 * b + 8 * lid);
+                    rb = *reinterpret_cast<const uint2*>(fp8_row(k_pages, hot_k, slot_b) +
+                                                         32 * b + 8 * lid);
                 }
                 const auto* ba = reinterpret_cast<const __nv_fp8_e4m3*>(&ra);
                 const auto* bb = reinterpret_cast<const __nv_fp8_e4m3*>(&rb);
@@ -714,6 +747,182 @@ std::size_t select_scores_bytes(std::int32_t ratio, std::int32_t columns, std::i
     return (static_cast<std::size_t>(nb_cap) * columns * sizeof(float) + 255) / 256 * 256;
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Device block cache of a host-resident Main KV (see QsaHotCacheLayer in ops/qsa.h).
+//
+// A step runs qsa_hot_invalidate (before the K/V write), then after select hot_mark_kernel
+// (hit/miss per selected block; misses are de-duplicated through `marker` and listed) and
+// hot_fetch_kernel (claims a slot per miss, copies the block from the paged host planes, publishes
+// it). Slots are claimed with a CAS on their stamp, so a slot used by this step (hit or already
+// claimed) is never replaced; a miss that finds no free slot is left uncached and attention reads
+// it from the paged planes. Replacement is a ring over the slots (FIFO among unprotected slots).
+// ---------------------------------------------------------------------------------------------
+constexpr int kHotCtrlStep   = 0;
+constexpr int kHotCtrlMisses = 1;
+constexpr int kHotCtrlHand   = 2;
+constexpr int kHotCtrlDone   = 3;
+constexpr int kHotFetchCtas  = 256;
+constexpr int kHotFetchThreads = 128;
+constexpr int kHotMarkThreads  = 256;
+
+struct HotStats {
+    unsigned long long selected, hits, fetched, dropped;
+};
+
+__device__ __forceinline__ HotStats* hot_stats(std::int32_t* control) {
+    return reinterpret_cast<HotStats*>(control + 8);
+}
+
+__global__ void hot_invalidate_kernel(const std::int32_t* __restrict__ positions,
+                                      const std::int32_t* __restrict__ valid,
+                                      const std::int32_t* __restrict__ rows,
+                                      const std::int32_t* __restrict__ block_tables,
+                                      int logical_pages, int width, int tokens,
+                                      std::int32_t* __restrict__ slot_of,
+                                      std::int32_t* __restrict__ block_of,
+                                      std::int32_t* __restrict__ stamp) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= tokens) return;
+    const int seq = t / width, w = t % width;
+    if (valid != nullptr && w >= valid[seq]) return;
+    const int pos = positions[t];
+    if (pos < 0) return;
+    const std::int32_t page =
+        block_tables[static_cast<std::int64_t>(rows[seq]) * logical_pages + pos / kPage];
+    if (page < 0) return;
+    const std::int64_t pb = static_cast<std::int64_t>(page) * kHotBlocksPerPage +
+                            (pos % kPage) / kHotBlock;
+    const std::int32_t s = slot_of[pb];
+    if (s >= 0) {
+        slot_of[pb]  = -1;
+        block_of[s]  = -1;
+        stamp[s]     = 0;
+    }
+}
+
+__global__ void __launch_bounds__(kHotMarkThreads)
+    hot_mark_kernel(const std::int32_t* __restrict__ selected,
+                    const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ rows,
+                    const std::int32_t* __restrict__ block_tables, int logical_pages, int width,
+                    int max_selected, const std::int32_t* __restrict__ slot_of,
+                    std::int32_t* __restrict__ stamp, std::int32_t* __restrict__ marker,
+                    std::int32_t* __restrict__ misses, int capacity,
+                    std::int32_t* __restrict__ control) {
+    const int column = blockIdx.y;
+    const int count  = counts[column];
+    const int step   = control[kHotCtrlStep] + 1;
+    const int row    = rows[column / width];
+    const std::int32_t* sel = selected + static_cast<std::int64_t>(column) * max_selected;
+    unsigned long long refs = 0, hits = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        const int token = sel[i];
+        if (i > 0 && (sel[i - 1] / kHotBlock) == token / kHotBlock) continue;
+        const std::int32_t page =
+            block_tables[static_cast<std::int64_t>(row) * logical_pages + token / kPage];
+        const std::int64_t pb = static_cast<std::int64_t>(page) * kHotBlocksPerPage +
+                                (token % kPage) / kHotBlock;
+        ++refs;
+        const std::int32_t s = slot_of[pb];
+        if (s >= 0) {
+            ++hits;
+            stamp[s] = step;
+        } else if (atomicExch(&marker[pb], step) != step) {
+            const int index = atomicAdd(&control[kHotCtrlMisses], 1);
+            if (index < capacity) misses[index] = static_cast<std::int32_t>(pb);
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        refs += __shfl_xor_sync(0xffffffffu, refs, offset);
+        hits += __shfl_xor_sync(0xffffffffu, hits, offset);
+    }
+    if ((threadIdx.x & 31) == 0 && refs != 0) {
+        HotStats* stats = hot_stats(control);
+        atomicAdd(&stats->selected, refs);
+        atomicAdd(&stats->hits, hits);
+    }
+}
+
+__global__ void __launch_bounds__(kHotFetchThreads)
+    hot_fetch_kernel(const std::int32_t* __restrict__ misses, int capacity, int slots, int heads,
+                     const std::uint8_t* __restrict__ host_k,
+                     const std::uint8_t* __restrict__ host_v,
+                     const __half* __restrict__ host_ks, const __half* __restrict__ host_vs,
+                     std::uint8_t* __restrict__ hot_k, std::uint8_t* __restrict__ hot_v,
+                     __half* __restrict__ hot_ks, __half* __restrict__ hot_vs,
+                     std::int32_t* __restrict__ slot_of, std::int32_t* __restrict__ block_of,
+                     std::int32_t* __restrict__ stamp, std::int32_t* __restrict__ control) {
+    constexpr int D = kAttnHeadDim;
+    __shared__ int chosen;
+    const int step = control[kHotCtrlStep] + 1;
+    const int total = control[kHotCtrlMisses];
+    const int count = min(total, capacity);
+    for (int m = blockIdx.x; m < count; m += gridDim.x) {
+        const std::int64_t pb = misses[m];
+        if (threadIdx.x == 0) {
+            int claimed = -1;
+            for (int tries = 0; tries < slots; ++tries) {
+                const unsigned hand = atomicAdd(reinterpret_cast<unsigned*>(&control[kHotCtrlHand]), 1u);
+                const int s         = static_cast<int>(hand % static_cast<unsigned>(slots));
+                const int old       = *reinterpret_cast<volatile std::int32_t*>(&stamp[s]);
+                if (old != step && atomicCAS(&stamp[s], old, step) == old) {
+                    claimed = s;
+                    break;
+                }
+            }
+            chosen = claimed;
+            if (claimed >= 0) {
+                const int old_block = block_of[claimed];
+                if (old_block >= 0) slot_of[old_block] = -1;
+            } else {
+                atomicAdd(&hot_stats(control)->dropped, 1ULL);
+            }
+        }
+        __syncthreads();
+        const int s = chosen;
+        if (s >= 0) {
+            const std::int64_t page = pb / kHotBlocksPerPage, in_page = pb % kHotBlocksPerPage;
+            // K and V rows of the block's 4 tokens are contiguous per head: 1024 B each.
+            for (int i = threadIdx.x; i < heads * 128; i += kHotFetchThreads) {
+                const int h = i / 128, j = i % 128, plane = j / 64, part = j % 64;
+                const std::uint8_t* src = (plane == 0 ? host_k : host_v) +
+                    ((page * heads + h) * kPage + in_page * kHotBlock) * D + part * 16;
+                std::uint8_t* dst = (plane == 0 ? hot_k : hot_v) +
+                    (static_cast<std::int64_t>(s) * heads + h) * kHotBlock * D + part * 16;
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+            }
+            for (int i = threadIdx.x; i < heads * 2; i += kHotFetchThreads) {
+                const int h = i / 2, plane = i % 2;
+                const __half* src = (plane == 0 ? host_ks : host_vs) +
+                                    (page * heads + h) * kPage + in_page * kHotBlock;
+                __half* dst = (plane == 0 ? hot_ks : hot_vs) +
+                              (static_cast<std::int64_t>(s) * heads + h) * kHotBlock;
+                *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                slot_of[pb] = s;
+                block_of[s] = static_cast<std::int32_t>(pb);
+                atomicAdd(&hot_stats(control)->fetched, 1ULL);
+            }
+        }
+        __syncthreads(); // `chosen` is reused by the next miss
+    }
+    __threadfence();
+    if (threadIdx.x == 0) {
+        if (atomicAdd(&control[kHotCtrlDone], 1) == static_cast<int>(gridDim.x) - 1) {
+            if (total > capacity) {
+                atomicAdd(&hot_stats(control)->dropped,
+                          static_cast<unsigned long long>(total - capacity));
+            }
+            control[kHotCtrlMisses] = 0;
+            control[kHotCtrlDone]   = 0;
+            control[kHotCtrlStep]   = step; // the next call uses step + 1
+            __threadfence();
+        }
+    }
+}
+
 } // namespace
 
 void qsa_prepare_query_launch(const Tensor& q, const Tensor& weight, const Tensor& positions,
@@ -806,7 +1015,8 @@ std::size_t qsa_sparse_attention_workspace_launch_bytes(std::int32_t q_heads, st
 
 void qsa_sparse_attention_launch(const Tensor& q, const Tensor& selected, const Tensor& counts,
                                  const Tensor& rows, const PagedKVBatchLayerView& cache,
-                                 float scale, void* workspace, Tensor& out, cudaStream_t stream) {
+                                 float scale, void* workspace, Tensor& out, cudaStream_t stream,
+                                 const QsaHotCacheLayer* hot) {
     const int q_heads = q.ne[1], width = q.ne[2], sequences = q.ne[3];
     const int columns = width * sequences;
     const int splits  = sparse_splits(columns, cache.num_kv_heads);
@@ -831,17 +1041,27 @@ void qsa_sparse_attention_launch(const Tensor& q, const Tensor& selected, const 
     const auto* cnt  = static_cast<const std::int32_t*>(counts.data);
     const auto* rw   = static_cast<const std::int32_t*>(rows.data);
     auto* od         = static_cast<__nv_bfloat16*>(out.data);
-    if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
-        sparse_attention_kernel<true><<<grid, kSparseThreads, 0, stream>>>(
+    if (hot != nullptr) {
+        sparse_attention_kernel<true, true><<<grid, kSparseThreads, 0, stream>>>(
             qd, sel, cnt, rw, bt, logical_pages, cache.k_pages.data, cache.v_pages.data,
             static_cast<const __half*>(cache.k_scale_pages.data),
             static_cast<const __half*>(cache.v_scale_pages.data), cache.num_kv_heads, q_heads,
-            width, selected.ne[0], scale, splits, max_tiles, columns, partial_o, partial_ml, od);
+            width, selected.ne[0], scale, splits, max_tiles, columns, partial_o, partial_ml, od,
+            static_cast<const std::int32_t*>(hot->slot_of.data), hot->k.data, hot->v.data,
+            static_cast<const __half*>(hot->k_scale.data),
+            static_cast<const __half*>(hot->v_scale.data));
+    } else if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
+        sparse_attention_kernel<true, false><<<grid, kSparseThreads, 0, stream>>>(
+            qd, sel, cnt, rw, bt, logical_pages, cache.k_pages.data, cache.v_pages.data,
+            static_cast<const __half*>(cache.k_scale_pages.data),
+            static_cast<const __half*>(cache.v_scale_pages.data), cache.num_kv_heads, q_heads,
+            width, selected.ne[0], scale, splits, max_tiles, columns, partial_o, partial_ml, od,
+            nullptr, nullptr, nullptr, nullptr, nullptr);
     } else {
-        sparse_attention_kernel<false><<<grid, kSparseThreads, 0, stream>>>(
+        sparse_attention_kernel<false, false><<<grid, kSparseThreads, 0, stream>>>(
             qd, sel, cnt, rw, bt, logical_pages, cache.k_pages.data, cache.v_pages.data, nullptr,
             nullptr, cache.num_kv_heads, q_heads, width, selected.ne[0], scale, splits, max_tiles,
-            columns, partial_o, partial_ml, od);
+            columns, partial_o, partial_ml, od, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     CUDA_CHECK(cudaGetLastError());
     if (splits > 1) {
@@ -849,6 +1069,63 @@ void qsa_sparse_attention_launch(const Tensor& q, const Tensor& selected, const 
             partial_o, partial_ml, splits, columns * q_heads, od);
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+void qsa_hot_invalidate_launch(const QsaHotCacheLayer& layer, const Tensor& positions,
+                               const Tensor& valid_columns, const Tensor& rows,
+                               const Tensor& block_tables, cudaStream_t stream) {
+    const int width  = positions.ne[0];
+    const int tokens = width * positions.ne[1];
+    hot_invalidate_kernel<<<(tokens + 127) / 128, 128, 0, stream>>>(
+        static_cast<const std::int32_t*>(positions.data),
+        static_cast<const std::int32_t*>(valid_columns.data),
+        static_cast<const std::int32_t*>(rows.data),
+        static_cast<const std::int32_t*>(block_tables.data), block_tables.ne[0], width, tokens,
+        static_cast<std::int32_t*>(layer.slot_of.data),
+        static_cast<std::int32_t*>(layer.block_of.data),
+        static_cast<std::int32_t*>(layer.stamp.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_hot_resolve_launch(const QsaHotCacheLayer& layer, const QsaHotCacheScratch& scratch,
+                            const Tensor& selected, const Tensor& counts, const Tensor& rows,
+                            const PagedKVBatchLayerView& host_cache, cudaStream_t stream) {
+    const int max_selected = selected.ne[0];
+    const int width        = counts.ne[0];
+    const int columns      = width * counts.ne[1];
+    const int capacity     = static_cast<int>(scratch.misses.numel());
+    const int slots        = layer.k.ne[3];
+    const int heads        = host_cache.num_kv_heads;
+    auto* control          = static_cast<std::int32_t*>(scratch.control.data);
+    hot_mark_kernel<<<dim3((max_selected + kHotMarkThreads - 1) / kHotMarkThreads, columns),
+                      kHotMarkThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(selected.data),
+        static_cast<const std::int32_t*>(counts.data), static_cast<const std::int32_t*>(rows.data),
+        static_cast<const std::int32_t*>(host_cache.block_tables.data),
+        host_cache.block_tables.ne[0], width, max_selected,
+        static_cast<const std::int32_t*>(layer.slot_of.data),
+        static_cast<std::int32_t*>(layer.stamp.data),
+        static_cast<std::int32_t*>(scratch.marker.data),
+        static_cast<std::int32_t*>(scratch.misses.data), capacity, control);
+    CUDA_CHECK(cudaGetLastError());
+    hot_fetch_kernel<<<kHotFetchCtas, kHotFetchThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(scratch.misses.data), capacity, slots, heads,
+        static_cast<const std::uint8_t*>(host_cache.k_pages.data),
+        static_cast<const std::uint8_t*>(host_cache.v_pages.data),
+        static_cast<const __half*>(host_cache.k_scale_pages.data),
+        static_cast<const __half*>(host_cache.v_scale_pages.data),
+        static_cast<std::uint8_t*>(layer.k.data), static_cast<std::uint8_t*>(layer.v.data),
+        static_cast<__half*>(layer.k_scale.data), static_cast<__half*>(layer.v_scale.data),
+        static_cast<std::int32_t*>(layer.slot_of.data),
+        static_cast<std::int32_t*>(layer.block_of.data),
+        static_cast<std::int32_t*>(layer.stamp.data), control);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_hot_flush_launch(const QsaHotCacheLayer& layer, cudaStream_t stream) {
+    CUDA_CHECK(cudaMemsetAsync(layer.slot_of.data, 0xFF, layer.slot_of.bytes(), stream));
+    CUDA_CHECK(cudaMemsetAsync(layer.block_of.data, 0xFF, layer.block_of.bytes(), stream));
+    CUDA_CHECK(cudaMemsetAsync(layer.stamp.data, 0, layer.stamp.bytes(), stream));
 }
 
 } // namespace ninfer::ops::detail

@@ -6,6 +6,7 @@
 
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
+#include "ninfer/ops/qsa.h"
 
 #include <cuda_runtime.h>
 
@@ -36,6 +37,14 @@ void qsa_select_launch(const Tensor& query, const Tensor& positions, const Tenso
                                                                       std::int32_t columns);
 void qsa_sparse_attention_launch(const Tensor& q, const Tensor& selected, const Tensor& counts,
                                  const Tensor& rows, const PagedKVBatchLayerView& cache,
-                                 float scale, void* workspace, Tensor& out, cudaStream_t stream);
+                                 float scale, void* workspace, Tensor& out, cudaStream_t stream,
+                                 const QsaHotCacheLayer* hot);
+void qsa_hot_invalidate_launch(const QsaHotCacheLayer& layer, const Tensor& positions,
+                               const Tensor& valid_columns, const Tensor& rows,
+                               const Tensor& block_tables, cudaStream_t stream);
+void qsa_hot_resolve_launch(const QsaHotCacheLayer& layer, const QsaHotCacheScratch& scratch,
+                            const Tensor& selected, const Tensor& counts, const Tensor& rows,
+                            const PagedKVBatchLayerView& host_cache, cudaStream_t stream);
+void qsa_hot_flush_launch(const QsaHotCacheLayer& layer, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

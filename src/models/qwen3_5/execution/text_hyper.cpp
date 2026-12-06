@@ -217,6 +217,16 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
     const Tensor valid_columns =
         active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
 
+    // Host-resident Main KV: this layer's Device block cache drops the blocks of the positions the
+    // K/V append below overwrites (the dense and sparse routes both append), so a resident block
+    // always equals the paged planes. The draft layer keeps its KV on the Device.
+    const ops::QsaHotCacheLayer* hot =
+        mtp_block_ ? nullptr : qwen4_->qsa.hot_layer(static_cast<std::uint32_t>(fidx));
+    if (hot != nullptr) {
+        ops::qsa_hot_invalidate(*hot, positions_batch, valid_columns, kv_table_rows,
+                                cache.block_tables, s);
+    }
+
     // Index keys are stored for every token so later long-context steps can select them.
     Tensor index_key = roots.index_key;
     project(u, p.indexer->key, index_key, work_, s);
@@ -260,12 +270,18 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
                         geometry,
                         static_cast<std::int32_t>(active_causal_attention_envelope_->max_visible_keys),
                         work_, selected, counts, s);
+        if (hot != nullptr) {
+            // Make the selected blocks resident (misses are read from the host planes here, hits
+            // cost nothing); attention then reads every resident block from the Device cache.
+            ops::qsa_hot_resolve(*hot, *qwen4_->qsa.hot_scratch, selected, counts, kv_table_rows,
+                                 cache, s);
+        }
         Tensor q_batch = qn.view({d, qh, width, batch});
         Tensor a_batch = attended.view({d, qh, width, batch});
         ops::qsa_sparse_attention(
             q_batch, selected, counts, kv_table_rows, cache,
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(a.head_dim))), work_, a_batch,
-            s);
+            s, hot);
     }
     ops::sigmoid_mul(gate, attended, s);
     project(attended.view({d * qh, T}), p.output, y, work_, s);

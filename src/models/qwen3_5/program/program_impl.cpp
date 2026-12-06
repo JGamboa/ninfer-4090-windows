@@ -151,6 +151,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         qwen4_state = std::make_unique<qwen3_5::Qwen4State>(
             backing, *plan.persistent.qwen4, parameters.model.config().text, *state_images,
             decoder->text_kv, decoder->mtp_cache(), device.stream);
+        if (qwen4_state->hot_scratch() != nullptr) {
+            // Writes that bypass the Ops (page zero/copy, host restore) invalidate the block cache.
+            decoder->text_kv.page_pool().set_external_write_hook(
+                [state = qwen4_state.get()](cudaStream_t stream) { state->flush_hot_cache(stream); });
+        }
         qwen4_runtime = std::make_unique<execution::Qwen4Runtime>();
         qwen4_runtime->ple.conv_states   = qwen4_state->ple_conv_states();
         qwen4_runtime->ple.staging       = qwen4_state->ple_staging();
@@ -158,6 +163,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         qwen4_runtime->ple.records       = qwen4_state->ple_records();
         qwen4_runtime->qsa.index_pages   = qwen4_state->index_pages();
         qwen4_runtime->qsa.pooled_pages  = qwen4_state->pooled_index_pages();
+        qwen4_runtime->qsa.hot_layers    = qwen4_state->hot_layers();
+        qwen4_runtime->qsa.hot_scratch   = qwen4_state->hot_scratch();
         qwen4_runtime->mtp_index_pages   = qwen4_state->mtp_index_pages();
         qwen4_runtime->mtp_pooled_pages  = qwen4_state->mtp_pooled_index_pages();
         qwen4_runtime->stream_ones       = qwen4_state->stream_ones();
@@ -618,6 +625,17 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.cuda_graph_allowance_bytes   = graph_allowance_bytes;
     out.kv_payload_bytes             = kv_payload_bytes;
     out.kv_host_resident_bytes       = host_kv_bytes;
+    if (qwen4_state && qwen4_state->hot_scratch() != nullptr) {
+        out.kv_host_cache_blocks = static_cast<std::uint32_t>(qwen4_state->hot_layers()[0].k.ne[3]);
+        try {
+            const ops::QsaHotCacheStats stats = qwen4_state->hot_cache_stats(device.stream);
+            out.kv_host_selected_blocks = stats.selected_blocks;
+            out.kv_host_hit_blocks      = stats.hit_blocks;
+            out.kv_host_fetched_blocks  = stats.fetched_blocks;
+            out.kv_host_dropped_blocks  = stats.dropped_blocks;
+        } catch (...) {
+        }
+    }
     out.text_kv_bytes                = text_kv_bytes;
     out.mtp_kv_bytes                 = mtp_kv_bytes;
     out.gdn_state_bytes              = gdn_state_bytes;

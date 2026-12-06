@@ -199,6 +199,16 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("  text kv payload", format_bytes(memory.text_kv_bytes));
     if (memory.kv_host_resident_bytes > 0) {
         print_metric("  host-resident kv (pinned)", format_bytes(memory.kv_host_resident_bytes));
+        print_metric("  kv block cache", std::to_string(memory.kv_host_cache_blocks) + " blocks/layer");
+        if (memory.kv_host_selected_blocks > 0) {
+            print_metric("  kv block hit rate",
+                         std::to_string(100.0 * static_cast<double>(memory.kv_host_hit_blocks) /
+                                        static_cast<double>(memory.kv_host_selected_blocks)) +
+                             " % of " + std::to_string(memory.kv_host_selected_blocks));
+            print_metric("  kv blocks fetched / dropped",
+                         std::to_string(memory.kv_host_fetched_blocks) + " / " +
+                             std::to_string(memory.kv_host_dropped_blocks));
+        }
     }
     if (memory.mtp_kv_bytes > 0) {
         print_metric("  mtp kv payload", format_bytes(memory.mtp_kv_bytes));
@@ -308,6 +318,7 @@ int main(int argc, char** argv) {
         engine_options.prefill_chunk      = cli.prefill_chunk;
         engine_options.kv_cache           = cli.kv_cache;
         engine_options.kv_host            = cli.kv_host;
+        engine_options.kv_host_cache_blocks = cli.kv_host_cache_blocks;
         engine_options.speculative        = cli.speculative;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_max_tokens  = cli.vision_max_tokens;

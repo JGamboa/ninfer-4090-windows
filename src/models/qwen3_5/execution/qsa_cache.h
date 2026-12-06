@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "ninfer/ops/qsa.h"
 
 #include <cstdint>
 #include <span>
@@ -25,6 +26,15 @@ struct QsaCacheView {
             throw std::logic_error("QSA index plane is not bound for this attention layer");
         }
         return index_pages[compact];
+    }
+
+    // Host-resident Main KV only: the Device block cache of each attention layer in compact order
+    // and the state they share (empty / null when the Main KV is Device-resident).
+    std::span<const ops::QsaHotCacheLayer> hot_layers;
+    const ops::QsaHotCacheScratch* hot_scratch = nullptr;
+
+    [[nodiscard]] const ops::QsaHotCacheLayer* hot_layer(std::uint32_t compact) const {
+        return compact < hot_layers.size() ? &hot_layers[compact] : nullptr;
     }
 
     [[nodiscard]] const Tensor& pooled_layer(std::uint32_t compact) const {

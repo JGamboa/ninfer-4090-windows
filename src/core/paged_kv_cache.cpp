@@ -572,6 +572,7 @@ void DeviceKVPagePool::zero_pages(std::span<const DeviceKVPageHandle> pages,
         }
         begin = end;
     }
+    if (external_write_hook_ && !pages.empty()) { external_write_hook_(stream); }
 }
 
 void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
@@ -594,6 +595,7 @@ void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle d
                 stream));
         }
     }
+    if (external_write_hook_) { external_write_hook_(stream); }
 }
 
 void DeviceKVPagePool::copy_to_host(std::span<const DeviceKVPageHandle> source,
@@ -696,6 +698,7 @@ void DeviceKVPagePool::copy_from_host(const std::byte* source, const HostKVPageL
         }
         begin = end;
     }
+    if (external_write_hook_ && !destination.empty()) { external_write_hook_(stream); }
 }
 
 std::vector<DeviceKVPageReservation>
