@@ -379,6 +379,41 @@ Supported ways to spend less, from the Op dispatch tables:
 - Not done: FP8 index plane or an index plane reduced to the pooled keys (QSA Ops and state
   layout); moving the embedding off the GPU (the gather and MTP draft run on the device).
 
+### Prefill chunk size
+
+`--prefill-chunk` is a global option (default 1024) and a larger chunk gives each routed expert
+more tokens, so Qwen4 prefill speeds up; the chunk workspace (about 155 MiB per 1024 tokens) is
+taken from the same memory as the KV pool. Prefill tok/s, RTX 4090, greedy, KV fp8, no speculation,
+mean of 3 warm runs (10K prompt is word salad, 35K and 70K are code-edit prompts):
+
+| Chunk | 10K device | 35K device | 70K device | 10K `--kv-host` | 35K `--kv-host` | 70K `--kv-host` |
+|---|---|---|---|---|---|---|
+| 1024 | 8.9k | 8.9k | 8.2k | 7.4k | 7.4k | 6.5k |
+| 2048 | 10.5k (+18 %) | 10.4k (+17 %) | 9.3k (+13 %) | 8.3k (+12 %) | 8.9k (+21 %) | 7.9k (+22 %) |
+| 3072 | 10.6k (+19 %) | 10.5k (+18 %) | 9.6k (+16 %) | 9.3k (+25 %) | 9.5k (+29 %) | 8.4k (+29 %) |
+| 4096 | 10.9k (+23 %) | 10.6k (+19 %) | 9.6k (+16 %) | 9.4k (+27 %) | 9.7k (+31 %) | 8.6k (+32 %) |
+
+Largest `--max-context` that starts with `--spec mtp --draft-tokens 2 --lm-head-draft` (device KV
+with `--kv-capacity auto`; `--kv-host`; the second figure of each pair adds `--ngram chain
+--ngram-max 15`):
+
+| Chunk | Device KV | `--kv-host` |
+|---|---|---|
+| 1024 | 106,752 / 96,768 | 331,776 / 294,912 |
+| 2048 | 93,440 / 84,224 | 241,664 / 212,992 |
+| 3072 | 81,920 / 72,960 | 184,320 / 155,648 |
+| 4096 | 71,680 / 63,232 | 139,264 / 118,784 |
+
+Greedy text over the first 64 tokens equals chunk 1024 on the two code-edit prompts at every
+chunk and mode. On the free-form 10K prompt it diverges from about the 11th token at every chunk
+larger than 1024 (a synonym; the chunked GDN state passing and the verify of near-tied tokens sum in a
+different order), so a larger chunk is numerically equivalent, not bit-identical. A 98K-token
+needle prompt with `--kv-host` answers correctly at 1024 and 4096 and prefills at 5.5k and 7.6k tok/s.
+The default stays 1024: it is the only value that starts at the 106,496-token device context, and
+the choice between prefill speed and context is the user's, not the model's. With device KV use
+`--prefill-chunk 2048` when the context is 93K or less; with `--kv-host` use 4096 up to 139K tokens
+(2048 up to 241K).
+
 ### Host-resident KV: PCIe measurement
 
 `bench/host_kv/host_kv_read_bench.cu` (CUDA runtime only; RTX 4090, PCIe 4.0 x16, Windows,
