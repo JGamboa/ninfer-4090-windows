@@ -157,6 +157,83 @@ their scores select tokens. The raw index keys and their pooled blocks live in t
 `qsa_select` scores cached pooled keys instead of re-pooling the context every step; `max_context` above 2051 needs those planes, and requires `--kv-dtype` `bf16` or `fp8` (the Row256 FP8 profile); the other KV profiles
 are rejected at startup beyond 2051 tokens.
 
+### Select score on tensor cores
+
+`score_b` of every visible block of every column is a BF16 `m16n8k16` GEMM with FP32 accumulation
+(`score_kernel` in `src/ops/launcher/qsa.cu`): the prepared query is a row-major
+`[column * 4 + head, 128]` matrix (A, held in registers per warp), the cached pooled keys are B
+(staged 64 blocks at a time by `cp.async` and read with `ldmatrix`), and the epilogue applies the ReLU,
+sums the four head rows with shuffles and writes the FP32 score of the blocks the column sees (nothing
+else; the radix select reads nothing else). Products are exact in FP32, so the score differs from a
+sequential FP32 sum only by accumulation order. `qsa_select` requires `Di % 32 == 0` (128 here) and
+heads in {1, 2, 4}; the same kernel serves prefill (wide columns per CTA) and decode/verify (one or a
+few columns, key walk spread over all warps).
+
+Why it was done (nsys, RTX 4090, KV fp8, MTP off, `--max-new 1`, share of summed GPU kernel time of the
+old SIMT kernel): 8.7 % at 35K chunk 1024 and 10.5 % at 35K chunk 2048 (351 and 359 ms), 21.2 % at 98K chunk
+1024 (2.65 s of 12.5 s) and 24.4 % at 98K chunk 2048 (2.70 s of 11.0 s); the radix `select_kernel` was
+1.2-1.4 % (avg 159 us per call at chunk 1024, 98K). `qsa_sparse_attention` is 8.6-10.5 %.
+
+Selection exactness. The selected set must equal the one of an FP32/FP64 evaluation of the same
+stored BF16 operands except for blocks tied with the 512th score within rounding.
+`ninfer_qsa_test` checks it at real shapes (4 index heads, `Di` 128, ratio 4, budget 512) against a
+naive FP64 oracle on N(0,1) BF16 operands: widths 1, 3, 64, 1024 and 2048 at 98K visible tokens and
+2048 at 262K, `--quality-scale 16` samples 2.5K columns: 0 differing blocks, although 73 of them had a
+512th/513th score gap under 1e-5 (smallest 3.7e-8 relative). On the real model (a debug build that ran
+the old SIMT kernel and the new one on every prefill call and compared the sets, 10 QSA layers, KV
+fp8, greedy; the oracle for a differing pair is FP64 on the stored BF16 query and pooled keys):
+
+| Prompt (chunk) | Column-layers compared | Differing sets | Blocks differing | FP64 prefers TC / SIMT | FP64 gap of the swapped pair |
+|---|---:|---:|---:|---|---|
+| 10K word salad (1024) | 82,520 | 19 (0.023 %) | 19 | 8 / 11 | all < 1e-6 relative |
+| 35K code edit (1024) | 334,020 | 53 (0.016 %) | 53 | 23 / 30 | all < 1e-6 |
+| 35K code edit (2048) | 334,020 | 58 (0.017 %) | 58 | 25 / 33 | all < 1e-6 |
+| 65K needle (2048) | 628,290 | 90 (0.014 %) | 90 | 44 / 46 | all < 1e-6 |
+| 98K needle (1024) | 962,180 | 152 (0.016 %) | 152 | 74 / 77 (1 equal) | all < 1e-6, 95 % of pairs in 1e-8 to 1e-6 |
+
+Every difference is one swapped block at the cut (score gap 1e-8 to 1e-6, FP32 resolution), and the
+FP64 oracle prefers the new and the old kernel about equally often, so neither is more exact. Scores
+far from the cut differ by up to 5e-4 relative on small values (accumulation order of terms of
+mixed sign); they do not reach the selection.
+
+Measured (`ninfer_qsa_test --bench`, one layer, FP32 scores written for every column, random data,
+every column sees all visible tokens, so prefill figures are the worst case of a chunk at the end of
+the context): select (score plus radix) 34.9 to 28.3 us at 32K, 111.8 to 83.6 us at 128K and 215.5 to
+154.0 us at 256K for one column; for a 1024-column chunk 3.79 ms to 0.44 ms at 64K and 5.75 ms to 0.63 ms
+at 98K; 2048 columns 11.41 ms to 1.15 ms at 98K and 30.64 ms to 3.15 ms at 262K.
+
+End to end (RTX 4090, KV fp8, greedy, MTP off, no thinking, 64 new tokens, runs 2-3 of 3 averaged; the
+old SIMT kernel and the new one alternate run by run; prompts: 10K word salad, 35K code edit, 65K and
+98K needle ledgers; `--kv-host` with its default staging). Prefill tok/s base to tensor-core score
+(gain), and decode tok/s of the same runs:
+
+| Prompt tokens | Chunk | Device prefill | Device decode | `--kv-host` prefill | `--kv-host` decode |
+|---:|---:|---|---|---|---|
+| 10,303 | 1024 | 8.38k to 8.49k (+1 %, noise) | 158.8 to 161.6 | 7.36k to 7.33k (0 %) | 156.1 to 158.9 |
+| 10,303 | 2048 | 10.27k to 10.50k (+2 %) | 158.5 to 161.3 | 8.21k to 8.43k (+3 %) | 156.0 to 158.9 |
+| 35,453 | 1024 | 8.85k to 9.68k (+9.4 %) | 154.6 to 159.3 | 7.27k to 7.76k (+6.7 %) | 150.5 to 155.1 |
+| 35,453 | 2048 | 10.15k to 11.45k (+12.8 %) | 154.2 to 159.2 | 8.68k to 9.51k (+9.6 %) | 150.1 to 154.6 |
+| 64,880 | 1024 | 8.26k to 9.63k (+16.6 %) | 148.6 to 153.4 | 6.39k to 7.14k (+11.8 %) | 137.8 to 142.4 |
+| 64,880 | 2048 | 9.60k to 11.45k (+19.3 %) | 148.2 to 152.6 | 7.91k to 9.11k (+15.2 %) | 137.9 to 142.1 |
+| 98,269 | 1024 | 7.67k to 9.52k (+24.2 %) | 144.6 to 151.7 | 5.55k to 6.46k (+16.5 %) | 135.6 to 141.3 |
+| 98,269 | 2048 | 8.73k to 11.20k (+28.2 %) | 144.1 to 150.1 | 7.00k to 8.54k (+22.0 %) | 135.1 to 140.8 |
+
+The 35K, 65K and 98K runs generate the same 64 tokens as the old kernel in every run, device and
+`--kv-host`, and the 65K and 98K needle prompts answer correctly in both. The 10K word-salad text
+differs from the old kernel (deterministic per binary): that prompt already differs between chunk
+sizes (see "Prefill chunk size"), so one swapped near-tie block at the cut moves its greedy path. With `--spec mtp --draft-tokens 2 --lm-head-draft` (verify width 3, 200 new tokens, chunk 1024, run 2
+of 2) the text and the acceptance rate are identical to the old kernel and decode tok/s moves from 323.2
+to 334.3 (35K device), 313.0 to 322.8 (35K `--kv-host`), 253.8 to 266.0 (98K device) and 223.3 to 232.8
+(98K `--kv-host`); prefill +9.4 %, +7.6 %, +26.7 % and +18.4 %. Quick-corpus perplexity
+(`ninfer-perplexity --quick --kv-dtype fp8`, context 4096, stride 2048, 261,217 tokens): 5.338486 with
+the old kernel, 5.338581 with the new one (+0.002 %; the four domains move by at most 0.003 relative).
+After the change an nsys of the 98K prompt shows the score at 1.5 % of GPU kernel time (153 ms, 160 us per
+call at chunk 1024; 145 ms, 296 us at chunk 2048) and the radix select at 1.5-1.8 %, against 21-24 %
+for the old score: the indexer is no longer a long-context cost, `qsa_sparse_attention` (10.8-12.5 %)
+is the largest remaining context-linear kernel. Gains
+track the score share measured above (the context-linear cost left is `qsa_sparse_attention`, the MoE
+and projections). Decode gains come from the faster select at long contexts.
+
 ## Sparse MoE
 
 Identical to Qwen3.5 MoE: softmax over all 256 router logits, top-8, renormalize
@@ -384,7 +461,9 @@ Supported ways to spend less, from the Op dispatch tables:
 `--prefill-chunk` is a global option (default 1024) and a larger chunk gives each routed expert
 more tokens, so Qwen4 prefill speeds up; the chunk workspace (about 155 MiB per 1024 tokens) is
 taken from the same memory as the KV pool. Prefill tok/s, RTX 4090, greedy, KV fp8, no speculation,
-mean of 3 warm runs (10K prompt is word salad, 35K and 70K are code-edit prompts):
+mean of 3 warm runs (10K prompt is word salad, 35K and 70K are code-edit prompts). These tables were
+measured with the SIMT select score; "Select score on tensor cores" above has the current prefill figures
+at 10K to 98K:
 
 | Chunk | 10K device | 35K device | 70K device | 10K `--kv-host` | 35K `--kv-host` | 70K `--kv-host` |
 |---|---|---|---|---|---|---|
@@ -455,7 +534,8 @@ to the paged GPU path (`ninfer_qsa_hot_test`: cold, warm and mixed caches, cache
 working set, rewrite plus invalidation, block and page edges).
 
 RTX 4090, PCIe 4.0 x16, KV fp8, greedy, MTP off, median of warm runs (runs 2-3 of 3; run 1 is
-warm-up), tok/s (decode / prefill). `--kv-host` rows at 65K and 98K use the default staging of 131072
+warm-up), tok/s (decode / prefill), measured with the SIMT select score (chunk 1024; the tensor-core
+score raises 98K to 9.5k device and 6.5k `--kv-host` prefill, see "Select score on tensor cores"). `--kv-host` rows at 65K and 98K use the default staging of 131072
 blocks; the 31.5K row is the same setting:
 
 | Prompt tokens | Device | `--kv-host` |
