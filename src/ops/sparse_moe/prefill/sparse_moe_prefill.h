@@ -16,13 +16,14 @@ namespace ninfer::ops::detail {
 // RTX 5090 codec frontiers balance trace-like and independent expert distributions. The public
 // workspace query starts at the earliest codec-specific prefill route.
 inline constexpr std::int32_t kSparseMoePrefillWorkspaceMin = 20;
+inline constexpr std::int32_t kSparseMoePrefillQ4Q4Min      = 47;
 inline constexpr std::int32_t kSparseMoePrefillQ4Q5Min      = 47;
 inline constexpr std::int32_t kSparseMoePrefillQ4Q6Min      = 47;
 inline constexpr std::int32_t kSparseMoePrefillQ8Q8Min      = 20;
 inline constexpr std::int32_t kSparseMoePrefillWideMin      = 768;
 inline constexpr std::int32_t kSparseMoePrefillSliceMax     = 4096;
 inline constexpr std::int32_t kSparseMoeRouteTileTokens     = 8;
-// With an AllowA8 permission the routed Q4 gate/up and Q5/Q6 down quantize their activation from
+// With an AllowA8 permission the routed Q4 gate/up and Q4/Q5/Q6 down quantize their activation from
 // this many columns of a slice on (op-development.md section 6.4).
 inline constexpr std::int32_t kSparseMoeA8MinTokens = 129;
 // 257 logits padded to a 16-byte-aligned per-token stride.

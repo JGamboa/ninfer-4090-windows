@@ -2,6 +2,7 @@
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
 
 #include "core/layout.h"
+#include "ops/sparse_moe/sparse_moe_profile.h"
 
 #include <stdexcept>
 
@@ -25,12 +26,8 @@ SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType r
     if (!sparse_moe_uses_small_t(tokens)) {
         throw std::invalid_argument("sparse_moe small-T: unsupported token count");
     }
-    const bool main_profile =
-        routed_gate_up == QType::Q4_G64_FP16 &&
-        (routed_down == QType::Q5_G64_FP16 || routed_down == QType::Q6_G64_FP16);
-    const bool mtp_profile =
-        routed_gate_up == QType::Q8_G32_FP16 && routed_down == QType::Q8_G32_FP16;
-    if (!main_profile && !mtp_profile) {
+    const bool mtp_profile = sparse_moe_mtp_profile(routed_gate_up, routed_down);
+    if (!sparse_moe_main_profile(routed_gate_up, routed_down) && !mtp_profile) {
         throw std::invalid_argument("sparse_moe small-T: unsupported routed codec profile");
     }
 
@@ -54,7 +51,7 @@ SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType r
     // its own crossover, taken where Rows2 is weakest - every token sharing one set of eight
     // experts. Neither value regresses at 1975 MHz or at 2810 MHz; the crossover moves right with
     // SM clock because the cost is SM-side, so the lower-clocked card binds.
-    if (routed_down == QType::Q5_G64_FP16) {
+    if (routed_down == QType::Q5_G64_FP16 || routed_down == QType::Q4_G64_FP16) {
         plan.d4_schedule = tokens <= 2    ? SparseMoeSmallTD4Schedule::Rows1
                            : tokens <= 17 ? SparseMoeSmallTD4Schedule::Rows2
                                           : SparseMoeSmallTD4Schedule::Rows4;

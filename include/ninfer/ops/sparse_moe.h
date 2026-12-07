@@ -19,7 +19,7 @@ struct SparseMoeWeights {
     Weight shared_gate_up;
     Weight shared_down;
     // The activation permission of the routed banks (docs/maintainer/op-development.md section
-    // 6.4): with AllowA8, a Q4 gate/up quantizes x and a Q5/Q6 down quantizes the SwiGLU output
+    // 6.4): with AllowA8, a Q4 gate/up quantizes x and a Q4/Q5/Q6 down quantizes the SwiGLU output
     // per token and 64-column group from 129 columns on. The shared expert stays A16.
     LinearPolicy routed_gate_up_policy = LinearPolicy::A16Only;
     LinearPolicy routed_down_policy    = LinearPolicy::A16Only;
@@ -72,7 +72,7 @@ struct SparseMoeHints {
  *
  * The five weights have the exact registered shapes: BF16 router/shared gate [257,2048], routed
  * gate/up [256*1024,2048], routed down [256*2048,512], shared gate/up [1024,2048], and shared down
- * [2048,512]. Admitted codec profiles are Q4+Q5, Q4+Q6, and Q8+Q8 for the two routed banks; both
+ * [2048,512]. Admitted codec profiles (gate/up + down) are Q4+Q4, Q4+Q5, Q4+Q6, and Q8+Q8 for the two routed banks; both
  * shared banks are Q8. Expert e directly selects its stored row spans; no selected-weight gather
  * or repack occurs.
  *

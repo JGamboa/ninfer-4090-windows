@@ -2,6 +2,7 @@
 #include "ops/sparse_moe/prefill/sparse_moe_prefill.h"
 
 #include "core/layout.h"
+#include "ops/sparse_moe/sparse_moe_profile.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -11,6 +12,7 @@ namespace {
 
 std::int32_t prefill_min_tokens(QType routed_gate_up, QType routed_down) noexcept {
     if (routed_gate_up == QType::Q4_G64_FP16) {
+        if (routed_down == QType::Q4_G64_FP16) { return kSparseMoePrefillQ4Q4Min; }
         if (routed_down == QType::Q5_G64_FP16) { return kSparseMoePrefillQ4Q5Min; }
         if (routed_down == QType::Q6_G64_FP16) { return kSparseMoePrefillQ4Q6Min; }
     }
@@ -31,9 +33,7 @@ bool sparse_moe_uses_prefill(std::int32_t tokens, QType routed_gate_up,
 SparseMoePrefillA8 sparse_moe_prefill_a8(QType routed_gate_up, QType routed_down,
                                          LinearPolicy gate_up_policy,
                                          LinearPolicy down_policy) noexcept {
-    const bool q4_profile =
-        routed_gate_up == QType::Q4_G64_FP16 &&
-        (routed_down == QType::Q5_G64_FP16 || routed_down == QType::Q6_G64_FP16);
+    const bool q4_profile = sparse_moe_main_profile(routed_gate_up, routed_down);
     return {q4_profile && allows_a8(gate_up_policy), q4_profile && allows_a8(down_policy)};
 }
 
