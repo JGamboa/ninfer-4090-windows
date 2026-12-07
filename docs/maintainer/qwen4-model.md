@@ -632,6 +632,16 @@ and prudent, 186K tokens (context 196,608) on prudent, 213K tokens (context 229,
 for 1.16 GiB (prudent) and 0.6 % for 1.34 GiB (all layers) of device memory; the three official Q6 layers
 account for about 0.2 % of the 0.6 %.
 
+The prudent variant is published as `qwen4_35b_a3b_longctx.ninfer` (converted from the BF16 checkpoint of
+2026-12-07 with `qwen4_expertdq4_override.py`; SHA-256 of the two files in the Hugging Face card). Checked
+before publishing with the `main` binary after the embedding, A8, tile and MTP merges: quick perplexity
+5.358690 (identical to the table above), a chat run at 299.6 tok/s with MTP 3 + chain, a needle prompt of
+159,825 tokens answered correctly at `--max-context` 160,000, and the largest `--max-context` that starts with
+MTP 3 + `--ngram chain --ngram-max 15`, `--lm-head-draft`, chunk 1024, KV fp8 on the device: 184,320 tokens
+(185,344 fails) against 106,496 for the default artifact (107,520 fails). With MTP 2 and no chain the
+measured limit is 203,776 (140,288 for the default), so the MTP 3 + chain configuration recommended for
+edits gives up about 19K to 34K tokens of context.
+
 ### Embedding in pinned host memory
 
 `text/token_embedding` (Q8 `[248320, 2048]`: 508 MiB of codes plus 32 MiB of FP16 group scales,

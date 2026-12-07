@@ -8,18 +8,22 @@ Architecture, memory budget and every measurement table are in the
 ## Artifact
 
 [jgamboa/Qwen4-35B-A3B-NInfer-4090](https://huggingface.co/jgamboa/Qwen4-35B-A3B-NInfer-4090):
-`qwen4_35b_a3b.ninfer` plus `qwen4_35b_a3b.ninfer.part-0001`. Keep both files in the same folder
-(the first refers to the second by name). The file holds text, the vision tower, the official MTP
+three variants, each a pair of files (`<name>.ninfer` plus `<name>.ninfer.part-0001`; keep both files of a
+pair in the same folder, the first refers to the second by name). Pick one pair, see
+[Artifact options](#artifact-options). Each file holds text, the vision tower, the official MTP
 layer and an indexed proposal head; the vision tower loads only with `--vision`, the MTP layer and
 head only with `--spec mtp`.
 
 Converted by this project from the official BF16 checkpoint
 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0) with the `qwen4_35b_a3b`
-recipe; the 40 GiB download is two files:
+recipe; each pair is about 40 GiB (the long-context pair 39 GiB). Download only the pair you want:
 
 ```powershell
-hf download jgamboa/Qwen4-35B-A3B-NInfer-4090 --local-dir E:\models\qwen4
+hf download jgamboa/Qwen4-35B-A3B-NInfer-4090 --local-dir E:\models\qwen4 `
+  --include "qwen4_35b_a3b.ninfer*"
 ```
+
+Replace the pattern with `qwen4_35b_a3b_a8.ninfer*` or `qwen4_35b_a3b_longctx.ninfer*` for the other variants.
 
 ### Artifact options
 
@@ -29,15 +33,16 @@ conversion recipe, and each is a separate file pair (the converter writes them w
 
 | Variant | Where | What changes | Measured effect (RTX 4090) |
 |---|---|---|---|
-| `qwen4_35b_a3b.ninfer` (default) | published | the recipe described above | reference figures in this guide |
+| `qwen4_35b_a3b.ninfer` (default) | published | the recipe described above | reference figures in this guide; largest context on the GPU 106,496 tokens with MTP 3 + chain |
 | `qwen4_35b_a3b_a8.ninfer` (A8 prefill) | published, same Hugging Face repo | same stored weights; the converter grants the int8-activation route (A8) to the Q8 attention/GDN projections and the routed experts | prefill +9 to +17 % (10K to 70K, device or `--kv-host`, any chunk); decode and memory unchanged; perplexity 5.3423 against 5.3381 (+0.08 %); greedy text can differ after a few tokens on near-ties |
 | IQ4_NL format for the n-gram table (`tools/convert/qwen4_ple_iq4_override.py`) | convert it yourself, not published | the n-gram table is stored in 4-bit blocks instead of FP8; the file goes from 40 to 32 GB, with the same drop in host RAM | perplexity +0.03 %; decode equal; saves host RAM, not VRAM |
-| Expert down in Q4 (`tools/convert/qwen4_expertdq4_override.py`; `qwen4_expertdq4_all_override.py` for every layer) | convert it yourself, not published | the routed experts' down banks in Q4 instead of Q5/Q6 (-1.16 GiB on the GPU; -1.34 GiB for all layers) | largest context on the 4090 (MTP 2, FP8 KV) 140,288 -> 203,776 (231,424 for all layers); perplexity +0.38 % (+0.58 % all layers); decode equal |
+| `qwen4_35b_a3b_longctx.ninfer` (expert down in Q4; `tools/convert/qwen4_expertdq4_override.py`) | published, same Hugging Face repo | the routed experts' down banks in Q4 instead of Q5/Q6, except layers 34, 38 and 39 (-1.16 GiB on the GPU); `qwen4_expertdq4_all_override.py` converts every layer (-1.34 GiB, not published) | largest context on the GPU (MTP 3 + chain, FP8 KV) 106,496 -> 184,320 tokens (MTP 2, no chain: 140,288 -> 203,776, and 231,424 for all layers); perplexity 5.3587 against 5.3386 (+0.38 %; +0.58 % all layers); decode and prefill equal; greedy text differs from the default on near-ties; needle prompt of 159,825 tokens answered correctly |
 | Dense Q6 (`tools/convert/qwen4_densequant.py`, branch `densequant`) | not published, not merged | dense projections in Q6 instead of Q8 (-367 MB on the GPU) | decode +2 %, prefill -3 to -6 %; not recommended unless the context gain matters |
 
 **MTP weights of 2026-12-07.** Qwen republished the `mtp.*` weights of Qwen/Qwen4-35B-A3B (commit `e45bb95`,
-"Update MTP weights (1207)"); nothing else in the checkpoint changed. The published files were converted
-with the earlier MTP weights. `tools/convert/qwen4_mtp_update.py` swaps only the 28 MTP objects of an existing
+"Update MTP weights (1207)"); nothing else in the checkpoint changed. All three published pairs carry the
+updated layer. Files converted earlier (for example your own) keep the earlier MTP weights;
+`tools/convert/qwen4_mtp_update.py` swaps only the 28 MTP objects of an existing
 file (default or A8) for the updated layer and leaves the other 1,291 objects identical byte for byte
 ([weight conversion](weight-conversion.md)); decode without speculation, perplexity (5.3386 quick corpus) and
 every non-MTP byte are unchanged. With the updated layer the draft is accepted further
@@ -45,8 +50,9 @@ every non-MTP byte are unchanged. With the updated layer the draft is accepted f
 the earlier MTP weights stays `--draft-tokens 2`.
 
 Pick the A8 file when prompts are long and prefill dominates (document or repository analysis);
-for chat and short prompts it makes no difference. Both published files run with the same
-flags and the same binaries; the A8 route only activates with a file converted with the A8 override.
+for chat and short prompts it makes no difference. Pick the long-context file when you need more than
+about 106K tokens on the GPU without `--kv-host` (it costs 0.38 % of perplexity). All published files run with
+the same flags and the same binaries; the A8 route only activates with a file converted with the A8 override.
 
 Memory needs:
 
@@ -71,7 +77,7 @@ artifact instead of 42.9 GB) using `tools/convert/qwen4_ple_iq4_override.py`, se
 ```powershell
 .\build\apps\ninfer.exe qwen4_35b_a3b.ninfer --prompt "Explain CUDA graphs." `
   --kv-dtype fp8 --max-context 32768 `
-  --spec mtp --draft-tokens 2 --lm-head-draft
+  --spec mtp --draft-tokens 3 --lm-head-draft
 ```
 
 Image input: add `--vision` and pass `--messages chat.json` (see [CLI](cli.md)). Contexts above
@@ -93,8 +99,10 @@ faster on code edits (450 against 387 tok/s alone, 632 against 573 with the chai
 `--draft-tokens 5 --ngram chain` reached 688 tok/s on the 8K edit prompts, but it costs 0.25 GiB more
 runtime memory than 3 and chat gets slower (262 tok/s). `--draft-tokens 3` adds about 0.16 GiB to the runtime
 reservation over 2 (0.36 GiB with the chain, at `--max-context` 40,960), so the largest context that
-starts is lower than the figures below, which were measured with 2 (not re-measured). `--ngram chain` leaves chat
-unchanged and costs about 150 MiB of runtime memory, so with device KV the largest context that
+starts is lower than the figures in the table below, which were measured with 2. Measured with MTP 3 +
+`--ngram chain --ngram-max 15`, chunk 1024, KV fp8, device KV: **106,496 tokens** on the default and A8 files
+and **184,320** on the long-context file (`--max-context` 107,520 and 185,344 fail). `--ngram chain` leaves chat
+unchanged and costs about 150 MiB of runtime memory, so with MTP 2 and device KV the largest context that
 starts drops from 140,288 to 130,048 tokens.
 
 ### KV in host RAM (`--kv-host`)
