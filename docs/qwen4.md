@@ -21,6 +21,23 @@ recipe; the 40 GiB download is two files:
 hf download jgamboa/Qwen4-35B-A3B-NInfer-4090 --local-dir E:\models\qwen4
 ```
 
+### Artifact options
+
+All variants are the same model converted from the same checkpoint; they differ only in the
+conversion recipe, and each is a separate file pair (the converter writes them with
+`tools/convert`, see [weight conversion](weight-conversion.md)).
+
+| Variant | Where | What changes | Measured effect (RTX 4090) |
+|---|---|---|---|
+| `qwen4_35b_a3b.ninfer` (default) | published | the recipe described above | reference figures in this guide |
+| `qwen4_35b_a3b_a8.ninfer` (A8 prefill) | published, same Hugging Face repo | same stored weights; the converter grants the int8-activation route (A8) to the Q8 attention/GDN projections and the routed experts | prefill +9 to +17 % (10K to 70K, device or `--kv-host`, any chunk); decode and memory unchanged; perplexity 5.3423 against 5.3381 (+0.08 %); greedy text can differ after a few tokens on near-ties |
+| IQ4_NL format for the n-gram table (`tools/convert/qwen4_ple_iq4_override.py`) | convert it yourself, not published | the n-gram table is stored in 4-bit blocks instead of FP8; the file goes from 40 to 32 GB, with the same drop in host RAM | perplexity +0.03 %; decode equal; saves host RAM, not VRAM |
+| Dense Q6 (`tools/convert/qwen4_densequant.py`, branch `densequant`) | not published, not merged | dense projections in Q6 instead of Q8 (-367 MB on the GPU) | decode +2 %, prefill -3 to -6 %; not recommended unless the context gain matters |
+
+Pick the A8 file when prompts are long and prefill dominates (document or repository analysis);
+for chat and short prompts it makes no difference. Both published files run with the same
+flags and the same binaries; the A8 route only activates with a file converted with the A8 override.
+
 Memory needs:
 
 | Resource | Amount |
