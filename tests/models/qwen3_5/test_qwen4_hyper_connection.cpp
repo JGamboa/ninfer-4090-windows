@@ -5,9 +5,13 @@
 // projections -> gates -> stream mix, and the PLE stage including the convolution window carried
 // across calls.
 #include "models/qwen3_5/execution/hyper_connection.h"
+#include "models/qwen3_5/execution/linear.h"
+#include "models/qwen3_5/execution/workspace.h"
 #include "ops/direct_bf16_weight.h"
 #include "ops/op_tester.h"
+#include "ops/quantized_weight.h"
 
+#include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/ple.h"
 
 #include <cuda_fp8.h>
@@ -32,6 +36,8 @@ constexpr std::int32_t kStreams = 4;
 constexpr std::int32_t kRank    = 256;
 constexpr std::int32_t kWidth   = kStreams * kHidden;
 constexpr float kEps            = 1.0e-6F;
+constexpr std::int32_t kBitwiseMaxTokens = 4; // fused == composed bit for bit up to here
+constexpr std::int32_t kFusedMaxTokens = 8; // hyper_gated_residual_supported column limit
 
 // Intermediates (normalized rows, projections, gates) round to BF16 several times in the Ops, so
 // the composition is compared with the reduction criterion rather than pointwise.
@@ -173,6 +179,146 @@ int gated_residual_case(std::int32_t t, bool with_inject, std::uint32_t seed) {
     return failures;
 }
 
+// The checkpoint's mixer formats: Q8 down and up, BF16 inject. Calls of up to kFusedMaxTokens
+// columns take the fused two-launch route; wider ones compose the Ops. Both are checked against the
+// FP64 formula over the decoded Q8 codes and scales, and the fused route is additionally required
+// to be bitwise equal to the composed route it replaces.
+void composed_gated_residual(const TextConfig& config, const GatedResidualParameters& p,
+                             const Tensor& x, Tensor& mixed, Tensor* inject,
+                             WorkspaceArena& workspace, cudaStream_t stream) {
+    const auto streams = static_cast<std::int32_t>(config.hyper_connection->streams);
+    auto scope         = workspace.scope();
+    auto roots         = workspace::gated_residual(workspace, config, x.ne[1], inject != nullptr);
+    ops::grouped_rmsnorm(x, p.norm, streams, config.rms_norm_eps, roots.normalized, stream);
+    project(roots.normalized, p.down, roots.down, workspace, stream);
+    if (inject != nullptr) {
+        project(roots.normalized, *p.inject, roots.inject_logits, workspace, stream);
+    }
+    Tensor no_inject;
+    ops::hyper_connection_gates(roots.down, roots.inject_logits, streams, roots.hidden,
+                                inject != nullptr ? *inject : no_inject, stream);
+    project(roots.hidden, p.up, roots.logits, workspace, stream);
+    ops::hyper_connection_mix(roots.normalized, roots.logits, streams, mixed, stream);
+}
+
+int gated_residual_q8_case(std::int32_t t, bool with_inject, std::uint32_t seed) {
+    const std::string label = std::string("gated_residual q8 ") + (with_inject ? "mixer" : "final") +
+                              " T=" + std::to_string(t);
+    const TextConfig config = make_config();
+    const auto x_host       = random_bf16(static_cast<std::size_t>(kWidth) * t, seed, -6.0F, 6.0F);
+    const auto norm_host    = random_bf16(kWidth, seed + 1, -0.5F, 0.5F);
+    std::vector<float> down_source(static_cast<std::size_t>(kRank) * kWidth);
+    std::vector<float> up_source(static_cast<std::size_t>(kWidth) * kRank);
+    fill_uniform(down_source, seed + 2, -0.04F, 0.04F);
+    fill_uniform(up_source, seed + 3, -0.25F, 0.25F);
+    const auto down_packed = quantized_weight::pack_q8_g32_row_split(down_source, kRank, kWidth);
+    const auto up_packed   = quantized_weight::pack_q8_g32_row_split(up_source, kWidth, kRank);
+    DeviceBuffer down_device(down_packed.payload.size());
+    DeviceBuffer up_device(up_packed.payload.size());
+    down_device.copy_from_host(down_packed.payload.data(), down_packed.payload.size());
+    up_device.copy_from_host(up_packed.payload.data(), up_packed.payload.size());
+    DeviceWeight inject(direct_bf16_weight::make_patterned(kStreams, kWidth, seed + 4));
+
+    auto dx    = upload_bf16(x_host);
+    auto dnorm = upload_bf16(norm_host);
+    GatedResidualParameters parameters;
+    parameters.norm        = bf16_tensor(dnorm, {kWidth});
+    parameters.down.weight = down_packed.device_weight(down_device.p);
+    parameters.up.weight   = up_packed.device_weight(up_device.p);
+    if (with_inject) { parameters.inject = LinearParameters{inject.view(), {}}; }
+    const bool fused = ops::hyper_gated_residual_supported(
+        parameters.down.weight, with_inject ? &parameters.inject->weight : nullptr,
+        parameters.up.weight, t);
+
+    GuardedDeviceBuffer dmixed(static_cast<std::size_t>(kHidden) * t * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dmixed_ref(static_cast<std::size_t>(kHidden) * t * sizeof(std::uint16_t));
+    DeviceBuffer dinject(static_cast<std::size_t>(kStreams) * t * sizeof(float));
+    DeviceBuffer dinject_ref(static_cast<std::size_t>(kStreams) * t * sizeof(float));
+    Tensor x         = bf16_tensor(dx, {kWidth, t});
+    Tensor mixed     = bf16_tensor(dmixed, {kHidden, t});
+    Tensor mixed_ref = bf16_tensor(dmixed_ref, {kHidden, t});
+    Tensor inject_out(dinject.p, DType::FP32, {kStreams, t});
+    Tensor inject_ref(dinject_ref.p, DType::FP32, {kStreams, t});
+    WorkspaceArena workspace(256ULL << 20);
+    gated_residual(config, parameters, x, mixed, with_inject ? &inject_out : nullptr, workspace,
+                   nullptr);
+    composed_gated_residual(config, parameters, x, mixed_ref, with_inject ? &inject_ref : nullptr,
+                            workspace, nullptr);
+    cuda_synchronize();
+
+    int failures = 0;
+    if (fused != (t <= kFusedMaxTokens)) {
+        std::cerr << label << ": fused-route selection disagrees with the column limit\n";
+        ++failures;
+    }
+    // Up to four columns the composed route's mixers are the same SIMT GEMV schedules the fused
+    // kernels reproduce, so the results are bitwise equal; from five columns the composed up-mixer
+    // is a tensor-core tile with another summation order, and only the FP64 oracle below applies.
+    if (fused && t <= kBitwiseMaxTokens) {
+        const auto a = from_device<std::uint16_t>(dmixed.data(), static_cast<std::size_t>(kHidden) * t);
+        const auto b = from_device<std::uint16_t>(dmixed_ref.data(), static_cast<std::size_t>(kHidden) * t);
+        if (a != b) {
+            std::cerr << label << ": fused mixed output differs from the composed route\n";
+            ++failures;
+        }
+        if (with_inject) {
+            const auto fa = from_device<float>(dinject.p, static_cast<std::size_t>(kStreams) * t);
+            const auto fb = from_device<float>(dinject_ref.p, static_cast<std::size_t>(kStreams) * t);
+            if (fa != fb) {
+                std::cerr << label << ": fused inject weights differ from the composed route\n";
+                ++failures;
+            }
+        }
+    }
+
+    const auto q8_matvec = [](const quantized_weight::PackedWeight& w, const std::vector<double>& v) {
+        std::vector<double> out(static_cast<std::size_t>(w.weight.n), 0.0);
+        for (int r = 0; r < w.weight.n; ++r) {
+            double sum = 0.0;
+            for (int k = 0; k < w.weight.k; ++k) {
+                sum += quantized_weight::logical_weight_fp64(w, r, k) * v[static_cast<std::size_t>(k)];
+            }
+            out[static_cast<std::size_t>(r)] = sum;
+        }
+        return out;
+    };
+    std::vector<double> expected_mixed(static_cast<std::size_t>(kHidden) * t);
+    std::vector<double> expected_inject(static_cast<std::size_t>(kStreams) * t);
+    const auto x_double = bf16_values(x_host);
+    for (int c = 0; c < t; ++c) {
+        const auto n = grouped_norm(&x_double[static_cast<std::size_t>(c) * kWidth],
+                                    norm_host.data(), kStreams, kHidden);
+        auto d = q8_matvec(down_packed, n);
+        for (auto& value : d) { value = silu(value / kStreams); }
+        const auto logits = q8_matvec(up_packed, d);
+        for (int h = 0; h < kHidden; ++h) {
+            double sum = 0.0;
+            for (int s = 0; s < kStreams; ++s) {
+                sum += sigmoid(logits[static_cast<std::size_t>(s) * kHidden + h]) *
+                       n[static_cast<std::size_t>(s) * kHidden + h];
+            }
+            expected_mixed[static_cast<std::size_t>(c) * kHidden + h] = sum / kStreams;
+        }
+        if (with_inject) {
+            const auto b = matvec(inject.host, n);
+            for (int s = 0; s < kStreams; ++s) {
+                expected_inject[static_cast<std::size_t>(c) * kStreams + s] =
+                    2.0 * sigmoid(b[static_cast<std::size_t>(s)] / kStreams);
+            }
+        }
+    }
+    failures += verify_reduction(label + " mixed",
+                                 from_device_bf16(dmixed.data(), expected_mixed.size()),
+                                 expected_mixed, composition_criterion());
+    failures += dmixed.verify_guards(label);
+    if (with_inject) {
+        failures += verify_reduction(label + " inject",
+                                     from_device_f32(dinject, expected_inject.size()),
+                                     expected_inject, composition_criterion());
+    }
+    return failures;
+}
+
 int ple_case(std::int32_t first, std::int32_t second, std::uint32_t seed) {
     const std::int32_t t    = first + second;
     const std::string label = "ple_layer " + std::to_string(first) + "+" + std::to_string(second);
@@ -301,6 +447,13 @@ int main() {
             failures += gated_residual_case(t, true, 100 + static_cast<std::uint32_t>(t));
         }
         failures += gated_residual_case(7, false, 300);
+        // Q8 mixers: every compiled column capacity of the fused route (1, 2, 4, 8), padded
+        // capacities (3, 5), the inject-free final residual, and the first composed widths.
+        for (const std::int32_t t : {1, 2, 3, 4, 5, 8, 9, 48, 64}) {
+            failures += gated_residual_q8_case(t, true, 400 + static_cast<std::uint32_t>(t));
+        }
+        failures += gated_residual_q8_case(1, false, 450);
+        failures += gated_residual_q8_case(6, false, 451);
         // Splits well inside the 9-column window, exactly on it, and past it.
         failures += ple_case(4, 6, 500);
         failures += ple_case(9, 14, 600);

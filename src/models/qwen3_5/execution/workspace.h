@@ -79,6 +79,7 @@ struct GatedResidualRoots {
     Tensor inject_logits; // absent on the final mixer
     Tensor hidden;
     Tensor logits;
+    Tensor inv; // FP32 [S,T] group statistics of the fused narrow-T route
 };
 
 template <class Allocator>
@@ -94,6 +95,7 @@ GatedResidualRoots gated_residual(Allocator& allocator, const TextConfig& config
     }
     out.hidden = matrix(allocator, DType::BF16, dimension(hc.lowrank), tokens);
     out.logits = matrix(allocator, DType::BF16, width, tokens);
+    out.inv    = matrix(allocator, DType::FP32, dimension(hc.streams), tokens);
     return out;
 }
 

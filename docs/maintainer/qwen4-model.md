@@ -78,6 +78,46 @@ the per-token `S*H` stream is workspace inside a phase; only the last token's pr
 survive it, as the carried hidden (`TextConfig::carried_hidden_width()`, StateImage `hidden`).
 Logits from a carried hidden apply the final mixer first.
 
+### Fused gated residual for narrow calls
+
+Decode and verify rounds (T <= 8 columns) run each `GR` through `hyper_gated_residual`
+(`src/ops/launcher/hyper_gated_residual.cu`) instead of the composed route (grouped RMSNorm, Q8
+down, SiLU gate, Q8 up, BF16 inject, sigmoid, mix: seven launches, all latency-bound at 5-6 us for
+about 2 us of DRAM time). Three launches replace them and `N` is never materialized:
+
+1. statistics, one CTA per token: `inv[t,g] = rsqrt(mean(x_g^2) + eps)`;
+2. down: 256 CTAs for the Q8 down rows with the SiLU gate in the epilogue, plus one BF16 inject CTA
+   per token with the `2*sigmoid` epilogue; `N = bf16(x * inv * (1 + n))` is computed on load;
+3. up and mix: one warp per output column, the four stream rows of the Q8 up mixer, then the
+   sigmoid-weighted stream mean with `N` recomputed from the state.
+
+Every kernel keeps the FP32 summation order and BF16 rounding points of the composed kernels, so the
+result is bitwise equal to the composed route for T <= 4. For T = 5..8 the composed up mixer is a
+tensor-core MMA with a different summation order; there the fused route is qualified against the FP64
+oracle (`ninfer_qwen4_hyper_connection_test`: T = 1, 2, 3, 4, 5, 8, 9, 48, 64). T > 8 (prefill
+chunks) keeps the composed route.
+
+Measured on the RTX 4090 (median of the runs, new-text prompts, KV fp8, greedy, no thinking, composed
+vs fused binary in the same session; the host was shared, so wall-clock noise is a few percent):
+
+| Workload | Composed | Fused |
+|---|---|---|
+| Decode, short chat (3 prompts, 300 tokens) | 155.4 tok/s (149-165) | 188.4 tok/s (188-189) |
+| Decode after an 8K prompt (2 prompts) | 154.7 / 155.2 tok/s | 174.5 / 174.5 tok/s |
+| Decode after a 10K prompt (2 prompts) | 153.5 / 156.3 tok/s | 173.7 / 173.3 tok/s |
+| MTP 2 + `--lm-head-draft`, chat (2 prompts, same acceptance) | 175.0 / 239.2 tok/s | 200.5 / 269.0 tok/s |
+| nsys GPU span per decode step, short chat | 6082 us, 1112 kernels | 5353 us, 792 kernels |
+
+Prefill speed is not a signal of this change: prefill chunks use the composed route in both
+binaries (the 6-7k versus 10-11k tok/s spread in the 10K runs is load from other processes).
+
+Rejected: merging down and up with a grid barrier (co-residency deadlock risk for about 3 %),
+L2 prefetch of the next kernel's weights (slowed the issuing kernel, no net gain; PDL needs sm_90),
+and a second CTA wave for the inject block (ncu shows a single wave with
+`__launch_bounds__(256, 3)`). Remaining per-GR cost (nsys, inflated about 8 %): stats 1.4 us, down
+8.4 us, up and mix 7.5 us, inject 1.2 us. Unclaimed ideas of about 2 % each: fold the statistics
+into the preceding inject kernel, and drop the memsets before the MoE.
+
 ## PLE: per-layer n-gram embedding
 
 Block 1 first adds `X <- X + PLE(X, tokens)`, before its mixer gated residual.

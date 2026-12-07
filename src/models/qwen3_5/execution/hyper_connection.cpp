@@ -30,6 +30,17 @@ void gated_residual(const TextConfig& config, const GatedResidualParameters& par
     const std::int32_t tokens = x.ne[1];
     auto scope                = workspace.scope();
     auto roots = workspace::gated_residual(workspace, config, tokens, inject != nullptr);
+    const Weight* inject_weight = inject != nullptr ? &parameters.inject->weight : nullptr;
+    if (ops::hyper_gated_residual_supported(parameters.down.weight, inject_weight,
+                                            parameters.up.weight, tokens)) {
+        // Narrow calls (decode, verify): three launches, N never materialized.
+        Tensor no_inject;
+        ops::hyper_gated_residual(x, parameters.norm, parameters.down.weight, inject_weight,
+                                  parameters.up.weight, config.rms_norm_eps, roots.hidden,
+                                  roots.inv, inject != nullptr ? *inject : no_inject, mixed,
+                                  stream);
+        return;
+    }
     ops::grouped_rmsnorm(x, parameters.norm, streams, config.rms_norm_eps, roots.normalized,
                          stream);
     project(roots.normalized, parameters.down, roots.down, workspace, stream);

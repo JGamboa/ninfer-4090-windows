@@ -5,6 +5,7 @@
 // ninfer::ops::detail - private launch prototypes for the hyper-connection Ops.
 
 #include "core/tensor.h"
+#include "core/weight.h"
 
 #include <cuda_runtime.h>
 
@@ -21,5 +22,23 @@ void hyper_connection_gates_launch(const Tensor& down, const Tensor& inject_logi
                                    cudaStream_t stream);
 void hyper_connection_inject_launch(const Tensor& y, const Tensor& inject, Tensor& state,
                                     cudaStream_t stream);
+
+// Fused gated residual (hyper_gated_residual_launch): validated operands, Qwen4 geometry only.
+inline constexpr std::int32_t kGatedResidualMaxTokens = 8;
+
+struct GatedResidualArgs {
+    Tensor x;                       // BF16 [8192,T] stream state
+    Tensor norm_weight;             // BF16 [8192]
+    const Weight* down   = nullptr; // Q8 [256,8192]
+    const Weight* inject_weight = nullptr; // BF16 [4,8192] or nullptr
+    const Weight* up     = nullptr; // Q8 [8192,256]
+    float eps            = 0.0f;
+    Tensor hidden;                  // BF16 [256,T] scratch
+    Tensor inv;                     // FP32 [4,T] scratch
+    Tensor inject;                  // FP32 [4,T] (unused without inject_weight)
+    Tensor mixed;                   // BF16 [2048,T]
+};
+
+void hyper_gated_residual_launch(const GatedResidualArgs& args, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

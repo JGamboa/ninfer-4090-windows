@@ -112,4 +112,60 @@ void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& stat
     detail::hyper_connection_inject_launch(y, inject, state, stream);
 }
 
+bool hyper_gated_residual_supported(const Weight& down, const Weight* inject, const Weight& up,
+                                    std::int32_t tokens) {
+    const auto q8 = [](const Weight& w, std::int32_t n, std::int32_t k) {
+        return w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit && w.n == n &&
+               w.k == k && w.padded_shape[1] == k && w.qdata != nullptr && w.scales != nullptr;
+    };
+    const bool inject_ok = inject == nullptr || (inject->qtype == QType::BF16 && inject->n == 4 &&
+                                                 inject->k == 8192 && inject->qdata != nullptr);
+    return tokens >= 1 && tokens <= detail::kGatedResidualMaxTokens && q8(down, 256, 8192) &&
+           q8(up, 8192, 256) && inject_ok;
+}
+
+void hyper_gated_residual(const Tensor& x, const Tensor& norm_weight, const Weight& down,
+                          const Weight* inject_weight, const Weight& up, float eps, Tensor& hidden,
+                          Tensor& inv_rms, Tensor& inject, Tensor& mixed, cudaStream_t stream) {
+    constexpr const char* op = "hyper_gated_residual";
+    const std::int32_t t     = columns_of(x, op, "x");
+    if (!hyper_gated_residual_supported(down, inject_weight, up, t)) {
+        throw std::invalid_argument("hyper_gated_residual: unsupported weights or column count");
+    }
+    if (!(eps > 0.0f) || !std::isfinite(eps)) {
+        throw std::invalid_argument("hyper_gated_residual: eps must be positive and finite");
+    }
+    require_matrix(x, DType::BF16, 8192, t, op, "x");
+    require_matrix(norm_weight, DType::BF16, 8192, 1, op, "norm_weight");
+    require_matrix(hidden, DType::BF16, 256, t, op, "hidden");
+    require_matrix(inv_rms, DType::FP32, 4, t, op, "inv_rms");
+    require_matrix(mixed, DType::BF16, 2048, t, op, "mixed");
+    if (inject_weight != nullptr) {
+        require_matrix(inject, DType::FP32, 4, t, op, "inject");
+        require_disjoint(inject, x, op);
+        require_disjoint(inject, mixed, op);
+        require_disjoint(inject, hidden, op);
+        require_disjoint(inject, inv_rms, op);
+    }
+    require_disjoint(x, mixed, op);
+    require_disjoint(x, hidden, op);
+    require_disjoint(x, inv_rms, op);
+    require_disjoint(hidden, mixed, op);
+    require_disjoint(hidden, inv_rms, op);
+    require_disjoint(inv_rms, mixed, op);
+    require_disjoint(norm_weight, mixed, op);
+    detail::GatedResidualArgs args;
+    args.x             = x;
+    args.norm_weight   = norm_weight;
+    args.down          = &down;
+    args.inject_weight = inject_weight;
+    args.up            = &up;
+    args.eps           = eps;
+    args.hidden        = hidden;
+    args.inv           = inv_rms;
+    args.inject        = inject;
+    args.mixed         = mixed;
+    detail::hyper_gated_residual_launch(args, stream);
+}
+
 } // namespace ninfer::ops

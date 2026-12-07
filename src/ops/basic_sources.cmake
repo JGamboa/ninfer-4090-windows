@@ -9,6 +9,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/gdn_gating.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/gelu.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/hyper_connection.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/hyper_gated_residual.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/l2norm.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/layer_norm.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/mtp_pack.cu"
