@@ -61,13 +61,16 @@ void ple_layer(const TextConfig& config, const PleParameters& parameters, const 
     }
     const std::int32_t tokens  = x.ne[1];
     const std::int32_t streams = static_cast<std::int32_t>(config.hyper_connection->streams);
-    if (rows.dtype != DType::FP8_E4M3FN || rows.ne[0] != dimension(config.ple->embed_dim) ||
+    if (rows.dtype != DType::U8 || rows.ne[0] != dimension(config.ple->embed_dim) ||
         rows.ne[1] != tokens) {
-        throw std::invalid_argument("PLE rows must be FP8_E4M3FN [embed_dim, columns of x]");
+        throw std::invalid_argument("PLE rows must be U8 column slots [embed_dim, columns of x]: got dtype " +
+                                    std::to_string(static_cast<int>(rows.dtype)) + " [" +
+                                    std::to_string(rows.ne[0]) + "," + std::to_string(rows.ne[1]) +
+                                    "] for x columns " + std::to_string(tokens));
     }
     auto scope = workspace.scope();
     auto roots = workspace::ple(workspace, config, tokens);
-    ops::ple_dequantize(rows, parameters.table_scale, roots.embedding, stream);
+    ops::ple_dequantize(rows, parameters.table_scale, parameters.format, roots.embedding, stream);
     project(roots.embedding, parameters.key_projection, roots.key, workspace, stream);
     ops::grouped_rmsnorm(roots.key, parameters.key_norm, streams, config.rms_norm_eps,
                          roots.key_normalized, stream);

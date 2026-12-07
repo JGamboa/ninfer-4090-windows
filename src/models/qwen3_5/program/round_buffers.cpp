@@ -125,7 +125,7 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     if (layout.ple_rows) {
         ple_rows = Tensor(static_cast<unsigned char*>(ingress.data) +
                               offsetof(OrdinaryDecodeIngress, ple_rows),
-                          DType::FP8_E4M3FN, {static_cast<std::int32_t>(kPleRowBytes), count});
+                          DType::U8, {static_cast<std::int32_t>(kPleRowBytes), count});
     }
     sampled_tokens = Tensor(static_cast<unsigned char*>(egress.data) +
                                 offsetof(OrdinaryDecodeEgress, sampled_tokens),
@@ -315,7 +315,7 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     sampling    = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const unsigned char*>(ingress.data) + offsetof(MtpDecodeIngress, sampling));
     if (layout.ple_rows) {
-        ple_rows = ingress_tensor(offsetof(MtpDecodeIngress, ple_rows), DType::FP8_E4M3FN,
+        ple_rows = ingress_tensor(offsetof(MtpDecodeIngress, ple_rows), DType::U8,
                                   {static_cast<std::int32_t>(kPleRowBytes), width * batch});
     }
 

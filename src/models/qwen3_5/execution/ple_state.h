@@ -24,14 +24,15 @@ struct PleRuntime {
     std::span<const Tensor> conv_states;
 
     // Pinned host staging for the rows gathered by a prefill chunk: at least
-    // chunk_tokens * PleConfig::embed_dim bytes (one FP8 byte per element). Prefill hashes from
-    // the full prompt it is handed, so it needs no token state.
+    // chunk_tokens * PleConfig::embed_dim bytes: a slot of embed_dim bytes per column, of which
+    // the stored rows (FP8: all, IQ4_NL: 9/16) fill the head. Prefill hashes from the full
+    // prompt it is handed, so it needs no token state.
     std::uint8_t* staging       = nullptr;
     std::size_t staging_bytes   = 0;
 
-    // Speculative verify binds the same pointer to FP8_E4M3FN [embed_dim, W*B], column b*W+j the
+    // Speculative verify binds the same pointer to U8 slots [embed_dim, W*B], column b*W+j the
     // rows of lane b's j-th verify column.
-    // Ordinary decode: device FP8_E4M3FN [embed_dim, batch], column b the rows of lane b's input
+    // Ordinary decode: device U8 slots [embed_dim, batch], column b the rows of lane b's input
     // token, hashed by the Program's ingress with gather_ple_rows (ple_rows.h) from that lane's
     // last PleConfig::history() committed tokens plus the input token (a new request's history is
     // EOS) and uploaded before the round, outside the captured Graph.

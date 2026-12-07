@@ -107,12 +107,12 @@ void TextContext::hyper_stage_ple_rows(std::span<const int> prompt, std::uint32_
     const auto& parameters = *parameters_.text.layers[ple.layers[0].layer].hyper->ple;
     const std::size_t bytes = static_cast<std::size_t>(len) * ple.embed_dim;
     if (qwen4_ == nullptr || qwen4_->ple.staging == nullptr || qwen4_->ple.staging_bytes < bytes ||
-        static_cast<std::size_t>(ple.heads()) * parameters.row_bytes != ple.embed_dim ||
+        static_cast<std::size_t>(ple.heads()) * parameters.row_bytes > ple.embed_dim ||
         rows.bytes() != bytes) {
         throw std::logic_error("Qwen4 PLE staging is unavailable, too small or misshapen");
     }
     gather_ple_rows(parameters, ple, prompt, 0, begin, static_cast<std::size_t>(len),
-                    qwen4_->ple.staging);
+                    qwen4_->ple.staging, ple.embed_dim);
     CUDA_CHECK(cudaMemcpyAsync(rows.data, qwen4_->ple.staging, bytes, cudaMemcpyHostToDevice,
                                ctx_.stream));
 }

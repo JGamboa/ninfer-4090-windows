@@ -51,30 +51,100 @@ GuardedDeviceBuffer upload(const std::vector<float>& values) {
 
 double silu(double x) { return x / (1.0 + std::exp(-x)); }
 
-int dequantize_case(std::int32_t e, std::int32_t t, std::uint32_t seed) {
-    const std::string label = "ple_dequantize [" + std::to_string(e) + "," + std::to_string(t) + "]";
+// Gathered FP8 rows: column t is codes [t*pitch, t*pitch+e); the pitch tail is never read.
+int dequantize_case(std::int32_t e, std::int32_t t, std::int32_t pitch, std::uint32_t seed) {
+    const std::string label = "ple_dequantize fp8 [" + std::to_string(e) + "," + std::to_string(t) +
+                              "] pitch " + std::to_string(pitch);
     const std::size_t count = static_cast<std::size_t>(e) * t;
-    std::vector<std::uint8_t> codes(count);
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(pitch) * t, 0xFF); // tail: NaN words
     std::vector<double> expected(count);
     const float scale = 0.0068359375F; // exactly representable in BF16
     std::uint32_t state = seed;
-    for (std::size_t i = 0; i < count; ++i) {
-        state         = state * 1664525U + 1013904223U;
-        std::uint8_t c = static_cast<std::uint8_t>(state >> 24);
-        if ((c & 0x7F) == 0x7F) c ^= 0x01; // avoid NaN encodings
-        codes[i] = c;
-        __nv_fp8_e4m3 fp8;
-        fp8.__x     = c;
-        expected[i] = static_cast<double>(static_cast<float>(fp8)) * scale;
+    for (std::int32_t c = 0; c < t; ++c) {
+        for (std::int32_t i = 0; i < e; ++i) {
+            state         = state * 1664525U + 1013904223U;
+            std::uint8_t b = static_cast<std::uint8_t>(state >> 24);
+            if ((b & 0x7F) == 0x7F) b ^= 0x01; // avoid NaN encodings
+            codes[static_cast<std::size_t>(c) * pitch + i] = b;
+            __nv_fp8_e4m3 fp8;
+            fp8.__x = b;
+            expected[static_cast<std::size_t>(c) * e + i] =
+                static_cast<double>(static_cast<float>(fp8)) * scale;
+        }
     }
-    GuardedDeviceBuffer dcodes(count);
-    dcodes.copy_from_host(codes.data(), count);
+    GuardedDeviceBuffer dcodes(codes.size());
+    dcodes.copy_from_host(codes.data(), codes.size());
     auto dscale = upload({scale});
     GuardedDeviceBuffer dout(count * sizeof(std::uint16_t));
-    Tensor tc(dcodes.data(), DType::FP8_E4M3FN, {e, t});
+    Tensor tc(dcodes.data(), DType::U8, {pitch, t});
     Tensor ts(dscale.data(), DType::BF16, {1});
     Tensor to(dout.data(), DType::BF16, {e, t});
-    ops::ple_dequantize(tc, ts, to, nullptr);
+    ops::ple_dequantize(tc, ts, ops::PleTable::Fp8E4M3, to, nullptr);
+    cuda_synchronize();
+    int failures = verify_pointwise(label, from_device_bf16(dout.data(), count), expected,
+                                    dequantize_criterion());
+    return failures + dout.verify_guards(label);
+}
+
+constexpr std::int8_t kIq4NlLevels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                          1,    13,   25,  38,  53,  69,  89,  113};
+
+float fp16_to_float(std::uint16_t h) {
+    const int sign = (h >> 15) & 1;
+    const int exp  = (h >> 10) & 31;
+    const int man  = h & 1023;
+    double v;
+    if (exp == 0) {
+        v = std::ldexp(static_cast<double>(man), -24);
+    } else {
+        v = std::ldexp(1.0 + man / 1024.0, exp - 15);
+    }
+    return static_cast<float>(sign ? -v : v);
+}
+
+// Gathered IQ4_NL rows: column t is e/32 blocks of {fp16 d, 16 code bytes}, then an unread pitch
+// tail. The expected values decode each stored byte independently with its stored scale.
+int dequantize_iq4_case(std::int32_t e, std::int32_t t, std::int32_t pitch, float scale,
+                        std::uint32_t seed) {
+    const std::string label = "ple_dequantize iq4_nl [" + std::to_string(e) + "," + std::to_string(t) +
+                              "] pitch " + std::to_string(pitch);
+    const std::size_t count = static_cast<std::size_t>(e) * t;
+    const std::int32_t blocks = e / 32;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(pitch) * t, 0xFF);
+    std::vector<double> expected(count);
+    std::uint32_t state = seed;
+    const auto next = [&] {
+        state = state * 1664525U + 1013904223U;
+        return state >> 8;
+    };
+    for (std::int32_t c = 0; c < t; ++c) {
+        std::uint8_t* column = &bytes[static_cast<std::size_t>(c) * pitch];
+        for (std::int32_t b = 0; b < blocks; ++b) {
+            std::uint8_t* block = column + static_cast<std::size_t>(b) * 18;
+            // A random finite binary16 scale: any sign, magnitudes across the normal range, zero.
+            std::uint16_t d = static_cast<std::uint16_t>(next() & 0x8000U);
+            const std::uint32_t kind = next() % 8;
+            if (kind != 0) { d |= static_cast<std::uint16_t>((next() % 20 + 6) << 10 | (next() & 1023)); }
+            block[0] = static_cast<std::uint8_t>(d & 0xFF);
+            block[1] = static_cast<std::uint8_t>(d >> 8);
+            for (int j = 0; j < 16; ++j) { block[2 + j] = static_cast<std::uint8_t>(next() & 0xFF); }
+            const float df = fp16_to_float(d);
+            for (int j = 0; j < 32; ++j) {
+                const std::uint8_t qs = block[2 + (j & 15)];
+                const int code        = j < 16 ? (qs & 15) : (qs >> 4);
+                expected[static_cast<std::size_t>(c) * e + b * 32 + j] =
+                    static_cast<double>(kIq4NlLevels[code]) * df * scale;
+            }
+        }
+    }
+    GuardedDeviceBuffer dbytes(bytes.size());
+    dbytes.copy_from_host(bytes.data(), bytes.size());
+    auto dscale = upload({scale});
+    GuardedDeviceBuffer dout(count * sizeof(std::uint16_t));
+    Tensor tc(dbytes.data(), DType::U8, {pitch, t});
+    Tensor ts(dscale.data(), DType::BF16, {1});
+    Tensor to(dout.data(), DType::BF16, {e, t});
+    ops::ple_dequantize(tc, ts, ops::PleTable::Iq4Nl, to, nullptr);
     cuda_synchronize();
     int failures = verify_pointwise(label, from_device_bf16(dout.data(), count), expected,
                                     dequantize_criterion());
@@ -363,7 +433,15 @@ int main() {
     }
     int failures       = 0;
     std::uint32_t seed = 9300;
-    for (std::int32_t t : {1, 7, 64}) failures += dequantize_case(2048, t, seed += 11);
+    for (std::int32_t t : {1, 7, 64}) failures += dequantize_case(2048, t, 2048, seed += 11);
+    // Qwen4 PLE: 16 heads x 128 = 2048 values per column, 1152 stored IQ4_NL bytes in a 2048-byte
+    // slot; scale 1 is what the converter stores, the other scale pins the multiplication.
+    for (std::int32_t t : {1, 7, 64, 4096}) {
+        failures += dequantize_iq4_case(2048, t, 2048, 1.0F, seed += 11);
+    }
+    failures += dequantize_iq4_case(2048, 5, 2048, 0.0068359375F, seed += 11);
+    failures += dequantize_iq4_case(2048, 3, 1152, 1.0F, seed += 11);
+    failures += dequantize_iq4_case(64, 9, 40, 1.0F, seed += 11);
     for (std::int32_t t : {1, 3, 64}) failures += gate_case(4, 2048, t, seed += 11);
     for (std::int32_t t : {1, 2, 5, 9, 10, 64, 300}) {
         failures += conv_sequence_case(8192, t, false, seed += 11);

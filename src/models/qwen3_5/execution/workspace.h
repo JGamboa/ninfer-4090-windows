@@ -47,8 +47,7 @@ TextPrefillRoots text_prefill_roots(Allocator& allocator, const TextConfig& conf
     if (config.hyper_connection) {
         out.embedded = matrix(allocator, DType::BF16, dimension(config.hidden_size), tokens);
         if (config.ple) {
-            out.ple_rows = matrix(allocator, DType::FP8_E4M3FN, dimension(config.ple->embed_dim),
-                                  tokens);
+            out.ple_rows = matrix(allocator, DType::U8, dimension(config.ple->embed_dim), tokens);
         }
     }
     return out;

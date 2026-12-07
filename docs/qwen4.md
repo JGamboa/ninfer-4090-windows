@@ -33,6 +33,12 @@ The n-gram table is read from the file mapping as text is processed. The first p
 reads from disk (a prefetch hides most of it); a fast NVMe drive or enough free RAM to keep the file
 cached avoids the slowdown.
 
+With little free RAM, convert the table as IQ4_NL instead (about half the host RAM: 11.5 GB for the table, a 34 GB
+artifact instead of 42.9 GB) using `tools/convert/qwen4_ple_iq4_override.py`, see
+[Weight conversion](weight-conversion.md). It costs a little accuracy: quick-corpus perplexity 5.3416 against
+5.3385 and a different greedy continuation in free-form chat; speed measured the same
+([measurements](maintainer/qwen4-model.md#ple-table-variants)). The default FP8 table is unchanged.
+
 ## Quick start
 
 ```powershell

@@ -46,9 +46,9 @@
 
 namespace ninfer::models::qwen3_5 {
 
-// FP8 bytes of one PLE n-gram row (PleConfig::embed_dim: heads * head width) one decode column
-// carries in its round ingress. Fixed so the ingress is one stable transfer object; a model with
-// another row width is rejected at planning.
+// Bytes of the slot one decode column carries its gathered PLE n-gram rows in (PleConfig::embed_dim:
+// heads * head width; the FP8 table fills it, an IQ4_NL table fills its first 9/16). Fixed so the
+// ingress is one stable transfer object; a model with another row width is rejected at planning.
 inline constexpr std::uint32_t kPleRowBytes = 2048;
 
 // StateImage PLE component of a text config; nullopt when the model has no PLE.

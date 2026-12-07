@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen3_5/model.h"
+#include "ninfer/ops/ple.h" // PleTable
 #include "ninfer/ops/weight_input.h"
 
 #include <array>
@@ -61,16 +62,18 @@ struct GatedResidualParameters {
     std::optional<LinearParameters> inject;
 };
 
-// Qwen4 per-layer n-gram embedding. `table` holds the host addresses of the FP8 row shards
-// (shard_rows rows of row_bytes bytes each, last shard possibly shorter); rows are gathered on
-// the host (ple_rows.h), never uploaded whole.
+// Qwen4 per-layer n-gram embedding. `table` holds the host addresses of the row shards in the
+// artifact's `format` (shard_rows rows of row_bytes bytes each, last shard possibly shorter); rows
+// are gathered on the host (ple_rows.h), never uploaded whole, and decoded on the device by
+// ple_dequantize.
 struct PleParameters {
     const PleLayerConfig* config = nullptr;
     LinearParameters key_projection, value_projection;
     Tensor key_norm, query_norm, conv_norm, convolution, table_scale;
     std::vector<const std::uint8_t*> table;
     std::uint64_t shard_rows = 0;
-    std::uint32_t row_bytes  = 0; // one head's row
+    std::uint32_t row_bytes  = 0; // stored bytes of one head's row
+    ops::PleTable format     = ops::PleTable::Fp8E4M3;
 };
 
 struct HyperBlockParameters {

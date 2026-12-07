@@ -2,7 +2,7 @@
 // Changes: the token history is a window with an explicit absolute origin; hashing uses unsigned
 // wrapping arithmetic; rows are bounds-checked against the configured table size; the gather is
 // split into hashing, an OS prefetch of every row, and the copy (prefetch_ple_rows is the
-// first two steps alone).
+// first two steps alone); rows of any stored width are copied into column slots of a given pitch.
 #include "models/qwen3_5/execution/ple_rows.h"
 
 #include "artifact/file_io.h"
@@ -89,9 +89,12 @@ void prefetch_sources(const PleParameters& ple, const std::vector<const std::uin
 }
 
 void copy_columns(const PleParameters& ple, std::size_t heads, const std::uint8_t* const* sources,
-                  std::size_t count, std::uint8_t* out) {
-    for (std::size_t i = 0; i < count * heads; ++i) {
-        std::memcpy(out + i * ple.row_bytes, sources[i], ple.row_bytes);
+                  std::size_t count, std::uint8_t* out, std::size_t pitch) {
+    for (std::size_t column = 0; column < count; ++column) {
+        std::uint8_t* slot = out + column * pitch;
+        for (std::size_t head = 0; head < heads; ++head) {
+            std::memcpy(slot + head * ple.row_bytes, sources[column * heads + head], ple.row_bytes);
+        }
     }
 }
 
@@ -107,8 +110,11 @@ void prefetch_ple_rows(const PleParameters& ple, const PleConfig& config,
 
 void gather_ple_rows(const PleParameters& ple, const PleConfig& config,
                      std::span<const int> window, std::size_t origin, std::size_t begin,
-                     std::size_t count, std::uint8_t* out) {
+                     std::size_t count, std::uint8_t* out, std::size_t column_pitch) {
     const std::size_t heads = config.heads();
+    if (column_pitch < heads * ple.row_bytes) {
+        throw std::invalid_argument("PLE row gather: column pitch is narrower than its rows");
+    }
     std::vector<const std::uint8_t*> sources(count * heads);
     hash_sources(ple, config, window, origin, begin, count, sources.data());
     // Every row is a random read from the (possibly memory-mapped) table; with a cold page cache
@@ -122,10 +128,9 @@ void gather_ple_rows(const PleParameters& ple, const PleConfig& config,
     constexpr std::size_t kMaximumThreads  = 16;
     if (count < kParallelMinimum) {
         prefetch_sources(ple, sources);
-        copy_columns(ple, heads, sources.data(), count, out);
+        copy_columns(ple, heads, sources.data(), count, out, column_pitch);
         return;
     }
-    const std::size_t column = heads * ple.row_bytes;
     const std::size_t threads =
         std::min<std::size_t>(kMaximumThreads,
                               (count + kParallelMinimum / 2 - 1) / (kParallelMinimum / 2));
@@ -139,7 +144,8 @@ void gather_ple_rows(const PleParameters& ple, const PleConfig& config,
         const std::size_t n = std::min(per, count - first);
         workers.emplace_back([&, t, first, n] {
             try {
-                copy_columns(ple, heads, sources.data() + first * heads, n, out + first * column);
+                copy_columns(ple, heads, sources.data() + first * heads, n,
+                             out + first * column_pitch, column_pitch);
             } catch (...) {
                 errors[t] = std::current_exception();
             }
