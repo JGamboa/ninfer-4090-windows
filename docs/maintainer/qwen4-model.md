@@ -529,8 +529,15 @@ measured). 262144 tokens does not fit (about 3.5 GiB of KV alone against 1.6-1.8
 
 Supported ways to spend less, from the Op dispatch tables:
 
-- The routed MoE routes accept only gate-up/down Q4/Q5, Q4/Q6 and Q8/Q8, and the dense H=2048
-  projections only Q8 and BF16: Q4 expert-down and lower dense formats need new kernels.
+- The routed MoE routes accept gate-up/down Q4/Q4, Q4/Q5, Q4/Q6 and Q8/Q8 (decode, small-T and
+  prefill, A16 and A8), and the dense H=2048 projections only Q8 and BF16: lower dense formats
+  need new kernels.
+- `tools/convert/qwen4_expertdq4_override.py` (`--override`): routed expert down Q4 in every text
+  layer except the three the official recipe keeps at Q6 (34, 38, 39), about -1.16 GiB of device
+  memory (37 layers x 32 MiB = 1184 MiB; the estimate is computed from the formats, not measured);
+  `qwen4_expertdq4_all_override.py` also takes layers 34/38/39 to Q4 (-1376 MiB, 1.34 GiB,
+  in total). Quality and maximum context of the converted artifacts are not yet measured (they need
+  the BF16 checkpoint to convert).
 - `tools/convert/qwen4_ctx_override.py` (`--override`): expert down Q5 everywhere (-96 MiB) and
   Q6 embedding (-136 MiB, no GPU effect since the embedding is host-resident), so only the expert
   part still saves device memory, about +6K tokens. Not measured for quality or maximum context.
