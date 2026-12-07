@@ -408,8 +408,14 @@ def test_conversion_assigns_formats_and_streams_the_ple_table(tmp_path, monkeypa
         assert fmt("text/layers/1/attention/query") == {"q8_g32_fp16"}
         assert fmt("text/layers/0/gdn/output") == {"q8_g32_fp16"}
         assert fmt("text/layers/0/moe/shared/down") == {"q8_g32_fp16"}
+        # The hyper-connection `down`/`up` mixers are Q8; `inject` stays BF16.
         for name in (
             "text/layers/0/mixer_residual/down",
+            "mtp/layers/0/mixer_residual/down",
+            "mtp/final_residual/down",
+        ):
+            assert fmt(name) == {"q8_g32_fp16"}, name
+        for name in (
             "text/layers/1/ffn_residual/inject",
             "text/final_residual/up",
             "text/layers/1/attention/index_query",
@@ -418,12 +424,13 @@ def test_conversion_assigns_formats_and_streams_the_ple_table(tmp_path, monkeypa
             "text/layers/0/gdn/a_projection",
             "text/layers/1/attention/query_norm",
             "mtp/layers/0/attention/index_key",
-            "mtp/layers/0/mixer_residual/down",
-            "mtp/final_residual/down",
+            "mtp/layers/0/ffn_residual/inject",
         ):
             assert fmt(name) == {"bf16"}, name
         assert fmt("mtp/layers/0/moe/experts/0/gate") == {"q4_g64_fp16"}
-        assert fmt("mtp/embedding_projection") == {"q8_g32_fp16"}
+        # The MTP stem projections have no Q8 Linear route.
+        assert fmt("mtp/embedding_projection") == {"bf16"}
+        assert fmt("mtp/hidden_projection") == {"bf16"}
         assert fmt("mtp/layers/0/attention/output") == {"q8_g32_fp16"}
 
         # The table: raw FP8 shards first, each in one object, then the BF16 scale.

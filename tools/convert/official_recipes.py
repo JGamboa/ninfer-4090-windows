@@ -271,6 +271,29 @@ def _qwen4_format(name):
     return Q8
 
 
+def _qwen4_projections(model, recipe):
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or not name.startswith(("text/layers/", "mtp/")):
+            continue
+        format = _qwen4_format(name)
+        if format is None:
+            recipe.assign(name, format="bf16", method=cast_direct)
+        else:
+            _assign(recipe, name, format)
+
+
+def qwen4_35b_a3b_mtp(model, recipe, sources):
+    """The `qwen4_35b_a3b` assignments of the MTP layer alone (`qwen4.build_mtp_model`).
+
+    Not a convertible artifact: `tools/convert/qwen4_mtp_update.py` uses it to requantize the
+    MTP layer of an existing `qwen4_35b_a3b` artifact, so the formats come from the same code.
+    """
+    if model.config.get("architectures") != [RUNTIME_ARCHITECTURE]:
+        raise ValueError("this recipe requires Qwen4 mathematics")
+    _optional(model, recipe)
+    _qwen4_projections(model, recipe)
+
+
 def qwen4_35b_a3b(model, recipe, sources):
     """Qwen4-35B-A3B: the Qwen3.6-35B-A3B groupwise mix on the Qwen4 parameters.
 
@@ -284,14 +307,7 @@ def qwen4_35b_a3b(model, recipe, sources):
     _optional(model, recipe)
     _assign(recipe, "text/token_embedding", Q8)
     _assign(recipe, "text/output_head", Q6)
-    for name, parameter in model.parameters.items():
-        if not parameter.projection or not name.startswith(("text/layers/", "mtp/")):
-            continue
-        format = _qwen4_format(name)
-        if format is None:
-            recipe.assign(name, format="bf16", method=cast_direct)
-        else:
-            _assign(recipe, name, format)
+    _qwen4_projections(model, recipe)
     quantize_ple_tables(
         model, recipe, progress=lambda message: print(message, flush=True)
     )

@@ -374,6 +374,71 @@ def quantize_ple_tables(model: Model, recipe, progress=None) -> None:
         )
 
 
+def require_mtp_layer(base: SafetensorsSource) -> None:
+    raw = base.config["text_config"]
+    if raw.get("mtp_num_hidden_layers") != 1 or raw.get("mtp", {}).get(
+        "layer_types"
+    ) != ["full_attention"]:
+        raise ValueError("Qwen4 MTP requires one full-attention layer")
+
+
+def add_mtp_parameters(
+    builder: _Qwen4Builder, base: SafetensorsSource, config: dict
+) -> None:
+    h, s = config["hidden_size"], config["hc_count"]
+    # Draft stem (SGLang Qwen4ExpForCausalLMMTP): each of the S target streams is
+    # hidden_projection(hidden_norm(streams))_s + embedding_projection(embedding_norm(e)).
+    builder.add(
+        "mtp/embedding_norm", base, "mtp.pre_fc_norm_embedding.weight", (h,)
+    )
+    builder.add("mtp/hidden_norm", base, "mtp.pre_fc_norm_hidden.weight", (s * h,))
+    builder.add(
+        "mtp/embedding_projection",
+        base,
+        "mtp.fc_embedding.weight",
+        (h, h),
+        inputs=("mtp/normalized_embedding",),
+    )
+    builder.add(
+        "mtp/hidden_projection",
+        base,
+        "mtp.fc_hidden.weight",
+        (h, h),
+        inputs=("mtp/normalized_hidden",),
+    )
+    builder.block("mtp/layers/0/", "mtp.layers.0.", base, config, "full_attention")
+    builder.gated_residual(
+        "mtp/final_residual/",
+        "mtp.hyper_connection_mixer.",
+        base,
+        config,
+        inject=False,
+    )
+
+
+def build_mtp_model(base: SafetensorsSource) -> Model:
+    """A model holding only the MTP layer's logical parameters (no text, vision or resources).
+
+    It lets the converter requantize the MTP layer alone, for `qwen4_mtp_update`; its parameter
+    names, shapes and projection inputs equal those of `build_model(..., components=("text",
+    "mtp"))`, so a recipe that assigns by name gives the same formats.
+    """
+    config = text_config(base.config)
+    require_mtp_layer(base)
+    model = Model(
+        {
+            "text": {"config": config},
+            "mtp": {"config": {"architectures": ["Qwen4MoeMTP"]}, "target": "text"},
+        }
+    )
+    add_mtp_parameters(
+        _Qwen4Builder(model, base.config["text_config"].get("split_ngram_parts")),
+        base,
+        config,
+    )
+    return model
+
+
 def build_model(
     base: SafetensorsSource,
     *,
@@ -394,11 +459,7 @@ def build_model(
     records = {"text": {"config": config}}
     mtp = "mtp" in selected
     if mtp:
-        raw = base.config["text_config"]
-        if raw.get("mtp_num_hidden_layers") != 1 or raw.get("mtp", {}).get(
-            "layer_types"
-        ) != ["full_attention"]:
-            raise ValueError("Qwen4 MTP requires one full-attention layer")
+        require_mtp_layer(base)
         records["mtp"] = {"config": {"architectures": ["Qwen4MoeMTP"]}, "target": "text"}
     vision = "vision" in selected
     if vision:
@@ -439,35 +500,7 @@ def build_model(
         if i in ple:
             builder.ple(prefix + "ple/", source_prefix, base, config, ple[i])
     if mtp:
-        # Draft stem (SGLang Qwen4ExpForCausalLMMTP): each of the S target streams is
-        # hidden_projection(hidden_norm(streams))_s + embedding_projection(embedding_norm(e)).
-        s = config["hc_count"]
-        builder.add(
-            "mtp/embedding_norm", base, "mtp.pre_fc_norm_embedding.weight", (h,)
-        )
-        builder.add("mtp/hidden_norm", base, "mtp.pre_fc_norm_hidden.weight", (s * h,))
-        builder.add(
-            "mtp/embedding_projection",
-            base,
-            "mtp.fc_embedding.weight",
-            (h, h),
-            inputs=("mtp/normalized_embedding",),
-        )
-        builder.add(
-            "mtp/hidden_projection",
-            base,
-            "mtp.fc_hidden.weight",
-            (h, h),
-            inputs=("mtp/normalized_hidden",),
-        )
-        builder.block("mtp/layers/0/", "mtp.layers.0.", base, config, "full_attention")
-        builder.gated_residual(
-            "mtp/final_residual/",
-            "mtp.hyper_connection_mixer.",
-            base,
-            config,
-            inject=False,
-        )
+        add_mtp_parameters(builder, base, config)
     if vision:
         builder.vision(base, records["vision"]["config"], h)
     return model

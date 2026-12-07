@@ -15,6 +15,8 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 |---|---|
 | Convert weights with an official or custom recipe | [`convert/`](convert/); [user guide](../docs/weight-conversion.md) |
 | Inspect artifact metadata and objects | [`artifact/inspect.py`](artifact/inspect.py) |
+| Compare two artifacts object by object (SHA-256) | [`artifact/compare.py`](artifact/compare.py) |
+| Replace the MTP layer of a stored Qwen4 artifact | [`convert/qwen4_mtp_update.py`](convert/qwen4_mtp_update.py); [guide](../docs/weight-conversion.md) |
 | One-time upgrade of official v2 artifacts | [`upgrade_ninfer_v2_to_v3.py`](upgrade_ninfer_v2_to_v3.py), with positional `INPUT OUTPUT` paths |
 | Run benchmark matrices | [`bench/`](bench/README.md) |
 | Measure external Serve TTFT | [`bench/ttft/`](bench/ttft/README.md) |

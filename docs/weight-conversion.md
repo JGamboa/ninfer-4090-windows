@@ -120,6 +120,14 @@ verification are unchanged. Add `--source reference=PATH` with an existing `qwen
 to copy its words instead of quantizing again. Measurements are in
 [Qwen4 model](maintainer/qwen4-model.md#int8-activation-prefill-a8).
 
+**Replacing only the MTP layer of a Qwen4 artifact.** When the checkpoint republishes just the
+`mtp.*` weights (Qwen/Qwen4-35B-A3B, 2026-12-07 commit `e45bb95`), `python -m tools.convert.qwen4_mtp_update
+--artifact OLD.ninfer --model CHECKPOINT_DIR --out NEW.ninfer [--a8]` requantizes the MTP layer alone with the
+`qwen4_35b_a3b` assignments and writes a new artifact whose every other object, the object layout and the bindings
+are those of `OLD.ninfer`, byte for byte. `CHECKPOINT_DIR` needs `config.json`, the index and the shards holding
+`mtp.*`. `--a8` also rewrites the Use records as `qwen4_a8_override.py` does. `python -m tools.artifact.compare A B`
+hashes two artifacts object by object.
+
 The configuration directory holds the Qwen3.8 `config.json` and the frontend resource files
 (`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json`,
 `preprocessor_config.json`, `video_preprocessor_config.json`); the recipe replaces the resources by

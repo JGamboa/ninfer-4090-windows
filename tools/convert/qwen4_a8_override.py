@@ -31,11 +31,16 @@ _A8_PROJECTIONS = (
 )
 
 
+def grants_a8(name: str) -> bool:
+    """Whether the override grants AllowA8 to the logical parameter `name`."""
+    return name.startswith("text/layers/") and (
+        name.endswith(_A8_PROJECTIONS) or "/moe/experts/" in name
+    )
+
+
 def configure(model, recipe, sources):
     if "reference" in sources:
         _import_stored(model, recipe, sources["reference"])
     for name in model.parameters:
-        if not name.startswith("text/layers/"):
-            continue
-        if name.endswith(_A8_PROJECTIONS) or "/moe/experts/" in name:
+        if grants_a8(name):
             recipe.assign(name, activation_policy="AllowA8")
