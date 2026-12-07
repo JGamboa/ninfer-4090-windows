@@ -1,5 +1,5 @@
 // Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/views.cpp.
-// Changes: the Mapped branch.
+// Changes: the Mapped and Pinned branches.
 #include "artifact/views.h"
 
 namespace ninfer::artifact {
@@ -17,6 +17,8 @@ WeightView bind_view(const ParameterReference& reference,
                                  ? materialized.device_parent(part.object)
                              : reference.residency == Residency::Mapped
                                  ? materialized.mapped_parent(part.object)
+                             : reference.residency == Residency::Pinned
+                                 ? materialized.pinned_parent(part.object)
                                  : materialized.host_parent(part.object);
         if (part.begin >= part.end || part.end > parent.geometry.elements) {
             throw ArtifactError(reference.name + ": invalid materialized region");

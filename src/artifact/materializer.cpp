@@ -1,5 +1,5 @@
 // Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/materializer.cpp.
-// Changes: mapped_parent and the mapped placement loop only.
+// Changes: mapped_parent and the mapped placement loop; pinned_parent and the pinned placement loop.
 #include "artifact/materializer.h"
 
 #include "artifact/framing.h"
@@ -123,6 +123,13 @@ const WeightParent& MaterializedArtifact::mapped_parent(ObjectHandle handle) con
     return *objects_[handle.index].mapped;
 }
 
+const WeightParent& MaterializedArtifact::pinned_parent(ObjectHandle handle) const {
+    if (handle.index >= objects_.size() || !objects_[handle.index].pinned) {
+        throw ArtifactError("object has no pinned weight backing");
+    }
+    return *objects_[handle.index].pinned;
+}
+
 std::span<const std::byte> MaterializedArtifact::host_bytes(ObjectHandle handle) const {
     if (handle.index >= objects_.size() || objects_[handle.index].host_data.empty()) {
         throw ArtifactError("object has no retained Host bytes");
@@ -192,6 +199,29 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         storage.mapped  = WeightParent{reader.geometry(handle), storage.mapping.data(), 0.0F};
         out.stats_.mapped_bytes =
             checked_add(out.stats_.mapped_bytes, storage.mapping.bytes(), "mapped bytes");
+    }
+    for (const auto handle : plan.pinned_objects) {
+        auto& storage = out.objects_.at(handle.index);
+        if (storage.pinned) { throw ArtifactError("duplicate pinned placement"); }
+        const auto& geometry = reader.geometry(handle);
+        if (geometry.bytes > std::numeric_limits<std::size_t>::max()) {
+            throw ArtifactError("pinned object exceeds size_t");
+        }
+        try {
+            storage.pinned_buffer.emplace(static_cast<std::size_t>(geometry.bytes));
+        } catch (const std::exception& error) {
+            throw ArtifactError(reader.directory().tensor(handle).id +
+                                ": cannot pin host memory: " + error.what());
+        }
+        const auto host = std::span(static_cast<std::byte*>(storage.pinned_buffer->data()),
+                                    static_cast<std::size_t>(geometry.bytes));
+        reader.read_into(reader.directory().tensor(handle).offset, host);
+        out.stats_.read_bytes = checked_add(out.stats_.read_bytes, geometry.bytes, "read bytes");
+        const auto divisor    = read_divisor(reader, handle, geometry, host, out.stats_);
+        // Kernels address the buffer through its device alias.
+        storage.pinned = WeightParent{
+            geometry, static_cast<const std::byte*>(storage.pinned_buffer->device_data()), divisor};
+        out.stats_.pinned_bytes = checked_add(out.stats_.pinned_bytes, geometry.bytes, "pinned bytes");
     }
     std::vector<CopyRange> ranges;
     for (const auto& placement : plan.device_objects) {

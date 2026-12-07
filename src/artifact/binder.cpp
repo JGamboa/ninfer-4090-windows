@@ -1,5 +1,5 @@
 // Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/binder.cpp.
-// Changes: the Mapped branch and plan.mapped_objects; has_object is kept from this tree.
+// Changes: the Mapped and Pinned branches and plan.mapped_objects/pinned_objects; has_object is kept from this tree.
 #include "artifact/binder.h"
 
 #include "artifact/framing.h"
@@ -63,6 +63,9 @@ ParameterReference Binder::binding(std::string name, const Binding& binding, Sha
         } else if (residency == Residency::Mapped) {
             reader_.validate_object(part.object);
             demands_.at(part.object.index).mapped = true;
+        } else if (residency == Residency::Pinned) {
+            reader_.validate_object(part.object);
+            demands_.at(part.object.index).pinned = true;
         }
     }
     return {std::move(name), std::move(shape), binding, residency};
@@ -183,6 +186,7 @@ MaterializationPlan Binder::finish() && {
             plan.host_objects.push_back({ObjectHandle{i}, std::move(demand.host_data)});
         }
         if (demand.mapped) { plan.mapped_objects.push_back(ObjectHandle{i}); }
+        if (demand.pinned) { plan.pinned_objects.push_back(ObjectHandle{i}); }
     }
     return plan;
 }

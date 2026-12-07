@@ -343,8 +343,23 @@ public:
         }
     }
 
-    Weight weight() {
-        auto* base = static_cast<std::uint8_t*>(payload_.data());
+    Weight weight() { return weight_at(payload_.data()); }
+
+    std::size_t payload_bytes() const { return payload_.bytes(); }
+
+    // Copies every materialized row to the same offsets of `host` (a table of identical layout).
+    void mirror_to(MappedHostBuffer& host) const {
+        auto* base = static_cast<std::uint8_t*>(host.data());
+        for (const Q8Row& row : rows_) {
+            std::memcpy(base + static_cast<std::size_t>(row.id) * d_, row.codes.data(),
+                        row.codes.size());
+            std::memcpy(base + scale_offset_ + static_cast<std::size_t>(row.id) * groups_ * 2,
+                        row.scales.data(), row.scales.size());
+        }
+    }
+
+    Weight weight_at(void* payload) {
+        auto* base = static_cast<std::uint8_t*>(payload);
         Weight result{};
         result.qtype            = QType::Q8_G32_FP16;
         result.layout           = QuantLayout::RowSplit;
@@ -640,6 +655,62 @@ int test_q8() {
     return failures;
 }
 
+// The Qwen4 embedding may live in page-locked, device-mapped host memory that the gather reads
+// over PCIe. The gather is a pure row decode, so the result must equal the device-resident table
+// bit for bit (and the FP64 oracle), eagerly and under CUDA Graph replay.
+int test_q8_host_resident() {
+    Q8Table table(kQ8VisionD);
+    MappedHostBuffer host(table.payload_bytes());
+    table.mirror_to(host);
+    const Weight device_weight = table.weight();
+    const Weight host_weight   = table.weight_at(host.device_data());
+    DeviceContext device;
+    int failures = 0;
+    const auto gather = [&](const Weight& weight, const std::vector<std::int32_t>& ids,
+                            bool graph) {
+        GuardedDeviceBuffer device_ids(ids.size() * sizeof(std::int32_t));
+        GuardedDeviceBuffer output(static_cast<std::size_t>(kQ8VisionD) * ids.size() * 2);
+        device_ids.copy_from_host(ids.data(), ids.size() * sizeof(std::int32_t));
+        output.fill(0x7d);
+        Tensor input(device_ids.data(), DType::I32, {static_cast<std::int32_t>(ids.size())});
+        Tensor result(output.data(), DType::BF16,
+                      {kQ8VisionD, static_cast<std::int32_t>(ids.size())});
+        const auto launch = [&] { ops::embedding(input, weight, result, device.stream); };
+        cuda_synchronize();
+        if (graph) {
+            DecodeGraphDefinition definition;
+            DecodeGraphExecutable executable;
+            definition.capture(device.stream, launch);
+            executable.instantiate(definition);
+            executable.launch(device.stream);
+        } else {
+            launch();
+        }
+        cuda_synchronize(device.stream);
+        failures += output.verify_guards("embedding Q8 host-resident output");
+        return guarded_to_host<std::uint16_t>(output, static_cast<std::size_t>(kQ8VisionD) *
+                                                          ids.size());
+    };
+    for (const std::size_t t : {1u, 2u, 6u, 16u, 1024u}) {
+        const auto ids = repeated_ids(t);
+        const auto want = gather(device_weight, ids, false);
+        for (const bool graph : {false, true}) {
+            const std::string label = "embedding Q8 [248320,2048] host-resident T=" +
+                                      std::to_string(static_cast<unsigned long long>(t)) +
+                                      (graph ? " graph" : "");
+            const auto got = gather(host_weight, ids, graph);
+            failures += verify_exact(label.c_str(), got, want);
+            const auto oracle = table.oracle(ids);
+            std::vector<double> actual(got.size());
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                actual[i] = static_cast<double>(bf16_to_f32(got[i]));
+            }
+            failures += verify_pointwise(label.c_str(), actual, oracle, kQuantizedOutputTolerance);
+        }
+    }
+    return failures;
+}
+
 int test_fp8() {
     Fp8Table table;
     int failures = 0;
@@ -725,6 +796,7 @@ int main() {
         failures += test_dense();
         failures += test_q6();
         failures += test_q8();
+        failures += test_q8_host_resident();
         failures += test_fp8();
     } catch (const std::exception& error) {
         std::cerr << "embedding test exception: " << error.what() << '\n';
