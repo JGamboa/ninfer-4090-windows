@@ -15,6 +15,7 @@ The storage registry contains exactly these identities:
 | `row_split_k128_v1` | tensor layout | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
+| `iq4_nl_row_v1` | tensor layout | `iq4_nl_g32_fp16` | rank 2 `[N,K]`, `K % 32 == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
@@ -321,6 +322,24 @@ spans are not one assumed-contiguous payload range. A standalone consecutive sli
 encoded by concatenating the selected code rows, recomputing the scale-plane alignment for the new
 row count, and appending the selected scale words in the same row order. It does not decode or
 requantize either plane.
+
+### 5.1 `iq4_nl_row_v1`
+
+`iq4_nl_row_v1` stores rank-two `iq4_nl_g32_fp16` matrices `[N,K]` with `K % 32 == 0` and adds no
+padding, plane split or alignment inside the object:
+
+```text
+row_bytes     = K / 32 * 18
+payload_bytes = N * row_bytes
+```
+
+Row `n` occupies `[n * row_bytes, (n + 1) * row_bytes)`. A row is its `K / 32` blocks in increasing
+column order; a block is ggml's `block_iq4_nl`: bytes `0..1` the little-endian binary16 scale `d`,
+bytes `2..17` the codes `qs`. The code of block element `j` (`0 <= j < 32`) is the low nibble of
+`qs[j]` for `j < 16` and the high nibble of `qs[j - 16]` for `j >= 16`; the element decodes to
+`levels[code] * d` ([`tensor-formats.md`](tensor-formats.md)). Keeping the scale next to its codes
+makes one row (the PLE table's 128-value rows are 4 blocks = 72 bytes) a single contiguous range
+for the host gather. The layout is not a Linear weight layout: native Weight views reject it.
 
 ## 6. `raw_bytes_v1`
 

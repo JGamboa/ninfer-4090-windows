@@ -125,15 +125,36 @@ public:
             if (region.parent == nullptr || region.parent->data == nullptr) {
                 throw std::invalid_argument("PLE table shard has no host storage");
             }
+            // The stored words: raw E4M3FN bytes (one per element) or IQ4_NL blocks. A row is
+            // one contiguous range of `code_bytes_per_row` bytes in both.
+            const auto& geometry = region.parent->geometry;
+            ops::PleTable format;
+            if (geometry.format == QType::FP8_E4M3FN && geometry.layout == QuantLayout::Contiguous) {
+                format = ops::PleTable::Fp8E4M3;
+            } else if (geometry.format == QType::IQ4_NL_G32_FP16 &&
+                       geometry.layout == QuantLayout::Iq4NlRow) {
+                format = ops::PleTable::Iq4Nl;
+            } else {
+                throw std::invalid_argument("PLE table shard is neither FP8_E4M3FN nor IQ4_NL");
+            }
+            const auto row_bytes = static_cast<std::uint32_t>(geometry.code_bytes_per_row);
+            const auto width     = view.shape.at(1);
+            if (geometry.shape.size() != 2 || width != geometry.shape[1] || region.begin % width != 0 ||
+                static_cast<std::uint64_t>(ops::ple_column_bytes(format, static_cast<std::int32_t>(width))) !=
+                    row_bytes) {
+                throw std::invalid_argument("PLE table shard geometry is inconsistent");
+            }
             // Shards are equal-sized except the last, which may be shorter.
             if (out.table.empty()) {
                 out.shard_rows = view.shape.at(0);
-                out.row_bytes  = static_cast<std::uint32_t>(view.shape.at(1));
-            } else if (view.shape.at(1) != out.row_bytes || view.shape.at(0) > out.shard_rows) {
+                out.row_bytes  = row_bytes;
+                out.format     = format;
+            } else if (format != out.format || row_bytes != out.row_bytes ||
+                       view.shape.at(0) > out.shard_rows) {
                 throw std::invalid_argument("PLE table shards disagree in geometry");
             }
             out.table.push_back(reinterpret_cast<const std::uint8_t*>(region.parent->data) +
-                                region.begin);
+                                region.begin / width * row_bytes);
         }
         if (out.table.empty()) { throw std::invalid_argument("PLE has no table shards"); }
         return out;

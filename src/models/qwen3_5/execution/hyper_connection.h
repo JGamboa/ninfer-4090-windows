@@ -62,8 +62,9 @@ struct PleRecordState {
 };
 
 /**
- * x += PLE(x, rows): rows are the host-gathered FP8_E4M3FN [embed_dim,T] n-gram rows of the T
- * columns of `x`. Updates the convolution window as `state` says.
+ * x += PLE(x, rows): rows are the host-gathered stored n-gram rows (`parameters.format`: FP8 or
+ * IQ4_NL bytes) of the T columns of `x`, as U8 column slots [embed_dim,T] (the first
+ * ple_column_bytes bytes of a slot are the rows). Updates the convolution window as `state` says.
  */
 void ple_layer(const TextConfig& config, const PleParameters& parameters, const Tensor& rows,
                Tensor& x, const std::variant<PleSequenceState, PleSnapshotState, PleRecordState>& state,

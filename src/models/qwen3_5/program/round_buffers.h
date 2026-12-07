@@ -46,8 +46,9 @@ struct OrdinaryDecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> state_source_slots{};
     std::array<std::int32_t, kMaximumConcurrency> state_destination_slots{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
-    // Qwen4 PLE only, and last so every other model copies the shorter prefix: FP8 rows,
-    // column-major [kPleRowBytes, kMaximumConcurrency]; lane b owns bytes [b*kPleRowBytes, ...).
+    // Qwen4 PLE only, and last so every other model copies the shorter prefix: stored table rows
+    // (FP8 or IQ4_NL bytes) in U8 column slots, column-major [kPleRowBytes, kMaximumConcurrency];
+    // lane b owns bytes [b*kPleRowBytes, ...).
     std::array<std::uint8_t, kMaximumConcurrency * kPleRowBytes> ple_rows{};
 };
 
@@ -77,8 +78,8 @@ struct MtpDecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> state_destination_slots{};
     std::array<std::int32_t, kMaximumConcurrency> rope_deltas{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
-    // Qwen4 PLE only, and last so every other model copies the shorter prefix: FP8 rows of the
-    // verify columns, column-major [kPleRowBytes, W*B]; column b*W+j (lane b, verify column j)
+    // Qwen4 PLE only, and last so every other model copies the shorter prefix: stored table rows
+    // (U8 column slots) of the verify columns, column-major [kPleRowBytes, W*B]; column b*W+j (lane b, verify column j)
     // owns bytes [(b*W+j)*kPleRowBytes, ...).
     std::array<std::uint8_t, kMaximumConcurrency * kMtpVerifyMaximumWidth * kPleRowBytes>
         ple_rows{};
@@ -219,7 +220,7 @@ struct OrdinaryDecodeState {
     Tensor state_source_slots;
     Tensor state_destination_slots;
     const ops::SamplingConfig* sampling = nullptr;
-    Tensor ple_rows; // FP8 [kPleRowBytes, batch_capacity]; empty without PLE
+    Tensor ple_rows; // U8 [kPleRowBytes, batch_capacity]; empty without PLE
     Tensor sampled_tokens;
     Tensor logits;
     Tensor hidden;
@@ -276,7 +277,7 @@ struct MtpDecodeState {
     Tensor state_destination_slots;
     Tensor rope_deltas;
     const ops::SamplingConfig* sampling = nullptr;
-    // FP8 [kPleRowBytes, (V+1)*batch_capacity]; empty without PLE. A round binds its leading W*B
+    // U8 [kPleRowBytes, (V+1)*batch_capacity]; empty without PLE. A round binds its leading W*B
     // columns.
     Tensor ple_rows;
     Tensor licensed_tokens;

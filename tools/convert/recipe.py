@@ -12,6 +12,7 @@ from tools.artifact.layouts import encoded_size
 from tools.artifact.formats import (
     DirectFormat,
     Fp8RowFormat,
+    Iq4NlFormat,
     Nvfp4Format,
     TernaryFormat,
     get_format,
@@ -71,6 +72,8 @@ def default_layout(format: str) -> str:
         return "block_scale_k16_m128x4_v1"
     if isinstance(kind, TernaryFormat):
         return "ternary_row_k128_v1"
+    if isinstance(kind, Iq4NlFormat):
+        return "iq4_nl_row_v1"
     return "row_split_k128_v1"
 
 

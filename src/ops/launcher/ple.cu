@@ -1,5 +1,6 @@
 // Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): ninfer-flash-next/src/ops/launcher/ple.cu.
-// Changes: none to the kernels.
+// Changes: ple_dequantize reads pitched raw rows and decodes FP8 or IQ4_NL (llama.cpp block_iq4_nl,
+// MIT); the other kernels are unchanged.
 // Implements: include/ninfer/ops/ple.h
 // Elementwise and per-(stream,column) reductions; the dilated convolution is parallel over
 // (channel, column, row) because it reads its normalized input, not its own output.
@@ -10,6 +11,7 @@
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include <algorithm>
@@ -26,13 +28,46 @@ int elementwise_grid(std::int64_t n) {
     return static_cast<int>(std::clamp<std::int64_t>((n + kBlock - 1) / kBlock, 1, kMaxGrid));
 }
 
-__global__ void ple_dequantize_kernel(const __nv_fp8_e4m3* __restrict__ codes,
-                                      const __nv_bfloat16* __restrict__ scale,
-                                      __nv_bfloat16* __restrict__ out, std::int64_t n) {
+// Column t of `rows` is the slot rows[t*pitch, t*pitch + column bytes).
+__global__ void ple_dequantize_fp8_kernel(const std::uint8_t* __restrict__ rows,
+                                          const __nv_bfloat16* __restrict__ scale,
+                                          __nv_bfloat16* __restrict__ out, std::int64_t pitch,
+                                          std::int32_t e, std::int64_t n) {
     const float s = __bfloat162float(scale[0]);
     for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < n;
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-        out[i] = __float2bfloat16_rn(static_cast<float>(codes[i]) * s);
+        const std::int64_t column = i / e;
+        __nv_fp8_e4m3 word;
+        word.__x = rows[column * pitch + (i - column * e)];
+        out[i]   = __float2bfloat16_rn(static_cast<float>(word) * s);
+    }
+}
+
+// llama.cpp kvalues_iq4nl (ggml-org/llama.cpp, MIT).
+__constant__ std::int8_t kIq4NlLevels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                              1,    13,   25,  38,  53,  69,  89,  113};
+
+// One thread per (block, byte j < 16): code byte j holds elements j (low nibble) and j+16 (high
+// nibble) of its 32-element block {d, qs[16]}; d is a little-endian binary16 read as two bytes.
+__global__ void ple_dequantize_iq4_nl_kernel(const std::uint8_t* __restrict__ rows,
+                                             const __nv_bfloat16* __restrict__ scale,
+                                             __nv_bfloat16* __restrict__ out, std::int64_t pitch,
+                                             std::int32_t e, std::int64_t n) {
+    const float s             = __bfloat162float(scale[0]);
+    const std::int32_t blocks = e / 32;
+    for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        const std::int32_t j       = static_cast<std::int32_t>(i & 15);
+        const std::int64_t block   = i >> 4;
+        const std::int64_t column  = block / blocks;
+        const std::int32_t b       = static_cast<std::int32_t>(block - column * blocks);
+        const std::uint8_t* source = rows + column * pitch + static_cast<std::int64_t>(b) * 18;
+        const std::uint16_t bits   = static_cast<std::uint16_t>(source[0] | (source[1] << 8));
+        const float d              = __half2float(__ushort_as_half(bits));
+        const std::uint8_t q       = source[2 + j];
+        __nv_bfloat16* destination = out + column * e + static_cast<std::int64_t>(b) * 32;
+        destination[j]      = __float2bfloat16_rn(static_cast<float>(kIq4NlLevels[q & 15]) * d * s);
+        destination[j + 16] = __float2bfloat16_rn(static_cast<float>(kIq4NlLevels[q >> 4]) * d * s);
     }
 }
 
@@ -218,12 +253,20 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
 
 } // namespace
 
-void ple_dequantize_launch(const Tensor& codes, const Tensor& scale, Tensor& out,
+void ple_dequantize_launch(const Tensor& rows, const Tensor& scale, PleTable format, Tensor& out,
                            cudaStream_t stream) {
-    const std::int64_t n = out.numel();
-    ple_dequantize_kernel<<<elementwise_grid(n), kBlock, 0, stream>>>(
-        static_cast<const __nv_fp8_e4m3*>(codes.data),
-        static_cast<const __nv_bfloat16*>(scale.data), static_cast<__nv_bfloat16*>(out.data), n);
+    const std::int64_t n   = out.numel();
+    const auto* source     = static_cast<const std::uint8_t*>(rows.data);
+    const auto* multiplier = static_cast<const __nv_bfloat16*>(scale.data);
+    auto* destination      = static_cast<__nv_bfloat16*>(out.data);
+    if (format == PleTable::Iq4Nl) {
+        const std::int64_t threads = n / 2; // two elements per code byte
+        ple_dequantize_iq4_nl_kernel<<<elementwise_grid(threads), kBlock, 0, stream>>>(
+            source, multiplier, destination, rows.ne[0], out.ne[0], threads);
+    } else {
+        ple_dequantize_fp8_kernel<<<elementwise_grid(n), kBlock, 0, stream>>>(
+            source, multiplier, destination, rows.ne[0], out.ne[0], n);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

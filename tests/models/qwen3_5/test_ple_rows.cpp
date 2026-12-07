@@ -47,6 +47,8 @@ constexpr std::uint64_t kTotalRows = 16826;
 constexpr std::uint64_t kShardRows = 8413; // two equal shards
 constexpr std::uint32_t kRowBytes  = 8;    // each row stores its own global index
 
+constexpr std::uint8_t kPadding = 0xAB;
+
 int failures = 0;
 
 void check(bool ok, const char* what) {
@@ -88,16 +90,18 @@ struct Fixture {
     }
 
     std::vector<std::uint8_t> gather(std::span<const int> window, std::size_t origin,
-                                     std::size_t begin, std::size_t count) const {
-        std::vector<std::uint8_t> out(count * 16 * kRowBytes);
-        gather_ple_rows(parameters, config, window, origin, begin, count, out.data());
+                                     std::size_t begin, std::size_t count,
+                                     std::size_t pitch = 16 * kRowBytes) const {
+        std::vector<std::uint8_t> out(count * pitch, kPadding);
+        gather_ple_rows(parameters, config, window, origin, begin, count, out.data(), pitch);
         return out;
     }
 };
 
-std::uint64_t row_at(const std::vector<std::uint8_t>& out, std::size_t column, int head) {
+std::uint64_t row_at(const std::vector<std::uint8_t>& out, std::size_t column, int head,
+                     std::size_t pitch = 16 * kRowBytes) {
     std::uint64_t value = 0;
-    std::memcpy(&value, &out[(column * 16 + static_cast<std::size_t>(head)) * kRowBytes],
+    std::memcpy(&value, &out[column * pitch + static_cast<std::size_t>(head) * kRowBytes],
                 sizeof(value));
     return value;
 }
@@ -176,6 +180,39 @@ int main() {
             }
         }
         check(prefix_ok, "parallel gather prefix matches the oracle");
+    }
+    // A column pitch wider than the gathered rows (the slot of a table whose rows are narrower than
+    // the slot): rows land at column * pitch, the padding bytes are never written, and the
+    // threaded gather agrees with the serial one.
+    {
+        constexpr std::size_t kPitch = 16 * kRowBytes + 24;
+        const auto out               = f.gather(tokens, 0, 0, 20, kPitch);
+        bool ok                      = out.size() == 20 * kPitch;
+        for (std::size_t p = 0; p < 20; ++p) {
+            for (int h = 0; h < 16; ++h) {
+                ok = ok && row_at(out, p, h, kPitch) == static_cast<std::uint64_t>(kRows[p][h]);
+            }
+            for (std::size_t b = 16 * kRowBytes; b < kPitch; ++b) {
+                ok = ok && out[p * kPitch + b] == kPadding;
+            }
+        }
+        check(ok, "pitched gather places rows and leaves the padding alone");
+        std::vector<int> long_tokens(400);
+        std::uint32_t state = 777;
+        for (auto& t : long_tokens) {
+            state = state * 1664525U + 1013904223U;
+            t     = static_cast<int>((state >> 8) % 100000);
+        }
+        const auto bulk = f.gather(long_tokens, 0, 0, long_tokens.size(), kPitch);
+        bool same       = true;
+        for (std::size_t p = 0; p < long_tokens.size(); p += 37) {
+            const std::size_t origin = p >= 2 ? p - 2 : 0;
+            const auto one           = f.gather(
+                std::span<const int>(long_tokens).subspan(origin, p + 1 - origin), origin, p, 1,
+                kPitch);
+            same = same && std::memcmp(one.data(), &bulk[p * kPitch], kPitch) == 0;
+        }
+        check(same, "pitched parallel gather equals the serial gather");
     }
     // Prefetch is a pure hint: it validates like a gather, never changes a later gather, and
     // tolerates memory that is not a file mapping.

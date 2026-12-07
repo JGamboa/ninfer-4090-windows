@@ -33,6 +33,11 @@ This is a downstream port. Full credit to the original authors:
 - **[sybrix/qwen3.8-flash-next-ninfer](https://github.com/sybrix/qwen3.8-flash-next-ninfer)** —
   Apache-2.0, pinned at `a2fd69b`: the NInfer port of Qwen4 (`qwen4_exp`) whose hyper-connection,
   PLE and query-sparse-attention Ops, PLE host row gather, converter recipe and parameter names this branch adapts for Qwen4-35B-A3B.
+- **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)** — MIT: the IQ4_NL level table
+  `kvalues_iq4nl`, the `block_iq4_nl` byte layout and the scale-search idea behind the optional
+  Qwen4 PLE IQ4_NL table (`tools/artifact/formats.py`, `tools/artifact/codecs/iq4_nl.py`,
+  `tools/convert/quantization/iq4_nl.py`). Table and layout only, written for this tree; the
+  llama.cpp commit is not pinned (no checkout on this machine).
 
 All original work remains under the Apache-2.0 license of the upstream projects. This
 port only adds Windows-compatibility shims; it does not change the engine's algorithms,

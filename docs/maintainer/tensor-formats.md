@@ -1,6 +1,6 @@
 # NInfer Persistent Tensor Numeric Formats
 
-This reference defines the ten persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. [Container framing](artifact-container.md),
 [physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-NInfer has exactly ten persistent numeric tensor formats in four categories.
+NInfer has a closed registry of persistent numeric tensor formats in six categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -44,6 +44,26 @@ The row-scaled floating-point weight format is:
 |---|---|---|---|
 | `fp8_e4m3fn_row_bf16` | E4M3FN, 8 bits/weight | one multiplier per logical row | BF16 |
 
+The nonlinear-codebook weight format is:
+
+| Canonical name | Code | Block | Block scale |
+|---|---|---:|---|
+| `iq4_nl_g32_fp16` | 4-bit index into a fixed 16-level table | 32 | one binary16 multiplier/block |
+
+`iq4_nl_g32_fp16` is llama.cpp's IQ4_NL (ggml-org/llama.cpp, MIT, `kvalues_iq4nl`). Code `c` in
+`[0, 15]` decodes to `levels[c] * scale` with
+
+```text
+levels = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+```
+
+Every code and every finite binary16 scale (negative and zero included) is valid; a zero scale
+decodes the block to zero. The scale is stored with the block (`iq4_nl_row_v1`, 18 bytes per 32
+values, 4.5 bits per weight), so one logical row is one contiguous byte range. Only the Qwen4 PLE
+table consumes it today: `ple_dequantize` decodes gathered rows on the device. No linear Op accepts
+it. The ternary format `t5_g128_fp16` is specified in the
+[Bonsai ternary design](bonsai-ternary-design.md).
+
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
 [`src/artifact/formats.cpp`](../../src/artifact/formats.cpp). Additional formats need an explicit
@@ -58,7 +78,8 @@ The registry keeps the following concerns separate.
 
 A **persistent numeric format** defines the logical words needed to recover a numeric tensor from
 an artifact. The closed registry contains direct scalar formats, grouped signed-integer formats,
-the block-scaled `nvfp4` format, and the row-scaled `fp8_e4m3fn_row_bf16` format. It does not
+the block-scaled `nvfp4` format, the row-scaled `fp8_e4m3fn_row_bf16` format and the nonlinear
+`iq4_nl_g32_fp16` format. It does not
 identify a tensor's model role, physical byte layout, or supported consumer.
 
 ### 2.2 Direct scalar format
@@ -125,8 +146,9 @@ One format may have more than one deliberately supported layout, but every layou
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
 `block_scale_k16_m128x4_v1` for `nvfp4`, and `row_scale_v1` for
-`fp8_e4m3fn_row_bf16`. Their byte order, plane packing, padding, swizzle, divisor placement, and
-alignment rules belong to the layout registry, not to these ten numeric formats.
+`fp8_e4m3fn_row_bf16`, and `iq4_nl_row_v1` for `iq4_nl_g32_fp16`. Their byte order, plane packing,
+padding, swizzle, divisor placement, and alignment rules belong to the layout registry, not to the
+numeric formats.
 
 ### 2.7 Compute profile and kernel support
 

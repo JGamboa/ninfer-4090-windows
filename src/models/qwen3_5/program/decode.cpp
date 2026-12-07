@@ -194,7 +194,8 @@ void ProgramImpl::gather_decode_ple_rows(const SequenceState& sequence, std::uin
     execution::gather_ple_rows(
         ple, *text.ple,
         std::span<const int>(sequence.ledger.data() + origin, sequence.ledger.size() - origin),
-        origin, frontier, 1, ordinary_host_ingress->ple_rows.data() + row * qwen3_5::kPleRowBytes);
+        origin, frontier, 1, ordinary_host_ingress->ple_rows.data() + row * qwen3_5::kPleRowBytes,
+        qwen3_5::kPleRowBytes);
 }
 
 void ProgramImpl::gather_mtp_ple_rows(const SequenceState& sequence, std::uint32_t frontier,
@@ -214,7 +215,8 @@ void ProgramImpl::gather_mtp_ple_rows(const SequenceState& sequence, std::uint32
     std::uint8_t* columns =
         mtp_host_ingress->ple_rows.data() + row * width * qwen3_5::kPleRowBytes;
     const std::size_t live = drafts.size() + 1U;
-    execution::gather_ple_rows(ple, *text.ple, window, origin, frontier, live, columns);
+    execution::gather_ple_rows(ple, *text.ple, window, origin, frontier, live, columns,
+                               qwen3_5::kPleRowBytes);
     for (std::size_t column = live; column < width; ++column) {
         std::memcpy(columns + column * qwen3_5::kPleRowBytes,
                     columns + (live - 1U) * qwen3_5::kPleRowBytes, qwen3_5::kPleRowBytes);

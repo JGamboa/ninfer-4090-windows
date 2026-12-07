@@ -1,5 +1,6 @@
 // Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): ninfer-flash-next/include/ninfer/ops/ple.h.
-// Changes: model naming and the reference pointer follow this tree.
+// Changes: model naming and the reference pointer follow this tree; ple_dequantize decodes raw
+// gathered table bytes of either stored table format (FP8 E4M3FN or IQ4_NL, llama.cpp MIT).
 #pragma once
 
 #include "core/tensor.h"
@@ -14,15 +15,36 @@ namespace ninfer::ops {
 
 /**
  * Qwen4 per-layer n-gram embedding (qwen4_moe, qwen4_exp) (PLE). Hashing and table-row gathering happen on the host;
- * these Ops consume the gathered FP8 rows. See the Qwen4 model reference (docs/maintainer/qwen4-model.md, added with the model). None uses
+ * these Ops consume the gathered table rows. See the Qwen4 model reference (docs/maintainer/qwen4-model.md, added with the model). None uses
  * workspace. Oracles evaluate each formula naively in FP64 from the represented inputs.
  */
 
+/// Stored word format of the PLE n-gram table rows the host gathers.
+enum class PleTable : std::uint8_t {
+    Fp8E4M3, ///< one E4M3FN byte per element
+    Iq4Nl,   ///< llama.cpp IQ4_NL: 32-element blocks of {binary16 d, 16 code bytes}, 18 bytes each
+};
+
+/// Bytes of one gathered column of `elements` table values (`elements` % 32 == 0 for Iq4Nl).
+[[nodiscard]] constexpr std::int32_t ple_column_bytes(PleTable format, std::int32_t elements) {
+    return format == PleTable::Iq4Nl ? elements / 32 * 18 : elements;
+}
+
 /**
- * Scales gathered FP8 E4M3FN table rows:  ideal[e,t] = codes[e,t] * scale[0].
- * `codes` is contiguous FP8_E4M3FN [E,T], `scale` contiguous BF16 [1], `out` contiguous BF16 [E,T].
+ * Decodes gathered table rows:  ideal[e,t] = decode(rows[:,t])[e] * scale[0], where decode is
+ *
+ *   Fp8E4M3: the E4M3FN byte rows[e,t];
+ *   Iq4Nl:   levels[code(e)] * d(block e/32), with block b of column t at byte 18*b of the
+ *            column, d its little-endian binary16 scale, levels = {-127,-104,-83,-65,-49,-35,
+ *            -22,-10,1,13,25,38,53,69,89,113}, and code(e) the low nibble of qs[j] for
+ *            j = e%32 < 16 and the high nibble of qs[j-16] otherwise (qs = block bytes 2..17).
+ *
+ * `rows` is contiguous U8 [pitch,T] of column slots: column t starts at byte t*pitch and its first
+ * ple_column_bytes(format, E) bytes are the gathered table words; the slot tail is never read.
+ * `scale` is contiguous BF16 [1], `out` contiguous BF16 [E,T].
  */
-void ple_dequantize(const Tensor& codes, const Tensor& scale, Tensor& out, cudaStream_t stream);
+void ple_dequantize(const Tensor& rows, const Tensor& scale, PleTable format, Tensor& out,
+                    cudaStream_t stream);
 
 /**
  * Stream gate. With S streams of width H:

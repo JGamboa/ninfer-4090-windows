@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tools.artifact.codecs.direct import decode_direct
+from tools.artifact.codecs.iq4_nl import decode_iq4_nl_words, dequantize_iq4_nl_words
 from tools.artifact.formats import decode_e4m3fn_word
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import binding_parts
@@ -509,3 +510,47 @@ def test_conversion_without_the_ple_quantizer_does_not_store_unscaled_words(tmp_
         recipe = Recipe(model)
         with pytest.raises(ValueError, match="quantize_ple_tables"):
             convert(model, recipe, tmp_path / "x.ninfer", device="cpu")
+
+
+def test_ple_iq4_nl_override_stores_the_table_as_blocks_with_a_unit_scale(tmp_path, monkeypatch):
+    # IQ4_NL blocks are 32 values, so the table width (PLE_DIM / 4 heads) must be 32.
+    monkeypatch.setattr(fx, "PLE_DIM", 128)
+    source = fx.write_checkpoint(tmp_path / "ckpt")
+    out = tmp_path / "out.ninfer"
+    convert_main(
+        [
+            "--model", str(source),
+            "--recipe", "qwen4_35b_a3b",
+            "--override", "tools/convert/qwen4_ple_iq4_override.py",
+            "--components", "text",
+            "--out", str(out),
+            "--device", "cpu",
+            "--rows-per-chunk", "3",
+        ]
+    )
+    checkpoint = fx.tensors()
+    rows = fx.ple_geometry()["table_rows"] // fx.SHARDS
+    emb = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_"
+    with Artifact(out) as artifact:
+        shards = []
+        for i in range(fx.SHARDS):
+            [(object_id, _, _)] = _parent(artifact, f"text/layers/0/ple/table/{i}")
+            obj = artifact.object(object_id)
+            assert (obj.format, obj.layout, tuple(obj.shape)) == (
+                "iq4_nl_g32_fp16", "iq4_nl_row_v1", (rows, 32),
+            )
+            assert obj.bytes == rows * 18
+            codes, scales = decode_iq4_nl_words(artifact.read_object(object_id), obj.shape)
+            decoded = dequantize_iq4_nl_words(codes, scales)
+            source_rows = checkpoint[f"{emb}{i}.weight"].float()
+            # The stored words reproduce the source to the quantizer's accuracy: the error of a
+            # row is a fraction of its RMS (a 4-bit nonlinear code, about 0.08 relative).
+            error = (decoded - source_rows).pow(2).mean(dim=1).sqrt()
+            norm = source_rows.pow(2).mean(dim=1).sqrt()
+            assert float((error / norm).median()) < 0.15
+            shards.append(obj)
+        first_weight = min(o.offset for o in artifact.objects if o.kind == "tensor")
+        assert min(o.offset for o in shards) == first_weight
+        [(scale_id, _, _)] = _parent(artifact, "text/layers/0/ple/table_scale")
+        scale = decode_direct(artifact.read_object(scale_id), "bf16", (1,))
+        assert torch.equal(scale, torch.ones(1, dtype=torch.bfloat16))

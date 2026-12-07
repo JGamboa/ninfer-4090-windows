@@ -1,10 +1,11 @@
 // Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): ninfer-flash-next/src/ops/launcher/ple.h.
-// Changes: none to the interface.
+// Changes: ple_dequantize_launch takes pitched raw rows and a table format.
 #pragma once
 
 // ninfer::ops::detail - private launch prototypes for the PLE Ops.
 
 #include "core/tensor.h"
+#include "ninfer/ops/ple.h" // PleTable
 
 #include <cuda_runtime.h>
 
@@ -15,7 +16,7 @@
 
 namespace ninfer::ops::detail {
 
-void ple_dequantize_launch(const Tensor& codes, const Tensor& scale, Tensor& out,
+void ple_dequantize_launch(const Tensor& rows, const Tensor& scale, PleTable format, Tensor& out,
                            cudaStream_t stream);
 void ple_gate_launch(const Tensor& key, const Tensor& query, const Tensor& value,
                      std::int32_t streams, Tensor& out, cudaStream_t stream);

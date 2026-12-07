@@ -179,6 +179,58 @@ void ternary_geometry_and_row_views() {
             "ternary row view lost its code or scale planes");
 }
 
+void iq4_nl_geometry_and_row_views() {
+    rejects<std::invalid_argument>(
+        [] {
+            (void)weight_geometry(QType::IQ4_NL_G32_FP16, QuantLayout::Iq4NlRow,
+                                  std::array<std::uint64_t, 2>{1, 48});
+        },
+        "IQ4_NL layout accepted K that is not a multiple of 32");
+    rejects<std::invalid_argument>(
+        [] {
+            (void)weight_geometry(QType::Q8_G32_FP16, QuantLayout::Iq4NlRow,
+                                  std::array<std::uint64_t, 2>{1, 128});
+        },
+        "IQ4_NL layout accepted a grouped integer format");
+    rejects<std::invalid_argument>(
+        [] {
+            (void)weight_geometry(QType::IQ4_NL_G32_FP16, QuantLayout::RowSplit,
+                                  std::array<std::uint64_t, 2>{1, 128});
+        },
+        "RowSplit accepted the IQ4_NL format");
+    // 18-byte blocks per 32 columns and no padding (sizes from the Python writer,
+    // tools/artifact/layouts.py iq4_nl_geometry): the PLE table shard is 1,250,028 rows of 72 bytes.
+    const std::array<std::pair<std::array<std::uint64_t, 2>, std::uint64_t>, 3> sizes{{
+        {{1, 32}, 18},
+        {{5, 128}, 360},
+        {{1250028, 128}, 90002016},
+    }};
+    for (const auto& [shape, bytes] : sizes) {
+        const auto geometry =
+            weight_geometry(QType::IQ4_NL_G32_FP16, QuantLayout::Iq4NlRow, shape);
+        require(geometry.bytes == bytes && geometry.code_bytes_per_row == shape[1] / 32 * 18 &&
+                    geometry.scale_bytes == 0 && geometry.elements == shape[0] * shape[1],
+                "IQ4_NL geometry differs from the Python writer");
+    }
+    require(artifact::parse_format("iq4_nl_g32_fp16") == QType::IQ4_NL_G32_FP16 &&
+                artifact::parse_layout("iq4_nl_row_v1") == QuantLayout::Iq4NlRow &&
+                artifact::format_name(QType::IQ4_NL_G32_FP16) == "iq4_nl_g32_fp16" &&
+                artifact::layout_name(QuantLayout::Iq4NlRow) == "iq4_nl_row_v1",
+            "IQ4_NL spellings are not registered");
+    // A row is one contiguous byte range: a region of whole rows starts at row * row_bytes.
+    std::vector<std::byte> payload(5 * 72);
+    const WeightParent parent{weight_geometry(QType::IQ4_NL_G32_FP16, QuantLayout::Iq4NlRow,
+                                              std::array<std::uint64_t, 2>{5, 128}),
+                              payload.data()};
+    const auto planes = weight_row_planes({&parent, 2 * 128, 4 * 128});
+    require(planes.codes == payload.data() + 2 * 72 && planes.row_count == 2 &&
+                planes.code_row_bytes == 72 && planes.scales == nullptr && planes.high == nullptr,
+            "IQ4_NL row region does not address its contiguous rows");
+    rejects<std::invalid_argument>(
+        [&] { (void)native_weight(WeightView{{5, 128}, {{&parent, 0, 5 * 128}}}); },
+        "IQ4_NL rows were accepted as a Linear weight");
+}
+
 void invalid_directories() {
     Fixture fixture;
     const auto bad = [&](auto mutate) {
@@ -238,6 +290,7 @@ int main(int argc, char** argv) {
         file_set_and_bindings();
         geometry_and_views();
         ternary_geometry_and_row_views();
+        iq4_nl_geometry_and_row_views();
         invalid_directories();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {

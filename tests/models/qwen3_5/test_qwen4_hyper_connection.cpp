@@ -319,21 +319,73 @@ int gated_residual_q8_case(std::int32_t t, bool with_inject, std::uint32_t seed)
     return failures;
 }
 
-int ple_case(std::int32_t first, std::int32_t second, std::uint32_t seed) {
+constexpr std::int8_t kIq4NlLevels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                          1,    13,   25,  38,  53,  69,  89,  113};
+
+double fp16_value(std::uint16_t h) {
+    const int exp = (h >> 10) & 31;
+    const int man = h & 1023;
+    const double v = exp == 0 ? std::ldexp(static_cast<double>(man), -24)
+                              : std::ldexp(1.0 + man / 1024.0, exp - 15);
+    return (h >> 15) != 0 ? -v : v;
+}
+
+// `format` selects the stored table words of the gathered rows: raw E4M3FN bytes or IQ4_NL blocks
+// (1152 bytes of the 2048-byte column slot). `emb` receives the independently decoded embedding.
+void make_rows(ops::PleTable format, std::int32_t e, std::int32_t t, float table_scale,
+               std::uint32_t seed, std::vector<std::uint8_t>& slots, std::vector<double>& emb) {
+    slots.assign(static_cast<std::size_t>(e) * t, 0xFF);
+    emb.assign(static_cast<std::size_t>(e) * t, 0.0);
+    std::uint32_t state = seed;
+    const auto next = [&] {
+        state = state * 1664525U + 1013904223U;
+        return state >> 8;
+    };
+    for (std::int32_t c = 0; c < t; ++c) {
+        std::uint8_t* column = &slots[static_cast<std::size_t>(c) * e];
+        double* out          = &emb[static_cast<std::size_t>(c) * e];
+        if (format == ops::PleTable::Fp8E4M3) {
+            for (std::int32_t i = 0; i < e; ++i) {
+                auto b = static_cast<std::uint8_t>(next() & 0xFF);
+                if ((b & 0x7F) == 0x7F) { b ^= 0x01; } // no NaN encodings
+                column[i] = b;
+                __nv_fp8_e4m3 fp8;
+                fp8.__x = b;
+                out[i]  = static_cast<double>(static_cast<float>(fp8)) * table_scale;
+            }
+            continue;
+        }
+        for (std::int32_t b = 0; b < e / 32; ++b) {
+            std::uint8_t* block = column + static_cast<std::size_t>(b) * 18;
+            // Finite binary16 scale of either sign, |d| in about [1e-3, 5e-2] so the decoded
+            // embedding has the magnitude of the FP8 case.
+            const std::uint16_t d = static_cast<std::uint16_t>(
+                ((next() & 1) << 15) | ((next() % 4 + 8) << 10) | (next() & 1023));
+            block[0] = static_cast<std::uint8_t>(d & 0xFF);
+            block[1] = static_cast<std::uint8_t>(d >> 8);
+            for (int j = 0; j < 16; ++j) { block[2 + j] = static_cast<std::uint8_t>(next() & 0xFF); }
+            for (int j = 0; j < 32; ++j) {
+                const std::uint8_t qs = block[2 + (j & 15)];
+                out[b * 32 + j] = static_cast<double>(kIq4NlLevels[j < 16 ? (qs & 15) : (qs >> 4)]) *
+                                  fp16_value(d) * table_scale;
+            }
+        }
+    }
+}
+
+int ple_case(std::int32_t first, std::int32_t second, std::uint32_t seed, ops::PleTable format) {
     const std::int32_t t    = first + second;
-    const std::string label = "ple_layer " + std::to_string(first) + "+" + std::to_string(second);
+    const std::string label = std::string("ple_layer ") +
+                              (format == ops::PleTable::Fp8E4M3 ? "fp8 " : "iq4_nl ") +
+                              std::to_string(first) + "+" + std::to_string(second);
     const TextConfig config = make_config();
     const std::int32_t e    = 2048;
     constexpr float table_scale = 1.0F / 64.0F;
 
     const auto x_host = random_bf16(static_cast<std::size_t>(kWidth) * t, seed, -2.0F, 2.0F);
-    std::vector<std::uint8_t> codes(static_cast<std::size_t>(e) * t);
-    std::uint32_t state = seed;
-    for (auto& c : codes) {
-        state = state * 1664525U + 1013904223U;
-        c     = static_cast<std::uint8_t>(state >> 24);
-        if ((c & 0x7F) == 0x7F) { c ^= 0x01; } // no NaN encodings
-    }
+    std::vector<std::uint8_t> codes;
+    std::vector<double> embeddings;
+    make_rows(format, e, t, table_scale, seed + 9, codes, embeddings);
     const auto key_norm   = random_bf16(kWidth, seed + 1, -0.5F, 0.5F);
     const auto query_norm = random_bf16(kWidth, seed + 2, -0.5F, 0.5F);
     const auto conv_norm  = random_bf16(kWidth, seed + 3, -0.5F, 0.5F);
@@ -355,6 +407,7 @@ int ple_case(std::int32_t first, std::int32_t second, std::uint32_t seed) {
     parameters.conv_norm             = bf16_tensor(dcn, {kWidth});
     parameters.convolution           = bf16_tensor(dconv, {kWidth, 4});
     parameters.table_scale           = bf16_tensor(dscale, {1});
+    parameters.format                = format;
     parameters.key_projection.weight   = key_projection.view();
     parameters.value_projection.weight = value_projection.view();
 
@@ -371,7 +424,7 @@ int ple_case(std::int32_t first, std::int32_t second, std::uint32_t seed) {
         const std::int32_t count = part == 0 ? first : second;
         Tensor x_part = x_all.slice(1, begin, count);
         Tensor rows(static_cast<std::uint8_t*>(dcodes.data()) + static_cast<std::size_t>(begin) * e,
-                    DType::FP8_E4M3FN, {e, count});
+                    DType::U8, {e, count});
         PleSequenceState window_state{
             Tensor(part == 0 ? zero_window.p : window.p, DType::BF16, {kWidth, ops::kPleConvState}),
             Tensor(window.p, DType::BF16, {kWidth, ops::kPleConvState})};
@@ -386,13 +439,8 @@ int ple_case(std::int32_t first, std::int32_t second, std::uint32_t seed) {
     std::vector<std::vector<double>> gated_history;
     const auto x_double = bf16_values(x_host);
     for (int c = 0; c < t; ++c) {
-        std::vector<double> emb(static_cast<std::size_t>(e));
-        for (int i = 0; i < e; ++i) {
-            __nv_fp8_e4m3 fp8;
-            fp8.__x = codes[static_cast<std::size_t>(c) * e + i];
-            emb[static_cast<std::size_t>(i)] =
-                static_cast<double>(static_cast<float>(fp8)) * static_cast<double>(table_scale);
-        }
+        const std::vector<double> emb(embeddings.begin() + static_cast<std::ptrdiff_t>(c) * e,
+                                      embeddings.begin() + static_cast<std::ptrdiff_t>(c + 1) * e);
         const auto key_raw = matvec(key_projection.host, emb);
         const auto key = grouped_norm(key_raw.data(), key_norm.data(), kStreams, kHidden);
         const auto value = matvec(value_projection.host, emb);
@@ -455,9 +503,11 @@ int main() {
         failures += gated_residual_q8_case(1, false, 450);
         failures += gated_residual_q8_case(6, false, 451);
         // Splits well inside the 9-column window, exactly on it, and past it.
-        failures += ple_case(4, 6, 500);
-        failures += ple_case(9, 14, 600);
-        failures += ple_case(1, 1, 700);
+        for (const auto format : {ops::PleTable::Fp8E4M3, ops::PleTable::Iq4Nl}) {
+            failures += ple_case(4, 6, 500, format);
+            failures += ple_case(9, 14, 600, format);
+            failures += ple_case(1, 1, 700, format);
+        }
     } catch (const std::exception& error) {
         std::cerr << "exception: " << error.what() << "\n";
         return 1;

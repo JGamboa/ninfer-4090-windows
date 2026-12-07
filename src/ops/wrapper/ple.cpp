@@ -1,5 +1,5 @@
 // Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): ninfer-flash-next/src/ops/wrapper/ple.cpp.
-// Changes: none to the validation or dispatch.
+// Changes: ple_dequantize takes pitched raw rows and a table format (FP8 or IQ4_NL).
 // ninfer::ops - PLE wrappers: validate the public contracts and dispatch to the launcher.
 #include "ninfer/ops/ple.h"
 
@@ -40,16 +40,28 @@ void require_disjoint(std::initializer_list<const Tensor*> inputs, const Tensor&
 
 } // namespace
 
-void ple_dequantize(const Tensor& codes, const Tensor& scale, Tensor& out, cudaStream_t stream) {
+void ple_dequantize(const Tensor& rows, const Tensor& scale, PleTable format, Tensor& out,
+                    cudaStream_t stream) {
     constexpr const char* op = "ple_dequantize";
-    if (codes.ne[0] <= 0 || codes.ne[1] <= 0) {
-        throw std::invalid_argument("ple_dequantize: codes must be a positive [E,T] matrix");
+    if (rows.ne[0] <= 0 || rows.ne[1] <= 0 || out.ne[0] <= 0) {
+        throw std::invalid_argument("ple_dequantize: rows and out must be positive matrices");
     }
-    require(codes, DType::FP8_E4M3FN, codes.ne[0], codes.ne[1], 1, op, "codes");
+    const std::int32_t e = out.ne[0];
+    const std::int32_t t = rows.ne[1];
+    if (format != PleTable::Fp8E4M3 && format != PleTable::Iq4Nl) {
+        throw std::invalid_argument("ple_dequantize: unknown table format");
+    }
+    if (format == PleTable::Iq4Nl && e % 32 != 0) {
+        throw std::invalid_argument("ple_dequantize: IQ4_NL needs E divisible by 32");
+    }
+    if (rows.ne[0] < ple_column_bytes(format, e)) {
+        throw std::invalid_argument("ple_dequantize: rows are narrower than one gathered column");
+    }
+    require(rows, DType::U8, rows.ne[0], t, 1, op, "rows");
     require(scale, DType::BF16, 1, 1, 1, op, "scale");
-    require(out, DType::BF16, codes.ne[0], codes.ne[1], 1, op, "out");
-    require_disjoint({&codes, &scale}, out, op);
-    detail::ple_dequantize_launch(codes, scale, out, stream);
+    require(out, DType::BF16, e, t, 1, op, "out");
+    require_disjoint({&rows, &scale}, out, op);
+    detail::ple_dequantize_launch(rows, scale, format, out, stream);
 }
 
 void ple_gate(const Tensor& key, const Tensor& query, const Tensor& value, std::int32_t streams,

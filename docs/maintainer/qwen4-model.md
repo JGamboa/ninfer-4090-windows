@@ -369,7 +369,7 @@ command in [Weight conversion](../weight-conversion.md#qwen4-35b-a3b)):
 | Routed experts down | Q5 (Q6 in layers 34, 38, 39) |
 | Attention, GDN projections (except `a`/`b`), shared expert | Q8 |
 | Router, shared-expert score, GDN `a`/`b`, QSA `index_query`/`index_key`, hyper-connection mixers, PLE projections, norms, convolutions | BF16 |
-| PLE table shards | FP8-E4M3FN, one BF16 `table_scale` per layer, flagged `mapped` |
+| PLE table shards | FP8-E4M3FN, one BF16 `table_scale` per layer, flagged `mapped` (optional `iq4_nl_g32_fp16`, see PLE table variants) |
 | MTP layer (`--components text,mtp`) | same assignments, BF16 stem projections |
 
 The PLE table is quantized in two streaming passes over the BF16 shards: the first finds the table
@@ -377,6 +377,46 @@ max-abs, the scale is the smallest BF16 with `max_abs / scale <= 448`, the secon
 words. The table shards are written first so the runtime can map them from the first container
 file. A converted text+MTP artifact is about 42.8 GB, of which 20.5 GB is the host-resident PLE
 table; the GPU holds the remainder.
+
+## PLE table variants
+
+The row words the host gathers have two stored formats; the bound shard geometry selects the format and the
+row width (`PleParameters::format`, `row_bytes`), and `ple_dequantize(rows, scale, PleTable, out)` decodes
+either on the device. Decode-ingress arrays and prefill staging keep fixed 2048-byte column slots
+(`kPleRowBytes`), so an IQ4_NL column uses the first 1152 bytes of its slot and the tail is never read.
+
+| Variant | Row (128 values) | Table | Median per-row relative RMS |
+|---|---|---|---|
+| FP8-E4M3FN + one BF16 scale (default) | 128 B | 20.5 GB | 0.0264 |
+| `iq4_nl_g32_fp16` (`iq4_nl_row_v1`) | 72 B (4 blocks of 18 B) | 11.5 GB (10.7 GiB) | 0.0761 |
+
+IQ4_NL is the llama.cpp `block_iq4_nl` layout (binary16 `d`, 16 code bytes, low nibble = element j, high
+nibble = element j+16; levels `-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113`). It is selected
+only by the converter override `tools/convert/qwen4_ple_iq4_override.py` (the recipe default is unchanged);
+see [Weight conversion](../weight-conversion.md). The artifact is 34.0 GB instead of 42.9 GB.
+
+Qualification: the codec has an exact byte-level oracle (`tests/artifact/test_iq4_nl.py`), the Op is compared
+with an independent decode of the raw bytes at T = 1/7/64/4096 and both scales (`tests/ops/test_ple.cpp`), and
+a deliberate nibble swap in the kernel makes that test fail. Measurements (RTX 4090, Windows, FP8 KV, greedy,
+no thinking, other agents sharing CPU and GPU, so timings carry contention noise):
+
+| Check | FP8 table (v2) | IQ4_NL table |
+|---|---|---|
+| Quick-corpus PPL, 4096 context (overall) | 5.3385 | 5.3416 (+0.06 %) |
+| zh / long en / ref en / code PPL | 6.2198 / 10.2090 / 6.7626 / 1.8748 | 6.2228 / 10.2067 / 6.7819 / 1.8733 |
+| Greedy 200 tokens, four chat prompts | reference | diverge at token 2, 7, 22, 53; texts coherent |
+| Greedy 200 tokens, two edit prompts (1360 and 2157 prompt tokens, MTP 2, `--lm-head-draft`) | reference | identical |
+| Startup (`engine ready`, warm file cache) | 16.1 to 16.8 s | 16.0 to 16.5 s |
+| Chat decode (45 to 80 token prompts) | 167.1 to 168.7 tok/s | 166.0 to 168.1 tok/s |
+| MTP 2 edit decode | 347.0 and 325.9 tok/s | 348.5 and 325.3 tok/s |
+| 29.6k tokens of unseen text, prefill (median of 3) | 8.08k tok/s | 8.10k tok/s |
+| Same prompts, MTP 2 decode (median of 3) | 230.1 tok/s (224.5 to 278.3) | 222.4 tok/s (216.7 to 224.2) |
+
+The speed rows show no difference outside the run-to-run spread. Rows are random, so each unseen row is still
+about one page fault whichever format holds it (a 4 KB page holds 32 FP8 or 56 IQ4_NL rows); the benefit is the size of the file
+the page cache must hold to avoid reading storage (11.5 GB instead of 20.5 GB), which was not measured
+cold here (the Windows standby list could not be dropped with 43 GB free RAM and a shared disk). Perplexity
+and the edit prompts show a small loss; free-form greedy chat takes a different but equally valid path.
 
 ## Verification so far
 

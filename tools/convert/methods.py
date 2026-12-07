@@ -28,6 +28,7 @@ from .quantization.fp8_row import quantize_bf16_rows
 from .quantization import fp8_tensor
 from .quantization.fp8_tensor import SharedScale, quantize_fp8_scaled
 from .quantization.groupwise import quantize_matrix
+from .quantization.iq4_nl import quantize_iq4_nl
 from .sources.logical import EncodedRows, LogicalSource
 
 UseKey = tuple[str, str]
@@ -255,6 +256,36 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce)
 
 
+def iq4_nl_blocks(request: PrepareRequest) -> PreparedMethod:
+    """Quantize floating-point rows to IQ4_NL: nonlinear 4-bit codes, one FP16 scale per 32 values."""
+    if request.target.format != "iq4_nl_g32_fp16" or len(request.target.shape) != 2:
+        raise ValueError("iq4_nl_blocks requires the IQ4_NL matrix format")
+    _preflight(request)
+    n, k = request.target.shape
+
+    def produce(output):
+        for begin in range(0, n, request.rows_per_chunk):
+            end = min(n, begin + request.rows_per_chunk)
+            values = request.values(begin * k, end * k).reshape(end - begin, k)
+            if not values.dtype.is_floating_point:
+                raise TypeError("iq4_nl_blocks source must provide floating-point values")
+            encoded = quantize_iq4_nl(values, device=request.device)
+            output.write_codes(begin, encoded.codes, encoded.scales)
+
+    return request.job(produce=produce)
+
+
+def bf16_one(request: PrepareRequest) -> PreparedMethod:
+    """The BF16 value 1.0 (the table multiplier of a table whose blocks carry their own scales)."""
+    if request.target.format != "bf16" or request.target.shape != (1,):
+        raise ValueError("bf16_one is one BF16 value")
+
+    def produce(output):
+        output.write_values(0, torch.ones(1, dtype=torch.bfloat16))
+
+    return request.job(produce=produce)
+
+
 def fp8_shared_scale_words(shared: SharedScale) -> Method:
     """Raw ``fp8_e4m3fn`` words of BF16/FP32 values divided by the group's shared BF16 scale.
 
@@ -359,5 +390,6 @@ METHODS: dict[str, Method] = {
     "cast_direct": cast_direct,
     "grouped_absmax": grouped_absmax,
     "fp8_row_maxabs": fp8_row_maxabs,
+    "iq4_nl_blocks": iq4_nl_blocks,
     "import_encoded": import_encoded,
 }

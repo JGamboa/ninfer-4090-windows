@@ -17,6 +17,7 @@ from typing import Sequence
 from .formats import (
     DirectFormat,
     Fp8RowFormat,
+    Iq4NlFormat,
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
@@ -91,6 +92,15 @@ class TernaryGeometry:
     payload_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class Iq4NlGeometry:
+    n: int
+    k: int
+    blocks_per_row: int
+    row_bytes: int
+    payload_bytes: int
+
+
 CONTIGUOUS_LE_V1 = Layout(
     "contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32", "fp8_e4m3fn"))
 )
@@ -115,6 +125,12 @@ TERNARY_ROW_K128_V1 = Layout(
     frozenset(("t5_g128_fp16",)),
 )
 
+IQ4_NL_ROW_V1 = Layout(
+    "iq4_nl_row_v1",
+    256,
+    frozenset(("iq4_nl_g32_fp16",)),
+)
+
 LAYOUTS = MappingProxyType(
     {
         layout.name: layout
@@ -124,6 +140,7 @@ LAYOUTS = MappingProxyType(
             BLOCK_SCALE_K16_M128X4_V1,
             ROW_SCALE_V1,
             TERNARY_ROW_K128_V1,
+            IQ4_NL_ROW_V1,
         )
     }
 )
@@ -299,6 +316,26 @@ def ternary_geometry(
     )
 
 
+def iq4_nl_geometry(format: str | Iq4NlFormat, shape: Sequence[int]) -> Iq4NlGeometry:
+    """Rows of consecutive 18-byte blocks; no plane split and no padding."""
+    spec = _format(format)
+    if not isinstance(spec, Iq4NlFormat):
+        raise ValueError("iq4_nl_row_v1 requires an IQ4_NL format")
+    n, k = _shape(shape, rank=2)
+    if k % spec.group_size:
+        raise ValueError(
+            f"iq4_nl_row_v1 requires K divisible by {spec.group_size}, got {k}"
+        )
+    row_bytes = spec.row_bytes(k)
+    return Iq4NlGeometry(
+        n=n,
+        k=k,
+        blocks_per_row=k // spec.group_size,
+        row_bytes=row_bytes,
+        payload_bytes=n * row_bytes,
+    )
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -333,4 +370,8 @@ def encoded_size(
         if not isinstance(numeric_spec, TernaryFormat):
             raise ValueError("ternary_row_k128_v1 requires a ternary format")
         return ternary_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is IQ4_NL_ROW_V1:
+        if not isinstance(numeric_spec, Iq4NlFormat):
+            raise ValueError("iq4_nl_row_v1 requires an IQ4_NL format")
+        return iq4_nl_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

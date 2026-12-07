@@ -146,6 +146,17 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_bytes_per_row = k / 16;
         out.code_bytes          = out.elements / 2;
         out.scale_offset        = aligned(out.code_bytes, 256);
+    } else if (layout == QuantLayout::Iq4NlRow) {
+        // Rows of k/32 consecutive 18-byte blocks (FP16 scale, 16 code bytes): one row is one
+        // contiguous byte range and the object has no planes and no padding.
+        if (format != QType::IQ4_NL_G32_FP16 || k % 32) {
+            throw std::invalid_argument("Iq4NlRow requires IQ4_NL_G32_FP16 and K%32=0");
+        }
+        out.group_size         = 32;
+        out.code_bytes_per_row = k / 32 * 18;
+        out.code_bytes         = mul(n, out.code_bytes_per_row);
+        out.bytes              = out.code_bytes;
+        return out;
     } else if (layout == QuantLayout::TernaryRowK128) {
         // Ternary code rows (code c means c - 1) of 13-byte scaled base-3 units of 64 columns
         // (T5_G128_FP16), then FP16 scales per 128 columns.
@@ -259,6 +270,9 @@ Weight native_weight(const WeightView& view, float input_divisor) {
     const auto& g     = region.parent->geometry;
     if (view.shape.size() != 2 || !region.parent->data) {
         throw std::invalid_argument("native Weight requires a resident logical matrix");
+    }
+    if (g.layout == QuantLayout::Iq4NlRow) {
+        throw std::invalid_argument("IQ4_NL rows are a host table format, not a Linear weight");
     }
     Weight out;
     out.payload          = region.parent->data;

@@ -550,6 +550,12 @@ This repository descends from a chain of ports; each added what the next one bui
   converter recipe for Qwen4-35B-A3B on the RTX 4090. Adapted so far: the `hyper_connection`, `ple` and `qsa` Ops, the `ple_rows` host hashing, the `qwen4` converter recipe and the model parameter names, and the structure of the MTP draft stem (hidden/embedding projections,
   one hyper-connection block on the draft cache, final stream mixer).
   Every file derived from it carries a provenance line at the top.
+- [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) — the IQ4_NL format of the
+  optional Qwen4 PLE table (`tools/convert/qwen4_ple_iq4_override.py`): the 16-level table
+  `kvalues_iq4nl` and the 18-byte `block_iq4_nl` layout from `ggml-common.h`, and the idea of its
+  scale search (`quantize_row_iq4_nl_impl`). No llama.cpp source was copied (the quantizer is
+  written for this tree); no checkout was available, so no commit is pinned. The byte layout was
+  checked against the `IQ4_NL` decoder of the `gguf` Python package 0.19.0 (bit-equal).
 - This repository — the native Windows build, Ternary Bonsai 2 27B (converter, ternary format and
   kernels, vision), n-gram speculation, the concurrent-lane and prefill work, and the Qwen3.8
   DFlash2 verification routes.
