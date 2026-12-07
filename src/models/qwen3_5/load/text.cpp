@@ -160,8 +160,13 @@ BlockWeights bind_block(Bindings& b, const TextConfig& config, const std::string
 
 TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& options) {
     TextWeights out;
+    // Qwen4 keeps the embedding in pinned host memory that the gather kernels read over PCIe: one
+    // row per token, so decode, prefill and the MTP draft cost the same as with a device copy (see
+    // docs/maintainer/qwen4-model.md, Context budget) and the GPU frees the whole table for context.
+    // Other models keep it on the device. The output head is a separate parameter and stays there.
     out.token_embedding =
-        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size});
+        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size}, {}, std::nullopt,
+                    config.ple ? artifact::Residency::Pinned : artifact::Residency::Device);
     std::vector<std::string> head_inputs{"text/final_hidden"};
     if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled()) {
         head_inputs.push_back(std::string(options.speculative_component()) + "/final_hidden");

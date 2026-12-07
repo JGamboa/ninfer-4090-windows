@@ -310,8 +310,8 @@ thinking off, 400 new tokens, mean of 3 warm runs (a fourth, discarded run warme
 round, and the chain already supplies the long accepted runs). The chain costs workspace for the
 16-wide verify: the runtime reservation grows by about 130-150 MiB at `--max-context` 40,960
 (1.04 against 0.91 GiB) and the largest `--max-context` that starts with device KV on the 24 GiB
-card falls from 106,752 to 96,768 tokens (`--prefill-chunk` 1024), so the chain does not fit at the
-106,496 context without `--kv-host`.
+card falls from 140,288 to 130,048 tokens (`--prefill-chunk` 1024; 106,496 to 96,256 before the
+embedding moved to host memory), so the chain does not fit at a 140,288 context without `--kv-host`.
 
 ## Frontend, tokenizer and chat template
 
@@ -363,7 +363,7 @@ command in [Weight conversion](../weight-conversion.md#qwen4-35b-a3b)):
 
 | Parameters | Format |
 |---|---|
-| `text/token_embedding` | Q8 |
+| `text/token_embedding` | Q8 (pinned host memory at run time) |
 | `text/output_head` | Q6 |
 | Routed experts gate/up | Q4 |
 | Routed experts down | Q5 (Q6 in layers 34, 38, 39) |
@@ -490,9 +490,11 @@ embedding Q6, q/k/v and fc1 Q4, projection and fc2 Q5, merger Q8). Load with `--
 ## Context budget
 
 RTX 4090 (24564 MiB), Qwen4-35B-A3B text+MTP artifact, `--kv-dtype fp8`. Weights are resident
-on the GPU except the PLE table (host-mapped). Sizes below are computed from the recipe formats
-(Q4 4.25, Q5 5.25, Q6 6.25, Q8 8.5 bits/weight) and agree with the loader's 20.8 GiB (20.3 GiB
-without the MTP layer and proposal head, which load only when selected).
+on the GPU except the PLE table (host-mapped from the file) and the token embedding (pinned host
+memory, see "Embedding in pinned host memory"). Sizes below are computed from the recipe formats
+(Q4 4.25, Q5 5.25, Q6 6.25, Q8 8.5 bits/weight) and agree with the loader's 20.1 GiB (19.5 GiB
+without the MTP layer and proposal head, which load only when selected; 515 MiB more with the
+embedding on the device).
 
 | Resident weights | MiB |
 |---|---:|
@@ -501,7 +503,7 @@ without the MTP layer and proposal head, which load only when selected).
 | GDN projections Q8 (30 layers) | 1020 |
 | Attention projections Q8 (10 layers) | 276 |
 | Shared experts Q8 | 128 |
-| Embedding Q8 / output head Q6 | 515 / 379 |
+| Output head Q6 (the Q8 embedding, 515 MiB, is host-resident) | 379 |
 | Hyper-connection mixers Q8 `down`/`up` + BF16 `inject` (all mixers, final and MTP included; conversion report) | 366 |
 | Router, GDN a/b, PLE projections, index q/k BF16 | 113 |
 | MTP layer / proposal head (only with `--spec mtp`) | 520 / 136 |
@@ -511,11 +513,14 @@ Routed experts are 85 % of the weights. Runtime reservation measured at `--max-c
 allowance 278 + ~20 other; free after weights 1.70 GiB. The only part that grows with context is
 KV: about 12.6 KiB/token (FP8, index plane included) plus 1.3 KiB/token for the MTP layer; the
 QSA pooled-key plane adds 64 B per layer and token (1352 B FP8 per layer, 13.2 KiB/token).
-Fixed overhead is therefore about 0.5 GiB and a 4090 leaves about 1.7 GiB after the MTP weights
-(2.2 GiB without them). Measured on the RTX 4090 (FP8 KV, MTP 2, `--lm-head-draft`,
+Fixed overhead is therefore about 0.5 GiB and a 4090 leaves about 2.4 GiB after the MTP weights
+(1.9 GiB with the embedding on the device, as measured by the engine at startup: 2,545,942,528 and
+2,004,877,312 bytes). Measured on the RTX 4090 (FP8 KV, MTP 2, `--lm-head-draft`,
 `--kv-capacity auto`, QSA pooled plane included; reservation fits 307 MiB + 15.5 KiB per token):
 the largest `--max-context` that starts with the current release artifact (text+vision+MTP, Q8
-hyper-connection mixers) is 106,496 tokens; 114,688 fails. History: with the earlier BF16-mixer
+hyper-connection mixers) is 140,288 tokens with the embedding in pinned host memory (141,312
+fails) and was 106,496 with it on the device (107,520 fails), +33,792 tokens (+32 %); a 135,668-token
+prompt then prefilled and decoded at that context. History: with the earlier BF16-mixer
 artifact the limits were 86,016 tokens (official) and 101,376 with `tools/convert/qwen4_ctx_override.py`
 (232 MiB less on the GPU; perplexity on the quick corpus 5.33814 vs 5.33853), and needle prompts of
 85K and 98K tokens were answered correctly; the override was not re-measured on the Q8-mixer
@@ -527,14 +532,58 @@ Supported ways to spend less, from the Op dispatch tables:
 - The routed MoE routes accept only gate-up/down Q4/Q5, Q4/Q6 and Q8/Q8, and the dense H=2048
   projections only Q8 and BF16: Q4 expert-down and lower dense formats need new kernels.
 - `tools/convert/qwen4_ctx_override.py` (`--override`): expert down Q5 everywhere (-96 MiB) and
-  Q6 embedding (-136 MiB), about +17K tokens. Not measured for quality or maximum context (the
-  shared tree crashed at startup during the measurement window).
+  Q6 embedding (-136 MiB, no GPU effect since the embedding is host-resident), so only the expert
+  part still saves device memory, about +6K tokens. Not measured for quality or maximum context.
 - Do not select `mtp`/`--proposal` (text-only artifact, or no `--spec mtp`): +0.66 GiB.
 - `--no-cuda-graph`: +278 MiB, at a decode-speed cost.
 - `--kv-capacity auto` keeps the 1 GiB headroom only for growth beyond the one `max_context`
   sequence; the minimum capacity needs no headroom (see `resolve_kv_capacity`).
+- Done: the Q8 embedding lives in pinned host memory (-515 MiB, +33,792 tokens; next section).
 - Not done: FP8 index plane or an index plane reduced to the pooled keys (QSA Ops and state
-  layout); moving the embedding off the GPU (the gather and MTP draft run on the device).
+  layout); moving the output head (Q6, 379 MiB; it is a GEMM over the whole vocabulary, not a
+  row gather, so a host copy would stream 379 MiB over PCIe every decode step).
+
+### Embedding in pinned host memory
+
+`text/token_embedding` (Q8 `[248320, 2048]`: 508 MiB of codes plus 32 MiB of FP16 group scales,
+515 MiB on the GPU before) is bound `Residency::Pinned`. At load the materializer reads the object
+once into a page-locked, device-mapped host buffer (`MappedHostBuffer`, `cudaHostAllocMapped`) and
+binds the `Weight` to its device alias; nothing is uploaded and nothing is mapped from the file.
+`ops::embedding` is unchanged: its Q8 kernels read one 2 KiB code row plus 64 scales per token, so
+the gather reads from host memory over PCIe wherever it already ran, inside CUDA Graphs
+(ordinary decode, MTP draft and verify) and in prefill. A host-side gather like the PLE rows
+could not serve these routes: the MTP draft embeds tokens that exist only on the device (argmax of
+the previous draft column), so an extra host round trip would sit inside every draft chain. The
+embedding is the only weight bound this way: `text/output_head` is a separate Q6 object that the
+final-logits GEMM and the `--lm-head-draft` proposal head (`proposal/head`) read on the device;
+vision, MTP and the DFlash drafts take the embedding Weight from the text model, so they all use the
+pinned table. Other models keep it on the device (`config.ple` selects the binding).
+
+Qualification: the gather decodes the same bytes, so a host-resident table must equal the
+device-resident one bit for bit. `ninfer_embedding_test` runs Q8 `[248320, 2048]` from a
+`MappedHostBuffer` at T = 1, 2, 6, 16 and 1024, eagerly and under CUDA Graph replay, requiring
+equality with the device-table result and the FP64 oracle; `ninfer_artifact_pinned_test` checks the
+materializer (file-boundary crossing read, no device copy, no double backing). Measurements (RTX 4090,
+PCIe 4.0 x16, Windows 11, CUDA 13.4, KV fp8, greedy, no thinking, `--max-context 16384`, other agents
+sharing CPU and, outside our runs, GPU; A and B run from the same binary, one discarded warm-up so both
+see a warm PLE page cache, same text for both, alternating order, median of 3 texts, 200 new tokens
+for decode):
+
+| Check | Embedding on device | Embedding pinned |
+|---|---:|---:|
+| Decode T=1, 80-token chat prompts | 189.1 tok/s | 189.4 tok/s (+0.2 %) |
+| MTP 2 + `--lm-head-draft`, same prompts | 246.6 tok/s | 249.4 tok/s (+1.1 %) |
+| Prefill, 10K word salad, chunk 1024 (3 texts; 8 more alternating runs on one text) | 9.17k tok/s (9.06k) | 9.27k tok/s (9.24k) |
+| Greedy text, 9 prompt pairs (decode, MTP, prefill) | reference | identical |
+| `gpu weights used` (MTP + `--lm-head-draft`) | 20.6 GiB | 20.1 GiB |
+| Peak working set of the process, 10K prompt with MTP 2 | 2.6 GiB | 3.1 GiB (+0.46 GiB) |
+
+Differences are inside run-to-run noise (the 3-run spread is about 3 tok/s decode and 0.4k prefill; one
+pinned prefill run read 7.66k, which did not reproduce in the 8 repeats), so the placement costs nothing
+measurable. With new text on every run (cold PLE page cache, no
+pairing) decode was 183.3 and 182.8 tok/s, and the MTP round rate equalled 134.7 and 134.8 rounds/s
+(tok/s depends on each text's acceptance). The cost is 515 MiB of pinned host memory, held for the
+life of the model; if it cannot be pinned the model fails to load.
 
 ### Prefill chunk size
 
@@ -552,26 +601,34 @@ at 10K to 98K:
 | 3072 | 10.6k (+19 %) | 10.5k (+18 %) | 9.6k (+16 %) | 9.3k (+25 %) | 9.5k (+29 %) | 8.4k (+29 %) |
 | 4096 | 10.9k (+23 %) | 10.6k (+19 %) | 9.6k (+16 %) | 9.4k (+27 %) | 9.7k (+31 %) | 8.6k (+32 %) |
 
-Largest `--max-context` that starts with `--spec mtp --draft-tokens 2 --lm-head-draft` (device KV
-with `--kv-capacity auto`; `--kv-host`; the second figure of each pair adds `--ngram chain
---ngram-max 15`):
+Largest `--max-context` (multiples of 1024) that starts with `--spec mtp --draft-tokens 2
+--lm-head-draft`, with the embedding in pinned host memory (device KV with `--kv-capacity auto`;
+`--kv-host`; the second figure adds `--ngram chain --ngram-max 15`; same binary and bisection for
+every figure; `--kv-host` with the chain was not re-measured):
 
 | Chunk | Device KV | `--kv-host` |
 |---|---|---|
-| 1024 | 106,752 / 96,768 | 331,776 / 294,912 |
-| 2048 | 93,440 / 84,224 | 241,664 / 212,992 |
-| 3072 | 81,920 / 72,960 | 184,320 / 155,648 |
-| 4096 | 71,680 / 63,232 | 139,264 / 118,784 |
+| 1024 | 140,288 / 130,048 | 448,000 |
+| 2048 | 124,928 / 108,544 | 333,824 |
+| 4096 | 99,328 / 89,088 | 200,704 |
+
+Before the embedding moved to the host (same method) the device figures were 106,496 / 96,256 at 1024,
+93,184 at 2048 and 71,680 at 4096, and `--kv-host` at 1024 started up to 333,824. Earlier measurements
+at 256-token granularity gave 106,752 / 96,768, 93,440 / 84,224, 81,920 / 72,960 (3072) and
+71,680 / 63,232 for device KV (without / with the chain), and 331,776 / 294,912, 241,664 / 212,992,
+184,320 / 155,648 and 139,264 / 118,784 for `--kv-host`; the 3072 row and the chain figures of
+`--kv-host` were not repeated. At `--kv-host` and chunk 1024, 448,512 started in one run and failed in
+another (free memory after startup is within a few MiB of the limit), so 448,000 is the safe figure.
 
 Greedy text over the first 64 tokens equals chunk 1024 on the two code-edit prompts at every
 chunk and mode. On the free-form 10K prompt it diverges from about the 11th token at every chunk
 larger than 1024 (a synonym; the chunked GDN state passing and the verify of near-tied tokens sum in a
 different order), so a larger chunk is numerically equivalent, not bit-identical. A 98K-token
 needle prompt with `--kv-host` answers correctly at 1024 and 4096 and prefills at 5.5k and 7.6k tok/s.
-The default stays 1024: it is the only value that starts at the 106,496-token device context, and
+The default stays 1024: it starts the largest device context (140,288 tokens), and
 the choice between prefill speed and context is the user's, not the model's. With device KV use
-`--prefill-chunk 2048` when the context is 93K or less; with `--kv-host` use 4096 up to 139K tokens
-(2048 up to 241K).
+`--prefill-chunk 2048` when the context is 124K or less; with `--kv-host` use 4096 up to 200K tokens
+(2048 up to 333K).
 
 ### Int8-activation prefill (A8)
 
@@ -649,8 +706,8 @@ collapsed to 1.44k tok/s at 65K and 0.78k at 98K (device 8.3k and 7.7k). Staging
 difference in `gpu sequence used` between 131072 and 4096 slots at `--max-context 524288`: 504 MiB) and
 is clamped to the number of 4-token blocks the context can hold, so contexts up to 524,288 tokens pay
 about `max-context / 1024` MiB and a short `--max-context` almost nothing. Without `--kv-host` the
-staging default is not read: `--max-context 106,496` starts and 114,688 fails exactly as before, and with
-`--kv-host` at 106,496 the device has 968 MiB free after startup. The result is bit-identical
+staging default is not read: `--max-context 106,496` started and 114,688 failed exactly as before (measured when the
+embedding was still on the device), and with `--kv-host` at 106,496 the device had 968 MiB free after startup. The result is bit-identical
 to the paged GPU path (`ninfer_qsa_hot_test`: cold, warm and mixed caches, cache smaller than the
 working set, rewrite plus invalidation, block and page edges).
 

@@ -1,7 +1,7 @@
 @echo off
 :: Qwen4-35B-A3B on one RTX 4090: ninfer-serve with the KV cache in host RAM (--kv-host).
 :: 200000-token context (needs about 2.4 GiB of host RAM for KV on top of the ~21 GiB PLE table),
-:: MTP 2 + n-gram chain, prefill chunk 2048 (largest context that starts at chunk 2048 with the chain: 212992).
+:: MTP 2 + n-gram chain, prefill chunk 2048 (at least 212992 starts at chunk 2048 with the chain; 333824 without it).
 :: OpenAI and Anthropic APIs on http://localhost:8080/v1. Guide: docs\qwen4.md
 if "%MODEL%"=="" set MODEL=E:\LLM\qwen4_35b_a3b.ninfer
 set ROOT=%~dp0..

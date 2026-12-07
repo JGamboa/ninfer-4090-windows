@@ -42,8 +42,8 @@ Memory needs:
 
 | Resource | Amount |
 |---|---|
-| GPU | about 20.6 GiB of weights with MTP (24 GB card) |
-| Host RAM | about 21 GiB free for the per-layer n-gram embedding table, mapped read-only from the file |
+| GPU | about 20.1 GiB of weights with MTP (24 GB card) |
+| Host RAM | about 21.5 GiB free: the per-layer n-gram embedding table (mapped read-only from the file) plus 0.5 GiB of pinned memory for the token embedding |
 | Host RAM with `--kv-host` | plus about 12.6 KiB per context token (12 GiB at 1M tokens) |
 
 The n-gram table is read from the file mapping as text is processed. The first pass over new text
@@ -74,16 +74,16 @@ Image input: add `--vision` and pass `--messages chat.json` (see [CLI](cli.md)).
 | Plain decode | `--kv-dtype fp8` |
 | Chat | `--spec mtp --draft-tokens 2 --lm-head-draft` |
 | Code edits and long documents | the chat flags plus `--ngram chain --ngram-max 15` |
-| Context above ~106K tokens | `--kv-host` (see below) |
-| Faster prefill | `--prefill-chunk 2048` (device KV, up to 93K context) or `4096` (with `--kv-host`) |
+| Context above ~140K tokens | `--kv-host` (see below) |
+| Faster prefill | `--prefill-chunk 2048` (device KV, up to 124K context) or `4096` (with `--kv-host`) |
 
 `--draft-tokens 3` is slower than 2, with or without the n-gram chain. `--ngram chain` leaves chat
 unchanged and costs about 150 MiB of runtime memory, so with device KV the largest context that
-starts drops from 106,752 to 96,768 tokens.
+starts drops from 140,288 to 130,048 tokens.
 
 ### KV in host RAM (`--kv-host`)
 
-Without it, the KV cache lives on the GPU and the largest `--max-context` that starts is **106,496
+Without it, the KV cache lives on the GPU and the largest `--max-context` that starts is **140,288
 tokens** (MTP 2, `--kv-capacity auto`). `--kv-host` keeps the K/V and raw index-key planes of the
 ten query-sparse attention layers in pinned host memory that the kernels read over PCIe. Pooled
 keys, GDN state and weights stay on the GPU. Results are bit-identical to the device path.
@@ -99,9 +99,9 @@ The limit becomes device memory (pooled keys, staging, workspace), not RAM. Larg
 
 | `--prefill-chunk` | Device KV | `--kv-host` |
 |---:|---:|---:|
-| 1024 (default) | 106,752 | 331,776 |
-| 2048 | 93,440 | 241,664 |
-| 4096 | 71,680 | 139,264 |
+| 1024 (default) | 140,288 | 448,000 |
+| 2048 | 124,928 | 333,824 |
+| 4096 | 99,328 | 200,704 |
 
 Needle prompts were answered correctly up to 989,639 tokens (253K to 709K at 118 to 80 tok/s decode;
 the million-token prefill took 83 minutes, so that is a demonstration, not a workflow).

@@ -1,5 +1,5 @@
 // Derived from sybrix/qwen3.8-flash-next-ninfer@a2fd69b (Apache-2.0): src/artifact/binder.h.
-// Changes: Residency::Mapped and its demand flag; has_object is kept from this tree.
+// Changes: Residency::Mapped and Residency::Pinned and their demand flags; has_object is kept from this tree.
 #pragma once
 
 #include "artifact/materializer.h"
@@ -13,7 +13,9 @@
 namespace ninfer::artifact {
 
 // Mapped objects stay in the container file and are read through a shared read-only mapping.
-enum class Residency { Device, Host, Values, Mapped };
+// Pinned objects are read once into page-locked, device-mapped host memory that kernels address
+// directly over PCIe (zero-copy): the device never holds a copy.
+enum class Residency { Device, Host, Values, Mapped, Pinned };
 
 struct ParameterReference {
     std::string name;
@@ -60,6 +62,7 @@ private:
         bool device             = false;
         bool host               = false;
         bool mapped             = false;
+        bool pinned             = false;
         std::uint64_t alignment = 256;
         std::vector<std::byte> host_data;
     };
