@@ -536,8 +536,10 @@ Supported ways to spend less, from the Op dispatch tables:
   layer except the three the official recipe keeps at Q6 (34, 38, 39), about -1.16 GiB of device
   memory (37 layers x 32 MiB = 1184 MiB; the estimate is computed from the formats, not measured);
   `qwen4_expertdq4_all_override.py` also takes layers 34/38/39 to Q4 (-1376 MiB, 1.34 GiB,
-  in total). Quality and maximum context of the converted artifacts are not yet measured (they need
-  the BF16 checkpoint to convert).
+  in total). Op microbenchmark (`ninfer_sparse_moe_bench`, RTX 4090, graph replay, cold, trace-like):
+  Q4+Q4 is 2-5 % faster than Q4+Q5 (T=1 46.1 vs 48.1 us; T=47..1024 A16 about -4 %; A8 -3 to -4 %).
+  Quality and maximum context of the converted artifacts are not yet measured (they need the BF16
+  checkpoint to convert).
 - `tools/convert/qwen4_ctx_override.py` (`--override`): expert down Q5 everywhere (-96 MiB) and
   Q6 embedding (-136 MiB, no GPU effect since the embedding is host-resident), so only the expert
   part still saves device memory, about +6K tokens. Not measured for quality or maximum context.
