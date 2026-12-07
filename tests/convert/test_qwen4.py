@@ -509,3 +509,44 @@ def test_conversion_without_the_ple_quantizer_does_not_store_unscaled_words(tmp_
         recipe = Recipe(model)
         with pytest.raises(ValueError, match="quantize_ple_tables"):
             convert(model, recipe, tmp_path / "x.ninfer", device="cpu")
+
+
+def test_a8_override_grants_the_permission_without_changing_a_format(tmp_path):
+    from pathlib import Path
+
+    source = fx.write_checkpoint(tmp_path / "ckpt")
+    override = Path(official_recipes.__file__).with_name("qwen4_a8_override.py")
+    out = tmp_path / "a8.ninfer"
+    convert_main(
+        [
+            "--model", str(source),
+            "--recipe", "qwen4_35b_a3b",
+            "--override", str(override),
+            "--components", "text",
+            "--out", str(out),
+            "--device", "cpu",
+            "--rows-per-chunk", "3",
+        ]
+    )
+    with Artifact(out) as artifact:
+        policies = {use["parameter"]: use.get("activation_policy") for use in artifact.directory.uses}
+    granted = {
+        "text/layers/1/attention/query",
+        "text/layers/1/attention/output",
+        "text/layers/0/gdn/query",
+        "text/layers/0/gdn/z",
+        "text/layers/0/gdn/output",
+        "text/layers/1/moe/experts/2/gate",
+        "text/layers/1/moe/experts/2/up",
+        "text/layers/1/moe/experts/2/down",
+    }
+    for name in granted:
+        assert policies[name] == "AllowA8", name
+    # The shared expert, hyper-connection mixers, routers and PLE stay A16.
+    for name in (
+        "text/layers/0/moe/shared/down",
+        "text/layers/0/mixer_residual/down",
+        "text/layers/0/moe/router",
+        "text/layers/0/gdn/a_projection",
+    ):
+        assert policies[name] != "AllowA8", name
