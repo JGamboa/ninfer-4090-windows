@@ -898,7 +898,7 @@ it is not a mode of Attention input projection. End-to-end target measurement us
 ## 35B sparse-MoE dFlash benchmark
 
 `ninfer_sparse_moe_bench` measures the complete routed-plus-shared post-mixer Op for the 35B Text
-Q4+Q5/Q6 profiles and the MTP Q8+Q8 profile. It is a long-lived public Op benchmark: fixture setup
+Q4+Q4/Q5/Q6 profiles and the MTP Q8+Q8 profile. It is a long-lived public Op benchmark: fixture setup
 uses `sparse_moe_workspace_capacity_bytes()`, and every eager or captured measurement calls only
 `ninfer::ops::sparse_moe()`. Production dispatch exclusively owns decode, Small-T, prefill,
 workspace views, launch decomposition, and schedule selection.

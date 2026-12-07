@@ -4,9 +4,8 @@ Applied after the official `qwen4_35b_a3b` recipe (`--recipe qwen4_35b_a3b --ove
 tools/convert/qwen4_ctx_override.py`); it only re-assigns, so every other tensor keeps the official
 format. Every choice below is a (format, shape) pair that the Op dispatch already supports:
 
-* routed expert `down` Q5 in every layer. The sparse-MoE routes accept only the Q4/Q5, Q4/Q6 and
-  Q8/Q8 gate-up/down profiles, so Q4 down (or Q3) would need new kernels; the official Q6 in layers
-  34, 38 and 39 becomes Q5 (-96 MiB).
+* routed expert `down` Q5 in every layer; the official Q6 in layers 34, 38 and 39 becomes Q5
+  (-96 MiB). `tools/convert/qwen4_expertdq4_override.py` goes further with Q4 expert down.
 * token embedding Q6 (`embed_gather` decodes Q6 rows; -136 MiB). The output head is already Q6.
 
 The dense H=2048 projections only have Q8 and BF16 routes, the hyper-connection mixers, routers

@@ -481,7 +481,7 @@ criterion).
 the int8 weight codes taken as stored and one FP32 fused multiply-add per group in K order. The
 oracle is `a8_g32_dequantized` in `tests/ops/a8_g64_reference.h`.
 
-**Routed MoE banks** (`sparse_moe`, Q4 gate/up with Q5/Q6 down). `SparseMoeWeights` carries one
+**Routed MoE banks** (`sparse_moe`, Q4 gate/up with Q4/Q5/Q6 down). `SparseMoeWeights` carries one
 permission per routed bank. With `AllowA8` the layer input is quantized per token and 64-column
 group for the gate/up, and the BF16 SwiGLU output (the quantizer's input, so a semantic rounding
 boundary) is quantized the same way for the down. The router and the shared expert keep the BF16

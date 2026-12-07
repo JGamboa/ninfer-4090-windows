@@ -43,6 +43,7 @@ constexpr std::int32_t kRouterRows         = kExperts + 1;
 constexpr std::uint64_t kDefaultFlushBytes = 256ULL << 20;
 
 enum class CodecProfile : std::uint8_t {
+    Q4Q4,
     Q4Q5,
     Q4Q6,
     Q8Q8,
@@ -118,6 +119,8 @@ struct Result {
 
 const char* codec_name(CodecProfile profile) {
     switch (profile) {
+    case CodecProfile::Q4Q4:
+        return "q4-q4";
     case CodecProfile::Q4Q5:
         return "q4-q5";
     case CodecProfile::Q4Q6:
@@ -134,6 +137,8 @@ QType gate_codec(CodecProfile profile) {
 
 QType down_codec(CodecProfile profile) {
     switch (profile) {
+    case CodecProfile::Q4Q4:
+        return QType::Q4_G64_FP16;
     case CodecProfile::Q4Q5:
         return QType::Q5_G64_FP16;
     case CodecProfile::Q4Q6:
@@ -287,7 +292,7 @@ void usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage: %s [options]\n\n"
                  "Public workload:\n"
-                 "  --codec q4-q5|q4-q6|q8-q8|all  Routed weight profile (default q4-q5).\n"
+                 "  --codec q4-q4|q4-q5|q4-q6|q8-q8|all  Routed weight profile (default q4-q5).\n"
                  "  --policy a16|a8                  Routed activation permission (default a16).\n"
                  "  --tokens T                       Exact token extent (default 1).\n"
                  "  --sweep START:END[:STEP]         Public token-extent sweep.\n"
@@ -364,9 +369,9 @@ Options parse_options(int argc, char** argv) {
     if (have_tokens && have_sweep) {
         throw std::invalid_argument("--tokens and --sweep are mutually exclusive");
     }
-    if (options.codec != "q4-q5" && options.codec != "q4-q6" && options.codec != "q8-q8" &&
-        options.codec != "all") {
-        throw std::invalid_argument("--codec must be q4-q5, q4-q6, q8-q8, or all");
+    if (options.codec != "q4-q4" && options.codec != "q4-q5" && options.codec != "q4-q6" &&
+        options.codec != "q8-q8" && options.codec != "all") {
+        throw std::invalid_argument("--codec must be q4-q4, q4-q5, q4-q6, q8-q8, or all");
     }
     if (options.repeat <= 0) { throw std::invalid_argument("--repeat must be positive"); }
     if (options.flush_bytes > std::numeric_limits<std::size_t>::max()) {
@@ -376,7 +381,10 @@ Options parse_options(int argc, char** argv) {
 }
 
 std::vector<CodecProfile> selected_profiles(const std::string& codec) {
-    if (codec == "all") { return {CodecProfile::Q4Q5, CodecProfile::Q4Q6, CodecProfile::Q8Q8}; }
+    if (codec == "all") {
+        return {CodecProfile::Q4Q4, CodecProfile::Q4Q5, CodecProfile::Q4Q6, CodecProfile::Q8Q8};
+    }
+    if (codec == "q4-q4") return {CodecProfile::Q4Q4};
     if (codec == "q4-q5") return {CodecProfile::Q4Q5};
     if (codec == "q4-q6") return {CodecProfile::Q4Q6};
     return {CodecProfile::Q8Q8};

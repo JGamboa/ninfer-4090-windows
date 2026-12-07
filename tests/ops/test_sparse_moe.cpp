@@ -526,8 +526,11 @@ public:
                       input.begin() + static_cast<std::size_t>(token) * kHidden);
             std::copy(residuals_[pattern].begin(), residuals_[pattern].end(),
                       residual.begin() + static_cast<std::size_t>(token) * kHidden);
-            // Slices narrower than kSparseMoeA8MinTokens keep the A16 routes.
-            const auto& source = profile_.a8 && tokens >= 129 ? a8_references_ : references_;
+            // The Op splits a call into 4096-token slices; a slice narrower than
+            // kSparseMoeA8MinTokens (a short tail included) keeps the A16 routes.
+            const std::int32_t slice_width = std::min<std::int32_t>(
+                4096, tokens - (token / 4096) * 4096);
+            const auto& source = profile_.a8 && slice_width >= 129 ? a8_references_ : references_;
             std::copy(source[pattern].begin(), source[pattern].end(),
                       reference.begin() + static_cast<std::size_t>(token) * kHidden);
         }
@@ -679,12 +682,19 @@ int main() {
     constexpr std::array<std::int32_t, 5> kQ8Q8Tokens{{1, 2, 19, 20, 768}};
     constexpr std::array<std::int32_t, 6> kA8Tokens{{1, 47, 129, 300, 768, 4096}};
     constexpr std::array<std::int32_t, 4> kA8Q6Tokens{{47, 129, 300, 768}};
-    const std::array<CodecProfile, 5> profiles{{
+    // Q4 down: decode, the small-T edges (the D4 row-split crossovers at 2/17/18), the adaptive
+    // window (47..51) and its first token beyond, the A8 threshold, wide prefill and a slice split.
+    constexpr std::array<std::int32_t, 12> kQ4Q4Tokens{
+        {1, 2, 3, 17, 18, 46, 47, 51, 52, 768, 1024, 4097}};
+    constexpr std::array<std::int32_t, 7> kA8Q4Tokens{{1, 47, 129, 300, 768, 4097, 4300}};
+    const std::array<CodecProfile, 7> profiles{{
         {"sparse_moe q4+q5 a16", QType::Q4_G64_FP16, QType::Q5_G64_FP16, kQ4Q5Tokens, true},
         {"sparse_moe q4+q6 a16", QType::Q4_G64_FP16, QType::Q6_G64_FP16, kQ4Q6Tokens, false},
         {"sparse_moe q8+q8 a16", QType::Q8_G32_FP16, QType::Q8_G32_FP16, kQ8Q8Tokens, false},
         {"sparse_moe q4+q5 a8", QType::Q4_G64_FP16, QType::Q5_G64_FP16, kA8Tokens, true, true},
         {"sparse_moe q4+q6 a8", QType::Q4_G64_FP16, QType::Q6_G64_FP16, kA8Q6Tokens, false, true},
+        {"sparse_moe q4+q4 a16", QType::Q4_G64_FP16, QType::Q4_G64_FP16, kQ4Q4Tokens, true},
+        {"sparse_moe q4+q4 a8", QType::Q4_G64_FP16, QType::Q4_G64_FP16, kA8Q4Tokens, true, true},
     }};
 
     int failures = 0;

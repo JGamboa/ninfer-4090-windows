@@ -602,3 +602,64 @@ def test_a8_override_grants_the_permission_without_changing_a_format(tmp_path):
         "text/layers/0/gdn/a_projection",
     ):
         assert policies[name] != "AllowA8", name
+
+
+def _expert_down_formats(tmp_path, override_name, protected=None):
+    from pathlib import Path
+
+    source = fx.write_checkpoint(tmp_path / "ckpt")
+    override = Path(official_recipes.__file__).with_name(override_name)
+    if protected is not None:
+        # An override that protects the given layers through the shared assignment helper.
+        override = tmp_path / "protect_override.py"
+        override.write_text(
+            "from tools.convert.qwen4_expertdq4_override import assign_q4_down\n"
+            "def configure(model, recipe, sources):\n"
+            f"    assign_q4_down(model, recipe, frozenset({set(protected)!r}))\n"
+        )
+    out = tmp_path / "dq4.ninfer"
+    convert_main(
+        [
+            "--model", str(source),
+            "--recipe", "qwen4_35b_a3b",
+            "--override", str(override),
+            "--components", "text,mtp",
+            "--out", str(out),
+            "--device", "cpu",
+            "--rows-per-chunk", "3",
+        ]
+    )
+    with Artifact(out) as artifact:
+
+        def fmt(name):
+            return {artifact.object(object_id).format for object_id, *_ in _parent(artifact, name)}
+
+        formats = {layer: fmt(f"text/layers/{layer}/moe/experts/2/down") for layer in (0, 1)}
+        formats["mtp"] = fmt("mtp/layers/0/moe/experts/2/down")
+        formats["gate"] = fmt("text/layers/1/moe/experts/2/gate")
+        formats["shared"] = fmt("text/layers/1/moe/shared/down")
+        return formats
+
+
+def test_expert_down_q4_default_override_takes_the_unprotected_layers_to_q4(tmp_path):
+    # The fixture has no layer 34, 38 or 39, so every text layer takes Q4; the MTP layer is untouched.
+    formats = _expert_down_formats(tmp_path, "qwen4_expertdq4_override.py")
+    assert formats[0] == formats[1] == {"q4_g64_fp16"}
+    assert formats["mtp"] == {"q5_g64_fp16"}
+
+
+def test_expert_down_q4_override_assigns_q4_except_protected_layers(tmp_path):
+    formats = _expert_down_formats(tmp_path, "qwen4_expertdq4_override.py", protected={1})
+    assert formats[0] == {"q4_g64_fp16"}
+    # A protected layer keeps the official format (Q5 here; the official Q6 layers are 34/38/39).
+    assert formats[1] == {"q5_g64_fp16"}
+    assert formats["mtp"] == {"q5_g64_fp16"}
+    assert formats["gate"] == {"q4_g64_fp16"}
+    assert formats["shared"] == {"q8_g32_fp16"}
+
+
+def test_expert_down_q4_all_override_takes_every_text_layer_to_q4(tmp_path):
+    formats = _expert_down_formats(tmp_path, "qwen4_expertdq4_all_override.py")
+    assert formats[0] == formats[1] == {"q4_g64_fp16"}
+    assert formats["mtp"] == {"q5_g64_fp16"}
+    assert formats["shared"] == {"q8_g32_fp16"}

@@ -113,7 +113,7 @@ differently because the acceptance pattern changes the verification order.
 Qwen4-35B-A3B has no A8 recipe; `tools/convert/qwen4_a8_override.py` is an `--override` after
 `--recipe qwen4_35b_a3b` that grants `AllowA8` to the text layers' Q8 attention Q/K/gate/V/output and
 GDN Q/K/V/Z/output projections (per token and 32-column group, [Op development](maintainer/op-development.md)
-section 6.5) and to the routed experts' Q4 gate/up and Q5/Q6 down banks (per token and 64-column
+section 6.5) and to the routed experts' Q4 gate/up and Q4/Q5/Q6 down banks (per token and 64-column
 group, section 6.4). Stored words do not change. The MoE shared expert and the hyper-connection
 mixers stay A16, and the Ops quantize only from 129 columns, so decode and speculative
 verification are unchanged. Add `--source reference=PATH` with an existing `qwen4_35b_a3b` artifact

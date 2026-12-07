@@ -107,6 +107,18 @@ __global__ void sparse_moe_d2_warp_kernel(const float* __restrict__ scores, int*
 struct Q4Codec {
     static constexpr int kGroupK         = 64;
     static constexpr bool kD3PackedWord8 = true;
+    static constexpr bool kPackedWord8   = true;
+
+    // The Q4 down bank: the same eight-value lane ownership as Q5/Q6, with no high plane.
+    __device__ static __forceinline__ void
+    load_eight(const std::uint8_t* codes, const std::uint8_t* /*high*/, const std::uint8_t* scales,
+               std::int64_t group_index, int lane_in_group, float (&weights)[8]) {
+        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
+            codes + group_index * Q4RowSplitStorage::kCodeBytesPerGroup + lane_in_group * 4);
+        const auto scale_bits = *reinterpret_cast<const std::uint16_t*>(
+            scales + group_index * Q4RowSplitStorage::kScaleBytesPerGroup);
+        Q4SimtDecodeAtom::decode_eight(packed, scale_bits, weights);
+    }
 };
 
 struct Q5Codec {
@@ -576,6 +588,10 @@ void launch_d4_dependent(const SparseMoeWeights& weights, Tensor& destination,
                          const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream,
                          const void* prefetch_data, std::size_t prefetch_bytes) {
     switch (weights.routed_down.qtype) {
+    case QType::Q4_G64_FP16:
+        launch_d4_dependent_codec<Q4Codec>(weights, destination, workspace, stream, prefetch_data,
+                                           prefetch_bytes);
+        return;
     case QType::Q5_G64_FP16:
         launch_d4_dependent_codec<Q5Codec>(weights, destination, workspace, stream, prefetch_data,
                                            prefetch_bytes);
@@ -716,6 +732,17 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor
                                          std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                                          cudaStream_t stream, const int* adaptive_route_jobs) {
     switch (weights.routed_down.qtype) {
+    case QType::Q4_G64_FP16:
+        if (adaptive_route_jobs == nullptr) {
+            launch_d4_small_t_codec<Q4Codec, false>(weights, destination, token_ids, token_alpha,
+                                                    shared_scale, token_activations, tokens,
+                                                    schedule, stream, nullptr);
+        } else {
+            launch_d4_small_t_codec<Q4Codec, true>(weights, destination, token_ids, token_alpha,
+                                                   shared_scale, token_activations, tokens,
+                                                   schedule, stream, adaptive_route_jobs);
+        }
+        return;
     case QType::Q5_G64_FP16:
         if (adaptive_route_jobs == nullptr) {
             launch_d4_small_t_codec<Q5Codec, false>(weights, destination, token_ids, token_alpha,

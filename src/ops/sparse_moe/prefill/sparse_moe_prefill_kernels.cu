@@ -735,6 +735,28 @@ __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_
     }
 }
 
+struct Q4DownMma {
+    static constexpr int kCodeBytes    = Q4RowSplitStorage::kCodeBytesPerGroup;
+    static constexpr int kHighBytes    = 0;
+    static constexpr int kHighPerChunk = 0;
+
+    // Four packed bytes -> four bf16 pairs of (nibble ^ 8) - 8 times the group scale, in weight
+    // order; the Q5/Q6 down routes decode the same way. There is no high plane.
+    __device__ static __forceinline__ void decode_eight(unsigned word,
+                                                        const std::uint8_t* /*high_chunk*/,
+                                                        float scale, unsigned (&out)[4]) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned byte        = (word >> (8 * i)) & 0xffu;
+            const int q0               = (static_cast<int>(byte & 0x0fu) ^ 0x08) - 0x08;
+            const int q1               = (static_cast<int>(byte >> 4) ^ 0x08) - 0x08;
+            const __nv_bfloat162 value = __floats2bfloat162_rn(static_cast<float>(q0) * scale,
+                                                               static_cast<float>(q1) * scale);
+            out[i]                     = *reinterpret_cast<const unsigned*>(&value);
+        }
+    }
+};
+
 struct Q5DownMma {
     static constexpr int kCodeBytes    = Q5RowSplitStorage::kCodeBytesPerGroup;
     static constexpr int kHighBytes    = Q5RowSplitStorage::kHighBytesPerGroup;
@@ -769,7 +791,8 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
     __shared__ __align__(16) __nv_bfloat16 As[kExpertBM * kExpertBK];
     __shared__ __align__(16) __nv_bfloat16 Bs[kExpertStages][ExpertBN * kExpertBK];
     __shared__ __align__(16) std::uint8_t Cr[kExpertStages][kExpertBM * 32];
-    __shared__ __align__(16) std::uint8_t Hr[kExpertStages][kExpertBM * Codec::kHighBytes];
+    // A Q4 bank has no high plane; the array keeps one byte per row only to stay well formed.
+    __shared__ __align__(16) std::uint8_t Hr[kExpertStages][kExpertBM * (Codec::kHighBytes > 0 ? Codec::kHighBytes : 1)];
     __shared__ __align__(16) std::uint8_t Sr[kExpertBM * GroupsPerRow * 2];
 
     const int tid  = static_cast<int>(threadIdx.x);
@@ -831,7 +854,9 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
             for (int row = tid; row < kExpertBM; row += ExpertThreads) {
                 const int global_row  = expert * kHidden + row0 + row;
                 const std::int64_t gi = static_cast<std::int64_t>(global_row) * GroupsPerRow + kt;
-                if constexpr (Codec::kHighBytes == 8) {
+                if constexpr (Codec::kHighBytes == 0) {
+                    // No high plane.
+                } else if constexpr (Codec::kHighBytes == 8) {
                     cp_async<8>(&Hr[stage][row * Codec::kHighBytes], &high[gi * Codec::kHighBytes]);
                 } else {
                     cp_async<16, Cache::cg>(&Hr[stage][row * Codec::kHighBytes],
@@ -1378,7 +1403,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
     }
 }
 
-// Routed Q5/Q6 down. `qa` [8 T, 512] int8 with `a_scale` [8, 8 T] (assignments in packed order);
+// Routed Q4/Q5/Q6 down. `qa` [8 T, 512] int8 with `a_scale` [8, 8 T] (assignments in packed order);
 // the tile is 64 hidden rows of one expert.
 template <int Bits, int ExpertWarps, int ExpertBN>
 __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_down_a8_kernel(
@@ -1391,12 +1416,12 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
     static_assert(ExpertBN == ExpertWarps * 8);
     constexpr int ExpertThreads = ExpertWarps * 32;
     constexpr int GroupsPerRow  = kIntermediate / 64;
-    constexpr int HighBytes     = Bits == 5 ? 8 : 16;
+    constexpr int HighBytes     = Bits == 4 ? 0 : (Bits == 5 ? 8 : 16);
     constexpr int HighPerChunk  = HighBytes / 8;
     __shared__ __align__(16) std::uint8_t As[kExpertBM * 64];
     __shared__ __align__(16) std::uint8_t Bs[kA8Stages][ExpertBN * 64];
     __shared__ __align__(16) std::uint8_t Cr[kA8Stages][kExpertBM * 32];
-    __shared__ __align__(16) std::uint8_t Hr[kA8Stages][kExpertBM * HighBytes];
+    __shared__ __align__(16) std::uint8_t Hr[kA8Stages][kExpertBM * (HighBytes > 0 ? HighBytes : 1)];
     __shared__ __align__(16) std::uint8_t Sr[kExpertBM * GroupsPerRow * 2];
     __shared__ __align__(16) float Xs[kA8Stages][ExpertBN];
 
@@ -1455,7 +1480,9 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_qx_dow
             for (int row = tid; row < kExpertBM; row += ExpertThreads) {
                 const int global_row  = expert * kHidden + row0 + row;
                 const std::int64_t gi = static_cast<std::int64_t>(global_row) * GroupsPerRow + kt;
-                if constexpr (HighBytes == 8) {
+                if constexpr (HighBytes == 0) {
+                    // Q4 has no high plane.
+                } else if constexpr (HighBytes == 8) {
                     cp_async<8>(&Hr[stage][row * HighBytes], &high[gi * HighBytes]);
                 } else {
                     cp_async<16, Cache::cg>(&Hr[stage][row * HighBytes], &high[gi * HighBytes]);
@@ -1622,7 +1649,8 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         const int route_tiles =
             (tokens + kSparseMoeRouteTileTokens - 1) / kSparseMoeRouteTileTokens;
         const int assignments   = tokens * kTopK;
-        const int adaptive_last = weights.routed_down.qtype == QType::Q5_G64_FP16   ? 51
+        const int adaptive_last = weights.routed_down.qtype == QType::Q4_G64_FP16   ? 51
+                                  : weights.routed_down.qtype == QType::Q5_G64_FP16 ? 51
                                   : weights.routed_down.qtype == QType::Q6_G64_FP16 ? 52
                                                                                     : 0;
         const bool adaptive     = tokens >= 47 && tokens <= adaptive_last;
@@ -1666,7 +1694,7 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             sparse_moe_decode_launch_d4_small_t(
                 weights, output_slice, ids, alpha, shared_scale, adaptive_activations, tokens,
                 SparseMoeSmallTD4Schedule::Rows4, stream, route_job_count);
-            // adaptive implies a Q5/Q6 routed down, and prefill_min_tokens admits those only
+            // adaptive implies a Q4/Q5/Q6 routed down, and prefill_min_tokens admits those only
             // with a Q4 routed gate/up, so this path is always the indexed one.
             sparse_moe_prefill_index_kernel<true><<<index_blocks, kExpertThreads, 0, stream>>>(
                 ids, local_rank, packed_index, tile_bases, packed_token, assignments,
@@ -1758,35 +1786,52 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             a8_g64_quantize(activation_view, quantized, stream);
             const auto* qa      = static_cast<const std::int8_t*>(quantized.q.data);
             const auto* a_scale = static_cast<const float*>(quantized.scale.data);
-            const bool q5       = weights.routed_down.qtype == QType::Q5_G64_FP16;
+            const int bits = weights.routed_down.qtype == QType::Q4_G64_FP16   ? 4
+                             : weights.routed_down.qtype == QType::Q5_G64_FP16 ? 5
+                                                                               : 6;
+            auto launch_down_a8 = [&](auto kernel, int blocks, int threads) {
+                kernel<<<blocks, threads, 0, stream>>>(
+                    qa, a_scale, assignments, offsets, route_job_experts, route_job_columns,
+                    route_job_count, routed_down_codes, routed_down_high, routed_down_scales,
+                    grouped_io);
+            };
             if (wide_plan) {
-                if (q5) {
-                    sparse_moe_prefill_qx_down_a8_kernel<5, 8, 64>
-                        <<<routed_down_blocks, 8 * 32, 0, stream>>>(
-                            qa, a_scale, assignments, offsets, route_job_experts,
-                            route_job_columns, route_job_count, routed_down_codes,
-                            routed_down_high, routed_down_scales, grouped_io);
+                if (bits == 4) {
+                    launch_down_a8(sparse_moe_prefill_qx_down_a8_kernel<4, 8, 64>,
+                                   routed_down_blocks, 8 * 32);
+                } else if (bits == 5) {
+                    launch_down_a8(sparse_moe_prefill_qx_down_a8_kernel<5, 8, 64>,
+                                   routed_down_blocks, 8 * 32);
                 } else {
-                    sparse_moe_prefill_qx_down_a8_kernel<6, 8, 64>
-                        <<<routed_down_blocks, 8 * 32, 0, stream>>>(
-                            qa, a_scale, assignments, offsets, route_job_experts,
-                            route_job_columns, route_job_count, routed_down_codes,
-                            routed_down_high, routed_down_scales, grouped_io);
+                    launch_down_a8(sparse_moe_prefill_qx_down_a8_kernel<6, 8, 64>,
+                                   routed_down_blocks, 8 * 32);
                 }
-            } else if (q5) {
-                sparse_moe_prefill_qx_down_a8_kernel<5, 4, 32>
-                    <<<routed_down_blocks, 4 * 32, 0, stream>>>(
-                        qa, a_scale, assignments, offsets, route_job_experts, route_job_columns,
+            } else if (bits == 4) {
+                launch_down_a8(sparse_moe_prefill_qx_down_a8_kernel<4, 4, 32>, routed_down_blocks,
+                               4 * 32);
+            } else if (bits == 5) {
+                launch_down_a8(sparse_moe_prefill_qx_down_a8_kernel<5, 4, 32>, routed_down_blocks,
+                               4 * 32);
+            } else {
+                launch_down_a8(sparse_moe_prefill_qx_down_a8_kernel<6, 4, 32>, routed_down_blocks,
+                               4 * 32);
+            }
+        } else switch (weights.routed_down.qtype) {
+        case QType::Q4_G64_FP16:
+            if (wide_plan) {
+                sparse_moe_prefill_qx_down_kernel<Q4DownMma, 8, 64>
+                    <<<routed_down_blocks, 8 * 32, 0, stream>>>(
+                        routed_activation, offsets, route_job_experts, route_job_columns,
                         route_job_count, routed_down_codes, routed_down_high, routed_down_scales,
                         grouped_io);
             } else {
-                sparse_moe_prefill_qx_down_a8_kernel<6, 4, 32>
+                sparse_moe_prefill_qx_down_kernel<Q4DownMma, 4, 32>
                     <<<routed_down_blocks, 4 * 32, 0, stream>>>(
-                        qa, a_scale, assignments, offsets, route_job_experts, route_job_columns,
+                        routed_activation, offsets, route_job_experts, route_job_columns,
                         route_job_count, routed_down_codes, routed_down_high, routed_down_scales,
                         grouped_io);
             }
-        } else switch (weights.routed_down.qtype) {
+            break;
         case QType::Q5_G64_FP16:
             if (wide_plan) {
                 sparse_moe_prefill_qx_down_kernel<Q5DownMma, 8, 64>

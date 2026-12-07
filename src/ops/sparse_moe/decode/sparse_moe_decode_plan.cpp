@@ -2,6 +2,7 @@
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
 
 #include "core/layout.h"
+#include "ops/sparse_moe/sparse_moe_profile.h"
 
 #include <stdexcept>
 
@@ -20,12 +21,8 @@ std::size_t sparse_moe_decode_workspace_bytes() {
 
 SparseMoeDecodePlan resolve_sparse_moe_decode_plan(QType routed_gate_up, QType routed_down,
                                                    const SparseMoeHints& hints) {
-    const bool main_profile =
-        routed_gate_up == QType::Q4_G64_FP16 &&
-        (routed_down == QType::Q5_G64_FP16 || routed_down == QType::Q6_G64_FP16);
-    const bool mtp_profile =
-        routed_gate_up == QType::Q8_G32_FP16 && routed_down == QType::Q8_G32_FP16;
-    if (!main_profile && !mtp_profile) {
+    if (!sparse_moe_main_profile(routed_gate_up, routed_down) &&
+        !sparse_moe_mtp_profile(routed_gate_up, routed_down)) {
         throw std::invalid_argument("sparse_moe: unsupported routed codec profile");
     }
 
