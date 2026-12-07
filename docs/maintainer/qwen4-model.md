@@ -666,10 +666,42 @@ prompts of 42K and 98K tokens (the 98K one at `--max-context 106496`, device KV)
 both artifacts; at 98K prefill is 7.66k against 8.31k tok/s (+8 %).
 
 Not recovered by A8, from the 35K whole-inference nsys profile of the base binary (about 3.8 s busy):
-the hyper-connection `down` mixer ([256, 8192], 421 ms) runs on only 32 CTAs and is the largest
-single dense item; its fix is a tile choice (r32_c64 for T of 896 or more), not an A8 route.
-MoE gate/up Q4 is 796 ms and down 311 ms of the same profile. The A8 artifact is opt-in because
-it changes prefill numerics.
+the hyper-connection `down` mixer ([256, 8192], 421 ms) ran on only 32 CTAs and was the largest
+single dense item (fixed below, not an A8 route). MoE gate/up Q4 is 796 ms and down 311 ms of the
+same profile. The A8 artifact is opt-in because it changes prefill numerics.
+
+#### Hyper-connection `down` mixer tile (prefill)
+
+The base `select_q8_n256_k8192` used the 32-row tile `r32_c128` below T = 896 and the 64-row tile
+`r64_c128` from 896 up, so a 1024-token chunk launched 4 x 8 = 32 CTAs on 128 SMs: 10K nsys
+(chunk 1024, base binary) 169 us per launch, 122 ms of 1058 ms kernel time (11.5 %). The time is not
+tensor-core bound (25 TFLOP/s of 165): the 128-iteration K loop of a few CTAs, whose dequantize,
+load and MMA phases are serialized inside a CTA, is the critical path, so the call costs 110-175 us
+for any T from 129 to 2048. Finer tiles help: the selector now uses the 16-row tile `r16_c64`
+(16 x ceil(T/64) CTAs, two per SM at T = 1024) for T of 65 to 1280 and `r32_c64` above. Cold-cache
+`ninfer_linear_bench --qtype q8 --n 256 --k 8192` (median us, base / new): T = 129 112.6 / 92.2,
+512 113.7 / 93.2, 896 170.0 / 98.4, 1024 171.0 / 102.4, 1536 174.1 / 117.8, 2048 175.1 / 123.9
+(`r16_c64` at T of 1536 and 2048 costs 122.9 and 150.5 us, hence the crossover). The route keeps the
+tile's K order (BK = 64 steps of m16n8k16, FP32 accumulation, one BF16 rounding), only the tile
+shape changes; `ninfer_linear_q8_a16_test` qualifies it against the FP64 oracle at T = 129..4096
+including the 1280/1281 and 895/896/897 route boundaries. Weights and activations are untouched.
+10K nsys with the new binary: 84 us per launch, 61 ms for the same 720 launches (-61 ms).
+
+End to end (RTX 4090, Windows, CUDA 13.4, official v2 artifact, KV fp8, greedy, no thinking, new-text
+word-salad prompts of 10K and 35K tokens, 64 new tokens, base and new binary alternating, median of 3
+pairs after a discarded warm-up run; the host was shared with other jobs, so runs that failed or
+fell to 0.6 to 4.5k tok/s because of VRAM contention were discarded and repeated), prefill tok/s:
+
+| Prompt | Chunk | Base | New |
+|---|---|---|---|
+| 10K | 1024 / 2048 | 9.01k / 10.8k | 9.75k (+8 %) / 11.4k (+5 %) |
+| 35K | 1024 / 2048 | 9.14k / 10.6k | 9.58k (+5 %) / 11.0k (+4 %) |
+
+The gain is about 4 to 8 %, not the 11 % that the 421 ms profile share suggested: the new route
+still costs 85-100 us per call (the K-loop latency floor), so it removes roughly half of that
+share. Greedy text is identical in every pair (64 tokens) and decode is unchanged (170-177 tok/s in
+both binaries). A further step would split K across CTAs, which needs a cross-CTA reduction and
+changes the FP32 summation order; it was not attempted.
 
 ### Host-resident KV: PCIe measurement
 
