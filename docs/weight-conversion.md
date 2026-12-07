@@ -158,6 +158,23 @@ and a mapped object must lie within a single file. The recipe therefore emits th
 first; with the default 32 GB `--max-file-bytes` the 20.5 GB table fills the head of the first file.
 The converter fails before writing if any mapped object would cross a file boundary.
 
+**IQ4_NL table (half the host RAM).** `tools/convert/qwen4_ple_iq4_override.py` is a ready override for
+users with little free RAM. It stores the same table as `iq4_nl_g32_fp16` rows (`iq4_nl_row_v1`): 32-value
+blocks of one binary16 scale and 16 nibble codes into the 16 llama.cpp `kvalues_iq4nl` levels
+(`-127 ... 113`), 72 bytes per 128-value row, so the table is about 10.7 GiB instead of 20.5 GB. Each block
+is quantized by alternating nearest-level assignment with the least-squares scale (3 refinements), the
+scale is rounded to binary16 and the codes are re-picked against the stored scale; `table_scale` is 1.
+The decoded value is `levels[code] * d`. The default recipe is unchanged:
+
+```bash
+python3 -m tools.convert --model /path/to/Qwen4-35B-A3B --recipe qwen4_35b_a3b \
+  --override tools/convert/qwen4_ple_iq4_override.py --components text,mtp \
+  --name qwen4-35b-a3b-pleiq4 --out models/qwen4_35b_a3b_pleiq4.ninfer
+```
+
+The rounding error is larger than FP8 (median per-row relative RMS 0.076 against 0.026); the measured
+quality cost is in [the Qwen4 maintainer notes](maintainer/qwen4-model.md#ple-table-variants).
+
 The PLE hash buffers (`layer_multipliers`, `ngram_heads_vocab_sizes`, `ngram_heads_offsets`) are
 derived from the configuration (seed, `ngram_vocab_size_base`, `ngram_size`, `heads_per_ngram`,
 `split_ngram_parts`, `ple_embed_dim`) and compared with the checkpoint's buffers when they are
