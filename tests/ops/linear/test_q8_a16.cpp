@@ -41,6 +41,13 @@ int q8_a16_conformance() {
                 calls.push_back({t});
             }
         }
+        if (shape.n == 256 && shape.k == 8192) {
+            // Hyper-connection down mixer: prefill chunk sizes and the 16-row/32-row tile boundary.
+            for (int t : {257, 511, 512, 513, 895, 896, 897, 1023, 1279, 1280, 1281, 1535, 1536,
+                          2047, 2048, 4096}) {
+                calls.push_back({t});
+            }
+        }
         for (int t : {1, 8, 16, 32, 48, 64, 65, 128}) {
             calls.push_back({t, CallForm::Policy, ninfer::ops::LinearPolicy::A16Only, true});
         }

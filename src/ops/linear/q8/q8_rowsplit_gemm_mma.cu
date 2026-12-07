@@ -41,6 +41,7 @@ void launch_route(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t st
     });
 }
 
+using MmaR16C64  = Q8RowSplitMmaGemmSchedule<16, 64, 16, 16, 3>;
 using MmaR32C64  = Q8RowSplitMmaGemmSchedule<32, 64, 32, 16, 3>;
 using MmaR32C96  = Q8RowSplitMmaGemmSchedule<32, 96, 32, 16, 2>;
 using MmaR32C128 = Q8RowSplitMmaGemmSchedule<32, 128, 32, 16, 2>;
@@ -65,6 +66,7 @@ using MmaR64x32C64K128A1 = Q8RowSplitMmaGemmSchedule<64, 64, 32, 16, 2, 2, 128, 
         launch_route<Schedule>(x, w, out, stream);                                                 \
     }
 
+NINFER_Q8_MMA_LAUNCHER(launch_q8_mma_r16_c64, MmaR16C64)
 NINFER_Q8_MMA_LAUNCHER(launch_q8_mma_r32_c64, MmaR32C64)
 NINFER_Q8_MMA_LAUNCHER(launch_q8_mma_r32_c96, MmaR32C96)
 NINFER_Q8_MMA_LAUNCHER(launch_q8_mma_r32_c128, MmaR32C128)

@@ -11,6 +11,7 @@ using Q8Launch = void (*)(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_gemv_n2048_k16384(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_simt_r8_c4(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_simt_r8_c8(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q8_mma_r16_c64(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_mma_r32_c64(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_mma_r32_c96(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_mma_r32_c128(const Tensor&, const Weight&, Tensor&, cudaStream_t);
