@@ -22,25 +22,26 @@ namespace ninfer::test {
 // on; narrower widths (decode and speculative verification) are A16.
 inline constexpr std::int32_t kA8G64MinTokens = 129;
 
-inline std::vector<double> a8_g64_dequantized(const std::vector<std::uint16_t>& activation,
-                                              std::int32_t k, std::int32_t tokens) {
-    if (k <= 0 || k % 64 != 0 || tokens <= 0 ||
+// The same quantization over `group`-column groups (64 for Q4/Q5, 32 for Q8: A8G32).
+inline std::vector<double> a8_dequantized(const std::vector<std::uint16_t>& activation,
+                                          std::int32_t k, std::int32_t tokens, int group) {
+    if (k <= 0 || k % group != 0 || tokens <= 0 ||
         activation.size() < static_cast<std::size_t>(k) * static_cast<std::size_t>(tokens)) {
         throw std::invalid_argument("a8_g64 reference: invalid activation extent");
     }
     std::vector<double> result(static_cast<std::size_t>(k) * static_cast<std::size_t>(tokens));
     for (std::int32_t token = 0; token < tokens; ++token) {
-        for (std::int32_t group = 0; group < k / 64; ++group) {
-            const std::size_t base = static_cast<std::size_t>(token) * k + group * 64;
+        for (std::int32_t g = 0; g < k / group; ++g) {
+            const std::size_t base = static_cast<std::size_t>(token) * k + g * group;
             float values[64];
             float amax = 0.0F;
-            for (int i = 0; i < 64; ++i) {
+            for (int i = 0; i < group; ++i) {
                 values[i] = bf16_to_f32(activation[base + i]);
                 amax      = std::max(amax, std::fabs(values[i]));
             }
             const volatile float inverse = amax > 0.0F ? 127.0F / amax : 0.0F;
             const volatile float scale   = amax / 127.0F;
-            for (int i = 0; i < 64; ++i) {
+            for (int i = 0; i < group; ++i) {
                 const volatile float product = values[i] * inverse;
                 const float code = std::clamp(std::nearbyint(static_cast<float>(product)), -127.0F,
                                               127.0F);
@@ -49,6 +50,16 @@ inline std::vector<double> a8_g64_dequantized(const std::vector<std::uint16_t>& 
         }
     }
     return result;
+}
+
+inline std::vector<double> a8_g64_dequantized(const std::vector<std::uint16_t>& activation,
+                                              std::int32_t k, std::int32_t tokens) {
+    return a8_dequantized(activation, k, tokens, 64);
+}
+
+inline std::vector<double> a8_g32_dequantized(const std::vector<std::uint16_t>& activation,
+                                              std::int32_t k, std::int32_t tokens) {
+    return a8_dequantized(activation, k, tokens, 32);
 }
 
 } // namespace ninfer::test

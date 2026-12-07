@@ -500,6 +500,69 @@ int run_q8_target_case(DevicePackedWeight& parent, std::int32_t tokens) {
     return failures;
 }
 
+// AllowA8 on the single Q8 parent: the A8G32 quantization of op-development.md section 6.5 from
+// 129 columns on, which the oracle applies; narrower widths stay A16.
+int run_q8_target_a8_case(DevicePackedWeight& parent, std::int32_t tokens, bool replay) {
+    constexpr std::int32_t kHidden      = 2048;
+    constexpr std::int32_t kQRows       = 4096;
+    constexpr std::int32_t kKvRows      = 512;
+    constexpr auto kPolicy              = ops::LinearPolicy::AllowA8;
+    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 221U + tokens);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    const std::vector<double> oracle_input =
+        tokens >= 129 ? a8_g32_dequantized(activation_bits, kHidden, tokens)
+                      : std::vector<double>(activation.begin(), activation.end());
+    DeviceBuffer device_activation = to_device(activation_bits);
+
+    GuardedBf16Tensor query(kQRows, tokens);
+    GuardedBf16Tensor gate(kQRows, tokens);
+    GuardedBf16Tensor key(kKvRows, tokens);
+    GuardedBf16Tensor value(kKvRows, tokens);
+    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
+    Tensor q = query.tensor();
+    Tensor g = gate.tensor();
+    Tensor k = key.tensor();
+    Tensor v = value.tensor();
+    const std::size_t capacity = ops::attn_input_proj_workspace_capacity_bytes(
+        QType::Q8_G32_FP16, 9216, kHidden, kPolicy, tokens, tokens);
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+    DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
+    DeviceContext device;
+    const auto launch = [&] {
+        ops::attn_input_proj(x, parent.view(), q, g, k, v, kPolicy, workspace, device.stream);
+    };
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
+    cuda_synchronize();
+    if (replay) {
+        definition.capture(device.stream, launch);
+        graph.instantiate(definition);
+        graph.launch(device.stream);
+    } else {
+        launch();
+    }
+    cuda_synchronize(device.stream);
+
+    const std::string suffix =
+        std::string(" Q8 allow-a8") + (replay ? " graph" : "") + " T=" + std::to_string(tokens);
+    int failures = 0;
+    failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, oracle_input,
+                              kHidden, tokens);
+    failures += verify_output("attn k" + suffix, key, parent.host, kQRows, kKvRows, oracle_input,
+                              kHidden, tokens);
+    failures += verify_output("attn gate" + suffix, gate, parent.host, kQRows + kKvRows, kQRows,
+                              oracle_input, kHidden, tokens);
+    failures += verify_output("attn value" + suffix, value, parent.host, 2 * kQRows + kKvRows,
+                              kKvRows, oracle_input, kHidden, tokens);
+    failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
+    failures += scratch.verify_guards(suffix);
+    if (workspace.used() != 0 || workspace.peak_used() != capacity) {
+        std::cerr << "attn" << suffix << ": exact workspace query/execution mismatch\n";
+        ++failures;
+    }
+    return failures;
+}
+
 int run_q8_target() {
     constexpr std::int32_t kHidden = 2048;
     DevicePackedWeight parent(
@@ -508,6 +571,11 @@ int run_q8_target() {
     for (const std::int32_t tokens : {1, 2, 17, 48, 64, 65, 129}) {
         failures += run_q8_target_case(parent, tokens);
     }
+    for (const std::int32_t tokens : {1, 128, 129, 130, 300, 1024}) {
+        failures += run_q8_target_a8_case(parent, tokens, false);
+    }
+    failures += run_q8_target_a8_case(parent, 129, true);
+    failures += run_q8_target_a8_case(parent, 1024, true);
     return failures;
 }
 

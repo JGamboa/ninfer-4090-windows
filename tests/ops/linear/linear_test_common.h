@@ -13,6 +13,9 @@ namespace ninfer::test::linear {
 enum class ActivationCompute : std::uint8_t {
     A16,
     A8,
+    // Q8 A8G32: the oracle applies the documented per-token, per-32-column quantization to the
+    // activation (op-development.md section 6.5), so the A16 criterion applies.
+    A8G32,
     A4,
 };
 
