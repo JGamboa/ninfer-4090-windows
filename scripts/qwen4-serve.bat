@@ -2,7 +2,7 @@
 :: Qwen4-35B-A3B on one RTX 4090: ninfer-serve with MTP 2 + n-gram chain, KV on the GPU.
 :: OpenAI and Anthropic APIs on http://localhost:8080/v1. Guide: docs\qwen4.md
 :: Set MODEL to the artifact (the .part-0001 file must sit next to it).
-:: Device KV starts up to --max-context 96768 with the chain (106496 without it).
+:: Device KV starts up to --max-context 130048 with the chain (140288 without it).
 if "%MODEL%"=="" set MODEL=E:\LLM\qwen4_35b_a3b.ninfer
 set ROOT=%~dp0..
 set BIN=%ROOT%\build\apps
