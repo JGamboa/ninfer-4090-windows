@@ -1,5 +1,5 @@
 // Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): include/ninfer/ops/qsa.h.
-// Changes: index append maintains a pooled-key plane and select reads it (QsaGeometry); sparse attention takes a WorkspaceArena (split partials) plus qsa_sparse_attention_workspace_bytes; select validates Di%4==0 and heads in {1,2,4}.
+// Changes: index append maintains a pooled-key plane and select reads it (QsaGeometry); sparse attention takes a WorkspaceArena (split partials) plus qsa_sparse_attention_workspace_bytes; select validates Di%32==0 (<=128) and heads in {1,2,4}.
 #pragma once
 
 #include "core/arena.h"

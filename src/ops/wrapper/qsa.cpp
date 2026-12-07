@@ -1,5 +1,5 @@
 // Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): src/ops/wrapper/qsa.cpp.
-// Changes: index append maintains the pooled-key plane and select reads it; sparse attention takes a WorkspaceArena (split partials) plus qsa_sparse_attention_workspace_bytes; select validates Di%4==0 and heads in {1,2,4}.
+// Changes: index append maintains the pooled-key plane and select reads it; sparse attention takes a WorkspaceArena (split partials) plus qsa_sparse_attention_workspace_bytes; select validates Di%32==0 (<=128) and heads in {1,2,4}.
 // ninfer::ops - QSA wrappers: validate the public contracts and dispatch to the launcher.
 #include "ninfer/ops/qsa.h"
 
@@ -166,9 +166,9 @@ void qsa_select(const Tensor& query, const Tensor& positions, const Tensor& rows
                 Tensor& selected, Tensor& counts, cudaStream_t stream) {
     constexpr const char* op = "qsa_select";
     const auto di = query.ne[0], heads = query.ne[1], width = query.ne[2], seqs = query.ne[3];
-    if (di <= 0 || di > 128 || di % 4 || (heads != 1 && heads != 2 && heads != 4) || width <= 0 ||
+    if (di <= 0 || di > 128 || di % 32 || (heads != 1 && heads != 2 && heads != 4) || width <= 0 ||
         seqs <= 0 || max_visible <= 0) {
-        throw std::invalid_argument("qsa_select: query must be BF16 [Di<=128 (multiple of 4),H in {1,2,4},W,B]");
+        throw std::invalid_argument("qsa_select: query must be BF16 [Di in {32,64,96,128},H in {1,2,4},W,B]");
     }
     require(query, DType::BF16, {di, heads, width, seqs}, op, "query");
     require(positions, DType::I32, {width, seqs}, op, "positions");

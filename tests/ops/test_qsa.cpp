@@ -318,6 +318,128 @@ int select_case(const std::string& label, int width, const std::vector<int>& las
     return failures + dsel.verify_guards(label) + dcount.verify_guards(label);
 }
 
+// Selection of a long context against the FP64 oracle at real shapes (4 index heads, Di 128,
+// ratio 4, budget 512 blocks). The pooled plane is written directly with N(0,1) BF16 keys and the
+// query is N(0,1) BF16, so oracle and kernel see identical stored operands. `samples` columns
+// spread over the chunk are checked: the selected block set must equal the oracle's top-512 set
+// except for blocks whose oracle score sits within `kTieTolerance` (relative) of the threshold
+// (the 512th largest score); every differing block is reported with its distance to the
+// threshold. The per-column tail (tokens of the incomplete last block) is exact.
+constexpr double kTieTolerance = 1.0e-5;
+int g_quality_scale = 1; // `--quality-scale N` multiplies the sampled columns per selection case
+
+int select_quality_case(const std::string& label, int width, int last_position, int samples,
+                        std::mt19937& rng) {
+    samples = std::min(width, samples * g_quality_scale);
+    const int visible = last_position + 1, nb_max = visible / kRatio;
+    const int logical = (visible + kPage - 1) / kPage + 1;
+    Cache cache       = make_cache(1, logical, rng);
+    std::normal_distribution<float> n01(0.0f, 1.0f);
+    const int per_page = kPage / kRatio;
+    std::vector<std::uint16_t> plane(std::size_t(cache.pages) * per_page * kDi, 0);
+    std::vector<float> pooled(std::size_t(nb_max) * kDi);
+    for (int b = 0; b < nb_max; ++b) {
+        const std::size_t at =
+            (std::size_t(cache.table[b / per_page]) * per_page + b % per_page) * kDi;
+        for (int d = 0; d < kDi; ++d) {
+            const float v = bfr(n01(rng));
+            pooled[std::size_t(b) * kDi + d] = v;
+            plane[at + d] = f32_to_bf16(v);
+        }
+    }
+    std::vector<float> query(std::size_t(kDi) * kHi * width);
+    for (auto& v : query) v = bfr(n01(rng));
+    std::vector<int> positions(width), rows{0};
+    for (int w = 0; w < width; ++w) positions[w] = last_position - (width - 1 - w);
+    auto dplane = to_device(plane);
+    auto dtable = to_device_i32(cache.table);
+    auto dq = to_device(bits(query)), dpos = to_device_i32(positions), drows = to_device_i32(rows);
+    const ops::QsaGeometry geometry{};
+    const int max_selected = geometry.max_selected();
+    GuardedDeviceBuffer dsel(std::size_t(max_selected) * width * 4);
+    GuardedDeviceBuffer dcount(std::size_t(width) * 4);
+    WorkspaceArena ws(ops::qsa_select_workspace_bytes(geometry, width, visible) + 4096);
+    Tensor tpooled(dplane.p, DType::BF16, {kDi / kRatio, kPage, 1, cache.pages});
+    Tensor ttable(dtable.p, DType::I32, {logical, 1});
+    Tensor tq(dq.p, DType::BF16, {kDi, kHi, width, 1}), tpos(dpos.p, DType::I32, {width, 1});
+    Tensor trows(drows.p, DType::I32, {1});
+    Tensor tsel(dsel.data(), DType::I32, {max_selected, width, 1});
+    Tensor tcount(dcount.data(), DType::I32, {width, 1});
+    ops::qsa_select(tq, tpos, trows, tpooled, ttable, geometry, visible, ws, tsel, tcount, nullptr);
+    cuda_synchronize();
+    const auto got    = from_device<std::int32_t>(dsel.data(), std::size_t(max_selected) * width);
+    const auto counts = from_device<std::int32_t>(dcount.data(), std::size_t(width));
+
+    int failures = 0, differing_columns = 0, differing_blocks = 0, checked = 0, close_columns = 0;
+    double max_distance = 0, min_gap = 1e300;
+    std::vector<double> score(nb_max);
+    for (int sample = 0; sample < samples; ++sample) {
+        const int w = samples == 1 ? width - 1 : int(std::int64_t(width - 1) * sample / (samples - 1));
+        const int nb = (positions[w] + 1) / kRatio;
+        if (nb <= kBudget) continue;
+        ++checked;
+        for (int b = 0; b < nb; ++b) {
+            double s = 0;
+            for (int h = 0; h < kHi; ++h) {
+                double dot = 0;
+                for (int d = 0; d < kDi; ++d)
+                    dot += double(query[(std::size_t(w) * kHi + h) * kDi + d]) * pooled[std::size_t(b) * kDi + d];
+                s += std::max(dot, 0.0);
+            }
+            score[b] = s / std::sqrt(double(kDi));
+        }
+        std::vector<int> order(nb);
+        std::iota(order.begin(), order.end(), 0);
+        std::nth_element(order.begin(), order.begin() + (kBudget - 1), order.begin() + nb,
+                         [&](int a, int b) { return score[a] > score[b]; });
+        const double threshold = score[*std::max_element(order.begin(), order.begin() + kBudget,
+                                                         [&](int a, int b) { return score[a] > score[b]; })];
+        // Relative gap between the 512th and 513th largest scores: how fragile this column's cut is.
+        double next = -1;
+        for (int i = kBudget; i < nb; ++i) next = std::max(next, score[order[i]]);
+        const double gap = (threshold - next) / threshold;
+        min_gap = std::min(min_gap, gap);
+        close_columns += gap < 1.0e-5;
+        std::set<int> expected(order.begin(), order.begin() + kBudget), actual;
+        const int count = counts[w];
+        bool shape_ok = count == kBudget * kRatio + (positions[w] + 1 - nb * kRatio);
+        for (int i = 0; shape_ok && i < kBudget * kRatio; ++i) {
+            const int token = got[std::size_t(w) * max_selected + i];
+            shape_ok = token / kRatio * kRatio + i % kRatio == token && (i == 0 || token > got[std::size_t(w) * max_selected + i - 1]);
+            actual.insert(token / kRatio);
+        }
+        for (int t = nb * kRatio; shape_ok && t < positions[w] + 1; ++t)
+            shape_ok = got[std::size_t(w) * max_selected + kBudget * kRatio + (t - nb * kRatio)] == t;
+        if (!shape_ok || int(actual.size()) != kBudget) {
+            ++failures;
+            std::cerr << label << ": malformed selection at column " << w << '\n';
+            continue;
+        }
+        int column_diff = 0;
+        for (int b : actual)
+            if (!expected.count(b)) {
+                ++column_diff;
+                const double d = std::abs(score[b] - threshold) / threshold;
+                max_distance   = std::max(max_distance, d);
+                if (d > kTieTolerance) { ++failures; std::cerr << label << ": block " << b << " is " << d << " from the threshold\n"; }
+            }
+        for (int b : expected)
+            if (!actual.count(b)) {
+                const double d = std::abs(score[b] - threshold) / threshold;
+                max_distance   = std::max(max_distance, d);
+                if (d > kTieTolerance) { ++failures; std::cerr << label << ": block " << b << " is " << d << " from the threshold\n"; }
+            }
+        differing_blocks += column_diff;
+        differing_columns += column_diff > 0;
+    }
+    std::cout << label << ": " << checked << " columns checked, " << differing_columns
+              << " differ from the oracle (" << differing_blocks
+              << " blocks), max |score - threshold| / threshold of a differing block " << max_distance
+              << "; smallest 512th/513th relative gap " << min_gap << " (" << close_columns
+              << " columns under 1e-5)\n";
+    return failures + dsel.verify_guards(label) + dcount.verify_guards(label);
+}
+
 // Writes K/V for `count` tokens of row 0 into BF16 or FP8 page planes and checks attention over a
 // random ascending subset per column.
 int sparse_attention_case(KvCacheStorage storage, std::mt19937& rng) {
@@ -928,8 +1050,12 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") {
         for (int v : {32768, 131072, 262144}) bench_case(v, 1, 50, rng);
         bench_case(65536, 1024, 10, rng);
+        bench_case(98304, 1024, 10, rng);
+        bench_case(98304, 2048, 10, rng);
+        bench_case(262144, 2048, 5, rng);
         return 0;
     }
+    if (argc > 2 && std::string(argv[1]) == "--quality-scale") g_quality_scale = std::max(1, std::atoi(argv[2]));
     int failures = prepare_query_case(rng);
     failures += prepare_query_mrope_case(rng);
     failures += append_valid_columns_case(rng);
@@ -960,6 +1086,13 @@ int main(int argc, char** argv) {
     failures += full_path_case("qsa path prefill cross-2051", 200, {2149}, rng);
     failures += full_path_case("qsa path prefill 64@4099", 64, {4098}, rng);
     failures += full_path_case("qsa path prefill 512@6000 (many CTAs per SM, 2048-key sets)", 512, {5999}, rng);
+    // Real shapes: chunk widths 1, 3 (verify), 64, 1024 and 2048 at 98K, a 2048 chunk at 262K.
+    failures += select_quality_case("qsa select 98K decode", 1, 98303, 1, rng);
+    failures += select_quality_case("qsa select 98K verify", 3, 98303, 3, rng);
+    failures += select_quality_case("qsa select 98K W=64", 64, 98303, 16, rng);
+    failures += select_quality_case("qsa select 98K chunk 1024", 1024, 98303, 64, rng);
+    failures += select_quality_case("qsa select 98K chunk 2048", 2048, 98303, 64, rng);
+    failures += select_quality_case("qsa select 262K chunk 2048", 2048, 262143, 24, rng);
     failures += sparse_attention_case(KvCacheStorage::BFloat16, rng);
     failures += sparse_attention_case(KvCacheStorage::Fp8E4M3Row256, rng);
     std::cout << (failures ? "FAIL" : "OK") << " qsa\n";
