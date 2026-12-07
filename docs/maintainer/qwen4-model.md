@@ -291,6 +291,57 @@ state instead of committing it. The stem projections (`mtp/embedding_projection`
 `mtp/hidden_projection`, 2048x2048) are BF16 because the Q8 Linear route has no registered shape
 for them.
 
+**MTP weights of 2026-12-07.** Qwen/Qwen4-35B-A3B commit `e45bb95` ("Update MTP weights (1207)") replaced the
+shards 31-33. Those shards hold the 31 `mtp.*` tensors and also the small tensors of every text block, the
+embedding, `lm_head`, the hyper-connection mixers and the vision tower (the fused routed experts and the PLE
+tables are in shards 1-30, which the commit did not touch). Check, RTX 4090 and CUDA conversion: the 1,048
+non-MTP objects that the three shards fully provide (3.56 GB: all Q8 projections, the embedding, the output head,
+BF16 and FP32 tensors, the vision tower, two sampled Q4/Q6 expert banks) requantize byte-identically to the stored
+objects of the earlier artifact, on CUDA and on the CPU; 26 small non-MTP parameters and the routed experts live
+in shards that were not downloaded and are covered by the commit not touching them. Every MTP tensor changed,
+including the norms (relative RMS of the difference to the stored values, per tensor family: median 4 % for the norms to 37 % for the stem projections, maximum 68 %).
+`tools/convert/qwen4_mtp_update.py` (guide in [Weight conversion](../weight-conversion.md)) rebuilds
+only those 28 objects (527.7 MB) with `qwen4_35b_a3b_mtp`, the same assignments as the full recipe, and writes the
+rest from the reference artifact: `tools.artifact.compare` finds exactly 28 differing objects of 1,319, identical
+directory records, bindings and Use records; the A8 variant differs from the default one only in the Use
+records (30,920 `AllowA8`). A test (`tests/convert/test_qwen4_mtp_update.py`) proves the update equals converting
+the updated checkpoint and the A8 rewrite equals the A8 override on a small checkpoint.
+
+Measured with both artifacts (RTX 4090, KV fp8, greedy, thinking off, 400 new tokens, `--max-context` 40,960;
+three chat prompts and three 8.9K-token code-edit prompts with fresh identifiers, median of 3; chat repeated
+9 times per cell). The greedy text without `--spec` is identical across the earlier, updated and A8 artifacts
+(three prompts, md5 equal) and the quick-corpus perplexity is 5.3386 for both.
+Per-position acceptance with `--lm-head-draft`, draft 3 (fraction of rounds):
+
+| Prompt | Earlier MTP: draft 1 / 2 / 3 | Updated MTP: draft 1 / 2 / 3 |
+|---|---|---|
+| chat | 0.70 / 0.29 / 0.09 | 0.62 / 0.39 / 0.21 |
+| code edit 8.9K | 0.99 / 0.77 / 0.39 | 0.99 / 0.95 / 0.93 |
+
+Decode tok/s (tok/round), earlier -> updated, `--lm-head-draft` unless stated:
+
+| Config | chat | code edit |
+|---|---|---|
+| draft 2 | 283 (2.01) -> 303 (2.18) | 369 (2.81) -> 387 (2.95) |
+| draft 3 | 267 (2.18) -> 298 (2.44) | 362 (3.14) -> 450 (3.87) |
+| draft 2, no `--lm-head-draft` | 259 -> 278 | 342 -> 359 |
+| draft 3, no `--lm-head-draft` | 241 -> 266 | 340 -> 419 |
+| draft 2 + chain 15 | 285 -> 297 | 550 -> 573 |
+| draft 3 + chain 15 | 262 -> 302 | 487 -> 632 |
+| draft 4 + chain 15 (updated only) | 240 (n=2) | 642 |
+| draft 5 + chain 15 (updated only) | 262 | 688 |
+
+Chat figures vary by about +-10 % between runs on this shared machine (other jobs ran on the CPU between
+runs; per-cell quartile ranges are in the 9-run repeat: updated draft 3 223-303), so chat differences below
+5 % are not resolved. Decision: with the updated weights `--draft-tokens 3` replaces 2 as the general rule
+(chat equal, code edit +16 % alone and +10 % with the chain over the best earlier configuration
+with the same flags), at a runtime reservation of 1.05 GiB (1.40 GiB with the chain) against 0.89
+(1.04); draft 5 with the chain is the best code-edit setting (688 tok/s) but reserves 1.65 GiB and lowers chat.
+Files that keep the earlier MTP weights stay on draft 2: with them 3 loses on chat (267 against 283) and
+with the chain on code edits (487 against 550). Not measured: updated MTP above 8K prompts, `--kv-host`,
+and the largest `--max-context` with draft 3 (the reservation delta above implies roughly 12K fewer tokens
+without the chain and 27K fewer with it, an estimate).
+
 **N-gram chain.** `--ngram chain --ngram-max 15` works with Qwen4 and never changes the text: on
 every prompt below the output equals the run without it at the same `--draft-tokens` (the one
 different pair, chat at `--draft-tokens 3` against `--draft-tokens 2`, differs from the ordinary
@@ -306,8 +357,8 @@ thinking off, 400 new tokens, mean of 3 warm runs (a fourth, discarded run warme
 | code edit, 70K, `--kv-host` | 306, 2.79 | 454, 4.99 | not run |
 | code edit, 70K, device KV | 318, 2.79 | 478, 4.99 | not run |
 
-`--draft-tokens 3` loses to 2 with the chain (its proposal head runs one more column on every
-round, and the chain already supplies the long accepted runs). The chain costs workspace for the
+With the earlier MTP weights `--draft-tokens 3` loses to 2 with the chain (its proposal head runs one more column on every
+round, and the chain already supplies the long accepted runs); with the updated weights it wins (above). The chain costs workspace for the
 16-wide verify: the runtime reservation grows by about 130-150 MiB at `--max-context` 40,960
 (1.04 against 0.91 GiB) and the largest `--max-context` that starts with device KV on the 24 GiB
 card falls from 140,288 to 130,048 tokens (`--prefill-chunk` 1024; 106,496 to 96,256 before the

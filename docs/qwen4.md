@@ -34,6 +34,15 @@ conversion recipe, and each is a separate file pair (the converter writes them w
 | IQ4_NL format for the n-gram table (`tools/convert/qwen4_ple_iq4_override.py`) | convert it yourself, not published | the n-gram table is stored in 4-bit blocks instead of FP8; the file goes from 40 to 32 GB, with the same drop in host RAM | perplexity +0.03 %; decode equal; saves host RAM, not VRAM |
 | Dense Q6 (`tools/convert/qwen4_densequant.py`, branch `densequant`) | not published, not merged | dense projections in Q6 instead of Q8 (-367 MB on the GPU) | decode +2 %, prefill -3 to -6 %; not recommended unless the context gain matters |
 
+**MTP weights of 2026-12-07.** Qwen republished the `mtp.*` weights of Qwen/Qwen4-35B-A3B (commit `e45bb95`,
+"Update MTP weights (1207)"); nothing else in the checkpoint changed. The published files were converted
+with the earlier MTP weights. `tools/convert/qwen4_mtp_update.py` swaps only the 28 MTP objects of an existing
+file (default or A8) for the updated layer and leaves the other 1,291 objects identical byte for byte
+([weight conversion](weight-conversion.md)); decode without speculation, perplexity (5.3386 quick corpus) and
+every non-MTP byte are unchanged. With the updated layer the draft is accepted further
+([measurements](maintainer/qwen4-model.md#mtp)) and the draft-token rule below changes; the rule for files with
+the earlier MTP weights stays `--draft-tokens 2`.
+
 Pick the A8 file when prompts are long and prefill dominates (document or repository analysis);
 for chat and short prompts it makes no difference. Both published files run with the same
 flags and the same binaries; the A8 route only activates with a file converted with the A8 override.
@@ -72,12 +81,18 @@ Image input: add `--vision` and pass `--messages chat.json` (see [CLI](cli.md)).
 | Goal | Flags |
 |---|---|
 | Plain decode | `--kv-dtype fp8` |
-| Chat | `--spec mtp --draft-tokens 2 --lm-head-draft` |
+| Chat | `--spec mtp --draft-tokens 3 --lm-head-draft` (2 with the earlier MTP weights) |
 | Code edits and long documents | the chat flags plus `--ngram chain --ngram-max 15` |
 | Context above ~140K tokens | `--kv-host` (see below) |
 | Faster prefill | `--prefill-chunk 2048` (device KV, up to 124K context) or `4096` (with `--kv-host`) |
 
-`--draft-tokens 3` is slower than 2, with or without the n-gram chain. `--ngram chain` leaves chat
+With the MTP weights of 2026-12-07, `--draft-tokens 3` matches 2 on chat (298 against 302 tok/s) and is
+faster on code edits (450 against 387 tok/s alone, 632 against 573 with the chain). With the earlier weights
+3 was slower than 2 everywhere (chat 267 against 283), so keep 2 with those files. For edit-only work,
+`--draft-tokens 5 --ngram chain` reached 688 tok/s on the 8K edit prompts, but it costs 0.25 GiB more
+runtime memory than 3 and chat gets slower (262 tok/s). `--draft-tokens 3` adds about 0.16 GiB to the runtime
+reservation over 2 (0.36 GiB with the chain, at `--max-context` 40,960), so the largest context that
+starts is lower than the figures below, which were measured with 2 (not re-measured). `--ngram chain` leaves chat
 unchanged and costs about 150 MiB of runtime memory, so with device KV the largest context that
 starts drops from 140,288 to 130,048 tokens.
 
@@ -116,8 +131,10 @@ Own prompts, not the standard benchmark protocol of the other models: indicative
 | Decode, no speculation (short chat / 8K context) | 172 / 160 tok/s |
 | Decode at 65K / 98K context, device KV | 150 / 147 tok/s |
 | Decode at 65K / 98K context, `--kv-host` | 146 / 140 tok/s |
-| MTP 2 + `--lm-head-draft`, chat / code edit after 8K | 285 / 340 tok/s |
-| MTP 2 + n-gram chain, code edit 8K / 35K / 70K (`--kv-host`) | 508 / 493 / 454 tok/s |
+| MTP 2 + `--lm-head-draft`, chat / code edit after 8K (earlier MTP weights) | 283 / 369 tok/s |
+| MTP 3 + `--lm-head-draft`, chat / code edit after 8K (MTP weights of 2026-12-07) | 298 / 450 tok/s |
+| MTP 2 + n-gram chain, code edit 8K / 35K / 70K (`--kv-host`), earlier MTP weights | 508 / 493 / 454 tok/s |
+| MTP 3 + n-gram chain, code edit 8K (MTP weights of 2026-12-07) | 632 tok/s |
 | Prefill, 10K prompt, chunk 1024 / 2048 / 4096, device KV | 8.9k / 10.5k / 10.9k tok/s |
 | Prefill at 65K-70K, `--kv-host`, chunk 1024 / 4096 | 6.5k / 8.6k tok/s |
 | Perplexity, quick corpus (261,217 tokens, 4096 context, KV fp8) | 5.3385 |
