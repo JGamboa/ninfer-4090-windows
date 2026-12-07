@@ -538,8 +538,7 @@ Supported ways to spend less, from the Op dispatch tables:
   `qwen4_expertdq4_all_override.py` also takes layers 34/38/39 to Q4 (-1376 MiB, 1.34 GiB,
   in total). Op microbenchmark (`ninfer_sparse_moe_bench`, RTX 4090, graph replay, cold, trace-like):
   Q4+Q4 is 2-5 % faster than Q4+Q5 (T=1 46.1 vs 48.1 us; T=47..1024 A16 about -4 %; A8 -3 to -4 %).
-  Quality and maximum context of the converted artifacts are not yet measured (they need the BF16
-  checkpoint to convert).
+  End-to-end results: "Expert down in Q4" below.
 - `tools/convert/qwen4_ctx_override.py` (`--override`): expert down Q5 everywhere (-96 MiB) and
   Q6 embedding (-136 MiB, no GPU effect since the embedding is host-resident), so only the expert
   part still saves device memory, about +6K tokens. Not measured for quality or maximum context.
@@ -551,6 +550,36 @@ Supported ways to spend less, from the Op dispatch tables:
 - Not done: FP8 index plane or an index plane reduced to the pooled keys (QSA Ops and state
   layout); moving the output head (Q6, 379 MiB; it is a GEMM over the whole vocabulary, not a
   row gather, so a host copy would stream 379 MiB over PCIe every decode step).
+
+### Expert down in Q4
+
+The SparseMoe Op implements the Q4 gate/up + Q4 down profile next to Q4/Q5, Q4/Q6 and Q8/Q8 (decode, small-T,
+prefill, A16 and A8; adaptive window 47..51 and the small-T down crossover are Q5's, not retuned). Converted from
+the official BF16 checkpoint (text+mtp+vision, `--proposal`, current MTP) with the two overrides; "base" is the
+official recipe from the same checkpoint. RTX 4090, `--kv-dtype fp8`, greedy, no thinking, `ninfer` from the
+`expertdq4` branch for every artifact; a run is discarded when another `ninfer` process was alive during it.
+
+| Artifact | Experts down | Quick PPL (4096/2048, 261,217 tokens) | zh / en long / en ref / code |
+|---|---|---:|---|
+| base (official) | Q5 (37) + Q6 (3) | 5.338581 | 6.2195 / 10.2104 / 6.7634 / 1.8745 |
+| `qwen4_expertdq4_override.py` | Q4 except layers 34, 38, 39 | 5.358690 (+0.38 %) | 6.2545 / 10.2294 / 6.8080 / 1.8764 |
+| `qwen4_expertdq4_all_override.py` | Q4 in every text layer | 5.369627 (+0.58 %) | 6.2527 / 10.2482 / 6.8124 / 1.8877 |
+
+| Artifact | Largest `--max-context` that starts (MTP 2, `--lm-head-draft`, chunk 1024, `--kv-capacity auto`) | Decode tok/s (3 runs, median) | MTP 2 decode tok/s (median; tokens/round) | Prefill 10K tok/s (median) |
+|---|---:|---:|---:|---:|
+| base | 140,288 (141,312 fails) | 183.6 | 236.1 (1.75) | 7.72K |
+| prudent | 203,776 (204,800 fails), +63,488 (+45 %) | 183.7 | 235.5 (1.72) | 6.94K; 9.3K vs 9.3K in an alternating A/B |
+| all layers | 231,424 (232,448 fails), +91,136 (+65 %) | 185.2 | 250.0 (1.82) | 7.98K |
+
+Decode is within 0 to +1 % of base. The MTP and prefill medians move by more than the Op can explain
+(prompt-dependent acceptance, 7-9K tok/s spread between identical prefill runs depending on GPU state); no
+regression is measurable, no gain is claimed. The limits fluctuate by about 0.2 GiB of ambient VRAM
+(the base limit measured 139,264 once). Greedy text differs from base (quantization) and stays coherent in the
+three prompts tried (English, Python, Spanish). Needle prompts answered correctly: 98K and 128K tokens on base
+and prudent, 186K tokens (context 196,608) on prudent, 213K tokens (context 229,376) on all layers. Full suite
+(`ctest -j 1 --timeout 600 -E "interop|py|real"`): 138 pass, 9 skipped by design. Cost: roughly 0.4 % perplexity
+for 1.16 GiB (prudent) and 0.6 % for 1.34 GiB (all layers) of device memory; the three official Q6 layers
+account for about 0.2 % of the 0.6 %.
 
 ### Embedding in pinned host memory
 
