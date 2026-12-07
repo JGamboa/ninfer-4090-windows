@@ -79,6 +79,7 @@ struct TokenSweep {
 
 struct Options {
     std::string codec = "q4-q5";
+    ops::LinearPolicy policy = ops::LinearPolicy::A16Only; // routed banks (--policy)
     TokenSweep tokens;
     ExpertDistribution distribution = ExpertDistribution::TraceLike;
     Execution execution             = Execution::Graph;
@@ -287,6 +288,7 @@ void usage(const char* argv0) {
                  "Usage: %s [options]\n\n"
                  "Public workload:\n"
                  "  --codec q4-q5|q4-q6|q8-q8|all  Routed weight profile (default q4-q5).\n"
+                 "  --policy a16|a8                  Routed activation permission (default a16).\n"
                  "  --tokens T                       Exact token extent (default 1).\n"
                  "  --sweep START:END[:STEP]         Public token-extent sweep.\n"
                  "  --distribution trace-like|independent|same\n"
@@ -312,7 +314,14 @@ Options parse_options(int argc, char** argv) {
             if (++index >= argc) { throw std::invalid_argument(std::string("missing ") + label); }
             return argv[index];
         };
-        if (argument == "--codec") {
+        if (argument == "--policy") {
+            const std::string_view value = next("policy");
+            if (value == "a8") {
+                options.policy = ops::LinearPolicy::AllowA8;
+            } else if (value != "a16") {
+                throw std::invalid_argument("--policy must be a16 or a8");
+            }
+        } else if (argument == "--codec") {
             options.codec = next("codec");
         } else if (argument == "--tokens") {
             const std::int32_t tokens = parse_positive_i32(next("tokens"), "tokens");
@@ -536,6 +545,10 @@ public:
     }
 
     [[nodiscard]] const ops::SparseMoeWeights& weights() const noexcept { return weights_; }
+    void set_policy(ops::LinearPolicy policy) noexcept {
+        weights_.routed_gate_up_policy = policy;
+        weights_.routed_down_policy    = policy;
+    }
 
     void flush(cudaStream_t stream) {
         CUDA_CHECK(cudaMemsetAsync(flush_.p, 0xa5, flush_.bytes, stream));
@@ -554,13 +567,13 @@ private:
 class BenchmarkState {
 public:
     BenchmarkState(BenchmarkWeights& fixture, CodecProfile profile, std::int32_t tokens,
-                   ExpertDistribution distribution, std::uint32_t seed)
+                   ExpertDistribution distribution, std::uint32_t seed, ops::LinearPolicy policy)
         : fixture_(fixture), route_pattern_(make_route_pattern(tokens, distribution, seed)),
           input_(static_cast<std::size_t>(tokens) * kHidden * 2),
           residual_(static_cast<std::size_t>(tokens) * kHidden * 2),
           destination_(static_cast<std::size_t>(tokens) * kHidden * 2),
           workspace_bytes_(ops::sparse_moe_workspace_capacity_bytes(
-              gate_codec(profile), down_codec(profile), tokens, tokens)),
+              gate_codec(profile), down_codec(profile), policy, policy, tokens, tokens)),
           workspace_(workspace_bytes_) {
         std::vector<std::uint16_t> input(static_cast<std::size_t>(tokens) * kHidden);
         std::vector<std::uint16_t> residual(static_cast<std::size_t>(tokens) * kHidden);
@@ -732,7 +745,9 @@ Stats measure_graph(BenchmarkState& state, const BodyTimedGraph& graph, CacheSta
 
 std::vector<Result> run_point(BenchmarkWeights& fixture, CodecProfile profile, std::int32_t tokens,
                               const Options& options, cudaStream_t stream) {
-    BenchmarkState state(fixture, profile, tokens, options.distribution, options.seed);
+    fixture.set_policy(options.policy);
+    BenchmarkState state(fixture, profile, tokens, options.distribution, options.seed,
+                         options.policy);
 
     // Match the production graph lifecycle: materialize eagerly, capture from a
     // reset state, instantiate, then prime one replay before configured warmup.

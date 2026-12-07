@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/sparse_moe.h"
+#include "ops/common/rowsplit_a8_quantize.h"
 
 #include <cuda_runtime.h>
 
@@ -21,13 +22,28 @@ inline constexpr std::int32_t kSparseMoePrefillQ8Q8Min      = 20;
 inline constexpr std::int32_t kSparseMoePrefillWideMin      = 768;
 inline constexpr std::int32_t kSparseMoePrefillSliceMax     = 4096;
 inline constexpr std::int32_t kSparseMoeRouteTileTokens     = 8;
+// With an AllowA8 permission the routed Q4 gate/up and Q5/Q6 down quantize their activation from
+// this many columns of a slice on (op-development.md section 6.4).
+inline constexpr std::int32_t kSparseMoeA8MinTokens = 129;
 // 257 logits padded to a 16-byte-aligned per-token stride.
 inline constexpr std::int32_t kSparseMoeRouterScoreRows = 260;
+
+// Whether the routed gate/up and down take the A8 route for slices of at least
+// kSparseMoeA8MinTokens columns; a function of the weights' codecs and permissions alone.
+struct SparseMoePrefillA8 {
+    bool gate_up = false;
+    bool down    = false;
+};
+
+[[nodiscard]] SparseMoePrefillA8 sparse_moe_prefill_a8(QType routed_gate_up, QType routed_down,
+                                                       LinearPolicy gate_up_policy,
+                                                       LinearPolicy down_policy) noexcept;
 
 struct SparseMoePrefillPlan {
     std::int32_t tokens         = 0;
     std::int32_t slice_tokens   = 0;
     std::size_t workspace_bytes = 0;
+    SparseMoePrefillA8 a8;
 };
 
 struct SparseMoePrefillWorkspace {
@@ -65,11 +81,17 @@ struct SparseMoePrefillWorkspace {
     Tensor grouped_io;
     Tensor routed_storage;
     Tensor routed_sum;
+
+    // A8 scratch (empty without the permission): the quantized layer input [2048, T] and the
+    // quantized routed SwiGLU output [512, 8 T], each with its per-64-column group scales.
+    A8G64Activation x_a8;
+    A8G64Activation act_a8;
 };
 
 template <class Arena>
 SparseMoePrefillWorkspace allocate_sparse_moe_prefill_workspace(Arena& arena,
-                                                                std::int32_t capacity_tokens) {
+                                                                std::int32_t capacity_tokens,
+                                                                SparseMoePrefillA8 a8 = {}) {
     SparseMoePrefillWorkspace out;
     const std::int32_t assignments = 8 * capacity_tokens;
     const std::int32_t route_tiles =
@@ -104,14 +126,22 @@ SparseMoePrefillWorkspace allocate_sparse_moe_prefill_workspace(Arena& arena,
 
     out.routed_storage = arena.alloc(DType::BF16, {512, assignments}, 256);
     out.routed_sum     = Tensor(out.routed_storage.data, DType::FP32, {2048, capacity_tokens});
+    if (a8.gate_up && capacity_tokens >= kSparseMoeA8MinTokens) {
+        out.x_a8 = allocate_a8_g64_activation(arena, 2048, capacity_tokens);
+    }
+    if (a8.down && capacity_tokens >= kSparseMoeA8MinTokens) {
+        out.act_a8 = allocate_a8_g64_activation(arena, 512, assignments);
+    }
     return out;
 }
 
 [[nodiscard]] bool sparse_moe_uses_prefill(std::int32_t tokens, QType routed_gate_up,
                                            QType routed_down) noexcept;
-[[nodiscard]] std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens);
+[[nodiscard]] std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens,
+                                                             SparseMoePrefillA8 a8 = {});
 [[nodiscard]] SparseMoePrefillPlan
-resolve_sparse_moe_prefill_plan(std::int32_t tokens, QType routed_gate_up, QType routed_down);
+resolve_sparse_moe_prefill_plan(std::int32_t tokens, QType routed_gate_up, QType routed_down,
+                                SparseMoePrefillA8 a8 = {});
 
 void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
