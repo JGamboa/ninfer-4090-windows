@@ -3,6 +3,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "core/weight.h"
 
 #include <cuda_runtime.h> // cudaStream_t
 
@@ -69,5 +70,30 @@ void hyper_connection_gates(const Tensor& down, const Tensor& inject_logits, std
  */
 void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& state,
                              cudaStream_t stream);
+
+/**
+ * Whether `hyper_gated_residual` implements this gated residual: Q8_G32_FP16 RowSplit down [256,8192]
+ * and up [8192,256] mixers, an absent or BF16 inject mixer [4,8192], and 1 <= tokens <= 8. Other
+ * weights or wider calls compose the Ops above with ordinary projections.
+ */
+bool hyper_gated_residual_supported(const Weight& down, const Weight* inject, const Weight& up,
+                                    std::int32_t tokens);
+
+/**
+ * One complete gated residual for the narrow-T Qwen4 geometry (S=4, H=2048, R=256), in two launches
+ * and without materializing N:
+ *
+ *   inv, hidden = SiLU(D . N / S), c = 2 sigmoid((B . N) / S)     (`inject` omitted when `inject_weight`
+ *   mixed       = hyper_connection_mix(N, U . hidden)              is null; pass an empty Tensor)
+ *
+ * with the arithmetic order and BF16 rounding points of the composed route, so `mixed`, `hidden`
+ * and `inject` are bitwise equal to grouped_rmsnorm + linear + hyper_connection_gates + linear +
+ * hyper_connection_mix. `x` is BF16 [8192,T], `norm_weight` BF16 [8192]; `hidden` (BF16 [256,T]) and
+ * `inv_rms` (FP32 [4,T]) are caller scratch; `mixed` is BF16 [2048,T]; `inject` is FP32 [4,T].
+ * No operand may overlap another.
+ */
+void hyper_gated_residual(const Tensor& x, const Tensor& norm_weight, const Weight& down,
+                          const Weight* inject_weight, const Weight& up, float eps, Tensor& hidden,
+                          Tensor& inv_rms, Tensor& inject, Tensor& mixed, cudaStream_t stream);
 
 } // namespace ninfer::ops
