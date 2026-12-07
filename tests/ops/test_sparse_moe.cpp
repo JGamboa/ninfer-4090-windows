@@ -1,6 +1,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/sparse_moe.h"
 
+#include "ops/a8_g64_reference.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -375,8 +376,13 @@ std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
                                       const std::vector<HostExpert>& experts,
                                       const quantized_weight::PackedWeight& shared_gate_up,
                                       const quantized_weight::PackedWeight& shared_down,
-                                      const RoutePattern& intended_route) {
+                                      const RoutePattern& intended_route, bool a8) {
     const std::vector<double> x(input.begin(), input.end());
+    // The A8 routed banks (op-development.md section 6.4) multiply the activation quantized per
+    // 64 columns: the layer input for gate/up and the BF16 SwiGLU output for down. The router
+    // and the shared expert keep the represented BF16 input.
+    const std::vector<double> routed_x =
+        a8 ? a8_g64_dequantized(bf16_bits(input), kHidden, 1) : x;
     std::vector<double> scores(kExperts + 1);
     parallel_rows(kExperts + 1,
                   [&](std::int32_t row) { scores[row] = dot_fp64(router, row, kHidden, x); });
@@ -406,10 +412,19 @@ std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
         routed_activation[route].resize(kIntermediate);
         const HostExpert& expert = find_expert(experts, selected[route]);
         parallel_rows(kIntermediate, [&](std::int32_t row) {
-            const double gate = dot_fp64(expert.gate_up.dequant, row, kHidden, x);
-            const double up   = dot_fp64(expert.gate_up.dequant, kIntermediate + row, kHidden, x);
+            const double gate = dot_fp64(expert.gate_up.dequant, row, kHidden, routed_x);
+            const double up =
+                dot_fp64(expert.gate_up.dequant, kIntermediate + row, kHidden, routed_x);
             routed_activation[route][row] = (gate / (1.0 + std::exp(-gate))) * up;
         });
+        if (a8) {
+            // The BF16 SwiGLU output is the quantizer's input.
+            std::vector<float> rounded(kIntermediate);
+            for (int i = 0; i < kIntermediate; ++i) {
+                rounded[i] = static_cast<float>(routed_activation[route][i]);
+            }
+            routed_activation[route] = a8_g64_dequantized(bf16_bits(rounded), kIntermediate, 1);
+        }
     }
 
     std::vector<double> shared_activation(kIntermediate);
@@ -440,6 +455,7 @@ struct CodecProfile {
     QType routed_down;
     std::span<const std::int32_t> token_cases;
     bool verify_graph_replay;
+    bool a8 = false; // AllowA8 on both routed banks
 };
 
 class SparseMoeFixture {
@@ -490,7 +506,12 @@ public:
         for (int pattern = 0; pattern < static_cast<int>(kRoutePatterns.size()); ++pattern) {
             references_.push_back(sparse_moe_oracle(inputs_[pattern], residuals_[pattern], router_,
                                                     experts_, shared_gate_host_, shared_down_host_,
-                                                    kRoutePatterns[pattern]));
+                                                    kRoutePatterns[pattern], false));
+            if (profile.a8) {
+                a8_references_.push_back(sparse_moe_oracle(
+                    inputs_[pattern], residuals_[pattern], router_, experts_, shared_gate_host_,
+                    shared_down_host_, kRoutePatterns[pattern], true));
+            }
         }
     }
 
@@ -505,7 +526,9 @@ public:
                       input.begin() + static_cast<std::size_t>(token) * kHidden);
             std::copy(residuals_[pattern].begin(), residuals_[pattern].end(),
                       residual.begin() + static_cast<std::size_t>(token) * kHidden);
-            std::copy(references_[pattern].begin(), references_[pattern].end(),
+            // Slices narrower than kSparseMoeA8MinTokens keep the A16 routes.
+            const auto& source = profile_.a8 && tokens >= 129 ? a8_references_ : references_;
+            std::copy(source[pattern].begin(), source[pattern].end(),
                       reference.begin() + static_cast<std::size_t>(token) * kHidden);
         }
 
@@ -524,11 +547,14 @@ public:
             routed_down_.weight(),
             shared_gate_.weight(),
             shared_down_device_.weight(),
+            profile_.a8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only,
+            profile_.a8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only,
         };
         Tensor x(device_input.p, DType::BF16, {kHidden, tokens});
         Tensor destination(destination_storage.data(), DType::BF16, {kHidden, tokens});
         const std::size_t workspace_bytes = ops::sparse_moe_workspace_capacity_bytes(
-            weights.routed_gate_up.qtype, weights.routed_down.qtype, tokens, tokens);
+            weights.routed_gate_up.qtype, weights.routed_down.qtype, weights.routed_gate_up_policy,
+            weights.routed_down_policy, tokens, tokens);
         WorkspaceArena workspace(workspace_bytes);
 
         if (graph_replay) {
@@ -606,24 +632,29 @@ private:
     quantized_weight::PackedWeight shared_gate_host_;
     quantized_weight::PackedWeight shared_down_host_;
     std::vector<std::vector<double>> references_;
+    std::vector<std::vector<double>> a8_references_;
 };
 
 int run_profile(const CodecProfile& profile) {
     SparseMoeFixture fixture(profile);
     int failures        = 0;
     std::size_t witness = 0;
+    const ops::LinearPolicy policy =
+        profile.a8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only;
     for (std::size_t index = 0; index < profile.token_cases.size(); ++index) {
         const std::int32_t tokens = profile.token_cases[index];
         witness =
             std::max(witness, ops::sparse_moe_workspace_capacity_bytes(
-                                  profile.routed_gate_up, profile.routed_down, tokens, tokens));
+                                  profile.routed_gate_up, profile.routed_down, policy, policy,
+                                  tokens, tokens));
         // Decode starts with the exact top-8 boundary tie; multi-token cases cycle the tie,
         // high/low expert ids, and a different ordering of the same experts.
         failures +=
             fixture.run(tokens, index == 0 ? 1 : 0, profile.verify_graph_replay && index == 1);
     }
     const std::size_t interval = ops::sparse_moe_workspace_capacity_bytes(
-        profile.routed_gate_up, profile.routed_down, 1, profile.token_cases.back());
+        profile.routed_gate_up, profile.routed_down, policy, policy, 1,
+        profile.token_cases.back());
     if (interval != witness) {
         std::cerr << profile.name << ": interval workspace capacity missed a route witness\n";
         ++failures;
@@ -646,10 +677,14 @@ int main() {
     constexpr std::array<std::int32_t, 6> kQ4Q5Tokens{{1, 2, 46, 47, 768, 4097}};
     constexpr std::array<std::int32_t, 5> kQ4Q6Tokens{{1, 2, 46, 47, 768}};
     constexpr std::array<std::int32_t, 5> kQ8Q8Tokens{{1, 2, 19, 20, 768}};
-    const std::array<CodecProfile, 3> profiles{{
+    constexpr std::array<std::int32_t, 6> kA8Tokens{{1, 47, 129, 300, 768, 4096}};
+    constexpr std::array<std::int32_t, 4> kA8Q6Tokens{{47, 129, 300, 768}};
+    const std::array<CodecProfile, 5> profiles{{
         {"sparse_moe q4+q5 a16", QType::Q4_G64_FP16, QType::Q5_G64_FP16, kQ4Q5Tokens, true},
         {"sparse_moe q4+q6 a16", QType::Q4_G64_FP16, QType::Q6_G64_FP16, kQ4Q6Tokens, false},
         {"sparse_moe q8+q8 a16", QType::Q8_G32_FP16, QType::Q8_G32_FP16, kQ8Q8Tokens, false},
+        {"sparse_moe q4+q5 a8", QType::Q4_G64_FP16, QType::Q5_G64_FP16, kA8Tokens, true, true},
+        {"sparse_moe q4+q6 a8", QType::Q4_G64_FP16, QType::Q6_G64_FP16, kA8Q6Tokens, false, true},
     }};
 
     int failures = 0;

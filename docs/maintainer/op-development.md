@@ -468,6 +468,26 @@ BF16 values the composed Ops would store, so it may quantize them where they are
 RMSNorm row kernel, the gate/up epilogue) instead of storing them. Its suite checks the FP64 oracle
 of that composition and bitwise equality with the composed Ops on both sides of the boundary.
 
+### 6.5 Documented activation quantization: Q8 A8G32 and the routed MoE banks
+
+Two more profiles follow section 6.4's rules (permission from every use, at least 129 columns, the
+oracle applies the documented quantization to the represented activation and keeps the A16
+criterion).
+
+**Q8 A8G32** (`Linear` out-proj [2048,4096], the single-parent Q8 `gdn_input_proj` and
+`attn_input_proj`). Q8 weights have 32-value groups, so the activation is quantized per token and
+32-column group, `scale = amax / 127`, `q = rint(x * (127 / amax))` in `[-127, 127]` (the section
+6.4 arithmetic over 32 columns), and the output is `sum_g (w_scale_g * scale_g) * sum(c * q)` with
+the int8 weight codes taken as stored and one FP32 fused multiply-add per group in K order. The
+oracle is `a8_g32_dequantized` in `tests/ops/a8_g64_reference.h`.
+
+**Routed MoE banks** (`sparse_moe`, Q4 gate/up with Q5/Q6 down). `SparseMoeWeights` carries one
+permission per routed bank. With `AllowA8` the layer input is quantized per token and 64-column
+group for the gate/up, and the BF16 SwiGLU output (the quantizer's input, so a semantic rounding
+boundary) is quantized the same way for the down. The router and the shared expert keep the BF16
+input. Slices narrower than 129 columns (the adaptive route included) keep the A16 kernels. The
+oracle applies both quantizations in FP64 (`tests/ops/test_sparse_moe.cpp`).
+
 ## 7. Performance evidence
 
 An Op microbenchmark measures the public semantic operation at an exact shape, format, layout,

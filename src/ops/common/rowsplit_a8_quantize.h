@@ -26,6 +26,20 @@ A8G64Activation allocate_a8_g64_activation(Allocator& allocator, std::int32_t k,
     return {allocator.alloc(DType::I8, {k, tokens}), allocator.alloc(DType::FP32, {tokens, k / 64})};
 }
 
+// Q8G32 activation (A8G32): the same quantization over 32-column groups, aligned with the 32-value
+// groups of Q8 weights (int8pf, docs/maintainer/op-development.md section 6.5). The scales of
+// group g are contiguous over tokens: FP32 [T, K / 32].
+using A8G32Activation = A8G64Activation;
+
+template <class Allocator>
+A8G32Activation allocate_a8_g32_activation(Allocator& allocator, std::int32_t k,
+                                           std::int32_t tokens) {
+    return {allocator.alloc(DType::I8, {k, tokens}), allocator.alloc(DType::FP32, {tokens, k / 32})};
+}
+
+// x: contiguous BF16 [K, T], K a multiple of 32; `out` allocated for the same K and T.
+void a8_g32_quantize(const Tensor& x, A8G32Activation& out, cudaStream_t stream);
+
 // x: contiguous BF16 [K, T], K a multiple of 64; `out` allocated for the same K and T.
 void a8_g64_quantize(const Tensor& x, A8G64Activation& out, cudaStream_t stream);
 

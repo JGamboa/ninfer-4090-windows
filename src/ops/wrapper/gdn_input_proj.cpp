@@ -12,6 +12,7 @@
 #include "ops/gdn_input_proj/q8/q8_gdn_input_kernels.h"
 #include "ops/linear/t5/t5_project.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_plan.h"
+#include "ops/linear/q8/q8_a8_linear.h"
 #include "ops/linear/fp8/fp8_config.h"
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
@@ -353,6 +354,13 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     require_matrix(z, kZRows, cols, "z");
     require_single_parent_nonoverlap(x, qkv, z);
     require_q8_rowsplit(weight, kRows, "query/key/value/z weight");
+    if (allows_a8(policy) && cols >= detail::kQ8A8MinTokens) {
+        if (workspace == nullptr) {
+            throw std::invalid_argument("gdn_input_proj: the Q8 A8 route requires a workspace");
+        }
+        detail::q8_gdn_input_a8_launch(x, weight, qkv, z, *workspace, stream);
+        return;
+    }
     detail::q8_gdn_input_dispatch(x, weight, qkv, z, stream);
 }
 
@@ -861,7 +869,9 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
             {input_rows, 8192, 4096, parent_rows, input_rows, min_tokens});
         (void)detail::q8_gdn_input_resolve_plan(
             {input_rows, 8192, 4096, parent_rows, input_rows, max_tokens});
-        return 0;
+        return allows_a8(policy) && max_tokens >= detail::kQ8A8MinTokens
+                   ? detail::q8_a8_workspace_bytes(input_rows, max_tokens)
+                   : 0;
     }
     throw std::invalid_argument("gdn_input_proj workspace: unsupported parent profile");
 }

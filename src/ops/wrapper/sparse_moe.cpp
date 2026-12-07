@@ -161,6 +161,8 @@ void validate_weights(const SparseMoeWeights& weights, std::vector<AddressRange>
 } // namespace
 
 std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType routed_down,
+                                                LinearPolicy routed_gate_up_policy,
+                                                LinearPolicy routed_down_policy,
                                                 std::int32_t min_tokens, std::int32_t max_tokens) {
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("sparse_moe workspace: invalid token interval");
@@ -186,7 +188,11 @@ std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up, QType rout
 
     const std::int32_t prefill_interval_first = std::max(min_tokens, prefill_first);
     if (prefill_interval_first <= max_tokens) {
-        required = std::max(required, detail::sparse_moe_prefill_workspace_bytes(max_tokens));
+        required = std::max(required, detail::sparse_moe_prefill_workspace_bytes(
+                                          max_tokens, detail::sparse_moe_prefill_a8(
+                                                          routed_gate_up, routed_down,
+                                                          routed_gate_up_policy,
+                                                          routed_down_policy)));
     }
     return required;
 }
@@ -213,6 +219,9 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
     ranges.push_back(address_range(destination.data, destination.bytes(), "destination"));
     validate_weights(weights, ranges);
 
+    const detail::SparseMoePrefillA8 a8 = detail::sparse_moe_prefill_a8(
+        weights.routed_gate_up.qtype, weights.routed_down.qtype, weights.routed_gate_up_policy,
+        weights.routed_down_policy);
     const bool use_small_t = detail::sparse_moe_uses_small_t(tokens);
     const bool use_prefill = detail::sparse_moe_uses_prefill(tokens, weights.routed_gate_up.qtype,
                                                              weights.routed_down.qtype);
@@ -222,8 +231,8 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
                                 nvtx::Category::Moe, static_cast<std::uint64_t>(tokens));
     std::size_t required = 0;
     if (use_prefill) {
-        required = detail::resolve_sparse_moe_prefill_plan(tokens, weights.routed_gate_up.qtype,
-                                                           weights.routed_down.qtype)
+        required = detail::resolve_sparse_moe_prefill_plan(
+                       tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype, a8)
                        .workspace_bytes;
     } else if (use_small_t) {
         required = detail::resolve_sparse_moe_small_t_plan(tokens, weights.routed_gate_up.qtype,
@@ -244,9 +253,9 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
     auto scope = workspace.scope();
     if (use_prefill) {
         const detail::SparseMoePrefillPlan plan = detail::resolve_sparse_moe_prefill_plan(
-            tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype);
+            tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype, a8);
         const detail::SparseMoePrefillWorkspace views =
-            detail::allocate_sparse_moe_prefill_workspace(workspace, plan.slice_tokens);
+            detail::allocate_sparse_moe_prefill_workspace(workspace, plan.slice_tokens, a8);
         detail::sparse_moe_prefill_launch(x, weights, destination, plan, views, stream);
         return;
     }

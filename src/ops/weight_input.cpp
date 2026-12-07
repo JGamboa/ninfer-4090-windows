@@ -248,7 +248,8 @@ prepare_sparse_moe_weights(const WeightInput& router, const WeightInput& shared_
                   (down_format == QType::Q5_G64_FP16 || down_format == QType::Q6_G64_FP16)) ||
                  (gate_format == QType::Q8_G32_FP16 && down_format == QType::Q8_G32_FP16)),
             "SparseMoe native bank formats are unsupported");
-    return {router_bank.weight, gate_up_bank.weight, down_bank.weight, shared.weight, down.weight};
+    return {router_bank.weight, gate_up_bank.weight, down_bank.weight, shared.weight,
+            down.weight,        gate_up_bank.policy, down_bank.policy};
 }
 
 } // namespace ninfer::ops

@@ -1,4 +1,5 @@
 #include "ops/linear/q8/q8_dispatch.h"
+#include "ops/linear/q8/q8_a8_linear.h"
 #include "ops/linear/q8/q8_shapes.h"
 
 #include <array>
@@ -46,8 +47,20 @@ Q8Launch select_q8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
     return select_q8_a16_launch(n, k, t);
 }
 
+std::size_t q8_linear_workspace_bytes(std::int32_t n, std::int32_t k, LinearPolicy policy,
+                                      std::int32_t max_tokens) {
+    return q8_linear_a8_admits(n, k, max_tokens, policy) ? q8_a8_workspace_bytes(k, max_tokens) : 0;
+}
+
 void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                 cudaStream_t stream) {
+                 WorkspaceArena* workspace, cudaStream_t stream) {
+    if (q8_linear_a8_admits(w.n, w.k, x.ne[1], policy)) {
+        if (workspace == nullptr) {
+            throw std::invalid_argument("q8 linear: the A8 route requires a workspace");
+        }
+        q8_linear_a8_launch(x, w, out, *workspace, stream);
+        return;
+    }
     select_q8_launch(w.n, w.k, x.ne[1], policy)(x, w, out, stream);
 }
 

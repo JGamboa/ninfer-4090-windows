@@ -573,6 +573,47 @@ the choice between prefill speed and context is the user's, not the model's. Wit
 `--prefill-chunk 2048` when the context is 93K or less; with `--kv-host` use 4096 up to 139K tokens
 (2048 up to 241K).
 
+### Int8-activation prefill (A8)
+
+The Q8 attention/GDN projections and the routed Q4/Q5/Q6 expert banks can run their prefill widths
+(129 tokens or more) as int8 tensor-core GEMMs when the artifact grants `AllowA8` to their inputs
+(per-input permission; [Op development](op-development.md) sections 6.4 and 6.5). The official
+artifact does not: `tools/convert/qwen4_a8_override.py` (`--override`) grants it without changing
+any stored word. The router, shared expert, hyper-connection mixers, embedding and head stay A16,
+and decode and MTP/n-gram verification (fewer than 129 columns) are unchanged. Weights are not
+requantized, so only the activation is quantized (dense Q8: per token and 32 columns; MoE: per
+token and 64 columns, the SwiGLU output re-quantized once for the down bank).
+
+Measured on the RTX 4090 (Windows, CUDA 13.4), base binary on the official artifact against the new
+binary on the A8 artifact (the official words copied byte for byte, only the policies differ),
+KV fp8, greedy, no speculation, 64 new tokens, median of 3 alternating runs, prefill tok/s:
+
+| Prompt | Chunk | Device KV | `--kv-host` |
+|---|---|---|---|
+| 10K | 1024 / 2048 | 8.33k to 9.71k (+17 %) / 10.30k to 11.50k (+12 %) | not run |
+| 35K | 1024 / 2048 | 8.91k to 9.68k (+9 %) / 10.40k to 11.70k (+13 %) | 7.20k to 7.80k (+8 %) / 8.75k to 9.69k (+11 %) |
+| 70K | 1024 / 2048 | 8.16k to 8.97k (+10 %) / 9.40k to 10.60k (+13 %) | 6.29k to 6.72k (+7 %) / 7.76k to 8.51k (+10 %) |
+
+Decode is unchanged (median within 0.3 % at every point: 159.1 to 158.8, 155.0 to 155.0, 149.7 to
+149.8 tok/s; an earlier single-run -2.8 % was noise). The 10K chunk-1024 base median includes one
+cold-cache run. Where the time goes: at chunk 1024 a routed expert sees only about 32 tokens, so the
+MoE route is bounded by weight decode and latency, not by tensor cores, and the Op gain there is
+5-6 % (trace-like cold, Q4+Q5, 1024 to 2048 tokens); the dense Q8 projections gain about 25 %
+(Linear [2048, 4096], T=1024: 137 to 102 us including quantization). That is why a larger chunk
+benefits more.
+
+Quality (same artifacts): quick perplexity corpus, KV fp8, 5.338140 official against 5.342319 A8
+(+0.08 %). Greedy text: the short chat answer is identical; the 8.9K code-edit and the 10K
+free-form prompt differ after a few tokens (near-tied tokens; both answers are coherent). Needle
+prompts of 42K and 98K tokens (the 98K one at `--max-context 106496`, device KV) answer correctly with
+both artifacts; at 98K prefill is 7.66k against 8.31k tok/s (+8 %).
+
+Not recovered by A8, from the 35K whole-inference nsys profile of the base binary (about 3.8 s busy):
+the hyper-connection `down` mixer ([256, 8192], 421 ms) runs on only 32 CTAs and is the largest
+single dense item; its fix is a tile choice (r32_c64 for T of 896 or more), not an A8 route.
+MoE gate/up Q4 is 796 ms and down 311 ms of the same profile. The A8 artifact is opt-in because
+it changes prefill numerics.
+
 ### Host-resident KV: PCIe measurement
 
 `bench/host_kv/host_kv_read_bench.cu` (CUDA runtime only; RTX 4090, PCIe 4.0 x16, Windows,

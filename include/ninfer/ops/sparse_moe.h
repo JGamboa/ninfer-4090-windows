@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/linear.h"
 
 #include <cuda_runtime.h>
 
@@ -17,6 +18,11 @@ struct SparseMoeWeights {
     Weight routed_down;
     Weight shared_gate_up;
     Weight shared_down;
+    // The activation permission of the routed banks (docs/maintainer/op-development.md section
+    // 6.4): with AllowA8, a Q4 gate/up quantizes x and a Q5/Q6 down quantizes the SwiGLU output
+    // per token and 64-column group from 129 columns on. The shared expert stays A16.
+    LinearPolicy routed_gate_up_policy = LinearPolicy::A16Only;
+    LinearPolicy routed_down_policy    = LinearPolicy::A16Only;
 };
 
 enum class SparseMoeEpilogue : std::uint8_t {
@@ -44,6 +50,8 @@ struct SparseMoeHints {
  */
 [[nodiscard]] std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up,
                                                               QType routed_down,
+                                                              LinearPolicy routed_gate_up_policy,
+                                                              LinearPolicy routed_down_policy,
                                                               std::int32_t min_tokens,
                                                               std::int32_t max_tokens);
 
