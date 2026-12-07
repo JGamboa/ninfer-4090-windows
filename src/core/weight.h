@@ -18,6 +18,7 @@ enum class QType : std::uint16_t {
     FP8_E4M3FN_ROW_BF16 = 8,
     FP8_E4M3FN          = 9,  // raw E4M3FN words; any multiplier is bound separately
     T5_G128_FP16        = 10, // Prism ternary codes, scaled base-3 (TernaryRowK128)
+    IQ4_NL_G32_FP16     = 11, // llama.cpp IQ4_NL: 4-bit codebook indices, FP16 scale per 32 (Iq4NlRow)
 };
 
 enum class QuantLayout : std::uint16_t {
@@ -26,6 +27,7 @@ enum class QuantLayout : std::uint16_t {
     BlockScaleK16M128x4 = 2,
     RowScale            = 3,
     TernaryRowK128      = 4,
+    Iq4NlRow            = 5, // rows of 18-byte IQ4_NL blocks; the Qwen4 PLE table, not a Linear weight
 };
 
 struct Weight {

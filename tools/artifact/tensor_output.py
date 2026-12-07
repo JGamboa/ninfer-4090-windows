@@ -10,12 +10,14 @@ import torch
 
 from .codecs.direct import encode_direct
 from .codecs.fp8_row import encode_fp8_row_scaled
+from .codecs.iq4_nl import encode_iq4_nl
 from .codecs.nvfp4 import encode_nvfp4
 from .codecs.row_split import encode_row_split, split_row_planes
 from .codecs.ternary import encode_ternary
 from .formats import (
     DirectFormat,
     Fp8RowFormat,
+    Iq4NlFormat,
     Nvfp4Format,
     QuantFormat,
     TernaryFormat,
@@ -23,6 +25,7 @@ from .formats import (
 )
 from .layouts import (
     block_scale_geometry,
+    iq4_nl_geometry,
     row_scale_geometry,
     row_split_geometry,
     ternary_geometry,
@@ -121,6 +124,12 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_plane_offset + row_begin * g.scale_row_bytes,
                 block[local.scale_plane_offset :],
+            )
+        elif isinstance(self.format, Iq4NlFormat):
+            g = iq4_nl_geometry(self.format, obj.shape)
+            self.write_bytes(
+                row_begin * g.row_bytes,
+                encode_iq4_nl(codes, scales, (rows, k), self.format),
             )
         elif isinstance(self.format, Nvfp4Format):
             if row_begin % 128 or rows % 128 or weight_divisor is None:

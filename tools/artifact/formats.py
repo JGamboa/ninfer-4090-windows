@@ -62,8 +62,30 @@ class TernaryFormat:
         return k // 64 * 13
 
 
+#: The 16 nonlinear IQ4_NL levels; code ``c`` in ``[0, 15]`` decodes to ``IQ4_NL_LEVELS[c] * scale``.
+#: The table is llama.cpp's ``kvalues_iq4nl`` (ggml-org/llama.cpp, MIT; ggml-common.h).
+IQ4_NL_LEVELS = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+
+
+@dataclass(frozen=True, slots=True)
+class Iq4NlFormat:
+    """Nonlinear 4-bit codes in 32-value blocks, one binary16 multiplier per block.
+
+    A block is 18 bytes, ggml's ``block_iq4_nl``: the binary16 scale ``d`` (little endian), then 16
+    bytes ``qs`` where the low nibble of ``qs[j]`` is the code of block element ``j`` and the high
+    nibble that of element ``j + 16``. A row is its consecutive blocks, so one row is one
+    contiguous byte range (``iq4_nl_row_v1``).
+    """
+
+    name: str
+    group_size: int
+
+    def row_bytes(self, k: int) -> int:
+        return k // self.group_size * 18
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | TernaryFormat
+    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | TernaryFormat | Iq4NlFormat
 )
 
 
@@ -80,6 +102,7 @@ Q8_G32_FP16 = QuantFormat("q8_g32_fp16", 8, 32, -127, 127)
 NVFP4 = Nvfp4Format("nvfp4", 16)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16")
 T5_G128_FP16 = TernaryFormat("t5_g128_fp16", 128)
+IQ4_NL_G32_FP16 = Iq4NlFormat("iq4_nl_g32_fp16", 32)
 
 
 DIRECT_FORMATS = MappingProxyType(
@@ -93,6 +116,7 @@ FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16.name: FP8_E4M3FN_ROW_BF1
 TERNARY_FORMATS = MappingProxyType(
     {item.name: item for item in (T5_G128_FP16,)}
 )
+IQ4_NL_FORMATS = MappingProxyType({IQ4_NL_G32_FP16.name: IQ4_NL_G32_FP16})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -100,6 +124,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **TERNARY_FORMATS,
+        **IQ4_NL_FORMATS,
     }
 )
 
@@ -184,17 +209,21 @@ __all__ = [
     "NVFP4",
     "FP8_E4M3FN_ROW_BF16",
     "T5_G128_FP16",
+    "IQ4_NL_G32_FP16",
+    "IQ4_NL_LEVELS",
     "DIRECT_FORMATS",
     "QUANT_FORMATS",
     "NVFP4_FORMATS",
     "FP8_ROW_FORMATS",
     "TERNARY_FORMATS",
+    "IQ4_NL_FORMATS",
     "NUMERIC_FORMATS",
     "DirectFormat",
     "QuantFormat",
     "Nvfp4Format",
     "Fp8RowFormat",
     "TernaryFormat",
+    "Iq4NlFormat",
     "NumericFormat",
     "get_format",
     "decode_e2m1_word",
