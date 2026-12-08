@@ -33,6 +33,12 @@ This is a downstream port. Full credit to the original authors:
 - **[sybrix/qwen3.8-flash-next-ninfer](https://github.com/sybrix/qwen3.8-flash-next-ninfer)** —
   Apache-2.0, pinned at `a2fd69b`: the NInfer port of Qwen4 (`qwen4_exp`) whose hyper-connection,
   PLE and query-sparse-attention Ops, PLE host row gather, converter recipe and parameter names this branch adapts for Qwen4-35B-A3B.
+- **[iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all)** — Apache-2.0, pinned at
+  `dab19476`: the L2 weight read-ahead of a decode pass (`include/ninfer/ops/weight_read_ahead.h`,
+  `src/ops/launcher/weight_read_ahead.cu`, `src/ops/wrapper/weight_read_ahead.cpp`,
+  `src/models/qwen3_5/state/read_ahead_lanes.{h,cpp}`). Each carries a provenance line; the choice
+  of spans per layer in `text_hyper.cpp` follows the idea of its Qwen4 executor and is written for
+  this tree's parameters.
 - **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)** — MIT: the IQ4_NL level table
   `kvalues_iq4nl`, the `block_iq4_nl` byte layout and the scale-search idea behind the optional
   Qwen4 PLE IQ4_NL table (`tools/artifact/formats.py`, `tools/artifact/codecs/iq4_nl.py`,
@@ -1608,3 +1614,14 @@ three runs) even though the KV pool and a lane were free. With one decoding lane
 `--device-state-slots 4` it is admitted at once (queue 38 ms) and the pool stays at 786,432 tokens; 6 slots
 also admit it but shrink the pool to 769,792 tokens (each slot is 154 MiB of GDN state). I did not trace why
 the default gates it. The 3x256K Bonsai launchers use `--device-state-slots 4 --decode-rounds-per-prefill 4`.
+
+## Qwen4 decode: L2 weight read-ahead from ninfer-all (2026-12-08)
+
+Adapted the weight read-ahead of iamwavecut/ninfer-all@dab19476 (Apache-2.0): a side-stream kernel reads
+the next kernels' dense weights into the L2 cache while the step's own kernels leave the memory idle
+(`ops::weight_read_ahead`, `Qwen4State::read_ahead()`, the per-layer spans in `text_hyper.cpp`;
+`docs/maintainer/qwen4-model.md`, "Weight read-ahead (L2) in decode"). RTX 4090, `qwen4_35b_a3b.ninfer`,
+greedy, KV fp8, one binary on/off, median of three: decode 189.5 -> 199.4 tok/s (+5.2 %) on the short chat and
+178.2 -> 187.2 (+5.0 %) after the 8K prompt, byte-identical text. MTP verify rounds (2 or 3 columns) lose
+5-8 % with it, so it launches only in a call of one column. That explains about 15 % of the 185 -> 250 tok/s
+gap to ninfer-all (+10 of 65 tok/s); the rest is elsewhere.

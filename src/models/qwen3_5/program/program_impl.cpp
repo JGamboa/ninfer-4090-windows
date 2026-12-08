@@ -169,6 +169,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         qwen4_runtime->mtp_index_pages   = qwen4_state->mtp_index_pages();
         qwen4_runtime->mtp_pooled_pages  = qwen4_state->mtp_pooled_index_pages();
         qwen4_runtime->stream_ones       = qwen4_state->stream_ones();
+        qwen4_runtime->read_ahead        = &qwen4_state->read_ahead();
     }
     if (plan.context_cache.host_state_slots != 0) {
         const std::uint64_t host_state_bytes =

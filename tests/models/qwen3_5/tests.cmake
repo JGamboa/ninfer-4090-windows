@@ -158,6 +158,11 @@ ninfer_add_test(ninfer_qwen3_5_ple_rows_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ple_rows.cpp"
   LIBRARIES ninfer_model_runtime)
 
+# Qwen4 weight read-ahead lanes: span geometry (host) and the lane lifecycle inside a CUDA Graph.
+ninfer_add_test(ninfer_qwen3_5_read_ahead_lanes_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_read_ahead_lanes.cpp"
+  LIBRARIES ninfer_model_runtime)
+
 include("${CMAKE_CURRENT_LIST_DIR}/qwen4_state_tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/qwen4_vision_tests.cmake")
 

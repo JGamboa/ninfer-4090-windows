@@ -550,6 +550,10 @@ This repository descends from a chain of ports; each added what the next one bui
   converter recipe for Qwen4-35B-A3B on the RTX 4090. Adapted so far: the `hyper_connection`, `ple` and `qsa` Ops, the `ple_rows` host hashing, the `qwen4` converter recipe and the model parameter names, and the structure of the MTP draft stem (hidden/embedding projections,
   one hyper-connection block on the draft cache, final stream mixer).
   Every file derived from it carries a provenance line at the top.
+- [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) (Apache-2.0, pinned at
+  `dab19476`) — the L2 weight read-ahead of a decode pass (`ops::weight_read_ahead`, its two-lane
+  turn-taking launch and the per-layer span choice), adapted for the Qwen4 decode of this branch.
+  Every file derived from it carries a provenance line at the top.
 - [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) — the IQ4_NL format of the
   optional Qwen4 PLE table (`tools/convert/qwen4_ple_iq4_override.py`): the 16-level table
   `kvalues_iq4nl` and the 18-byte `block_iq4_nl` layout from `ggml-common.h`, and the idea of its

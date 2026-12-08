@@ -2,12 +2,15 @@
 
 #include "core/tensor.h"
 #include "models/qwen3_5/execution/qsa_cache.h"
+#include "models/qwen3_5/state/read_ahead_lanes.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <span>
 
 namespace ninfer::models::qwen3_5::execution {
+
+using qwen3_5::ReadAheadLanes;
 
 /**
  * PLE inputs the Program (state owner) provides to the text execution. Qwen4 has one PLE layer
@@ -55,6 +58,9 @@ struct Qwen4Runtime {
     // is a kernel (zero, then a unit injection) so CUDA Graph updates stay legal across
     // workspace layouts; absent, it is a strided copy (prefill, eager decode).
     Tensor stream_ones;
+    // The decode passes' weight read-ahead lanes (Program state, state/read_ahead_lanes.h); null
+    // where a pass has none (it then launches nothing).
+    ReadAheadLanes* read_ahead = nullptr;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

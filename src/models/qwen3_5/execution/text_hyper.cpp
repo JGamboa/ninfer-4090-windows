@@ -51,6 +51,63 @@ std::size_t linear_scratch(const LinearParameters& p, std::int32_t first, std::i
                                                 first, last);
 }
 
+// ---- Weight read-ahead spans ------------------------------------------------------------------
+// Derived from iamwavecut/ninfer-all@dab19476 (Apache-2.0): src/models/qwen4_exp/executor.cpp
+// (read_ahead_spans and the per-layer launch of run_segment).
+// Changes: the spans come from this tree's Parameters (gated residuals, mixer projections with the
+// QSA indexer key, router and shared expert Weights); a layer launches its own tail and the next
+// layer's head; the launch is a decode step of one column only.
+// The device weights one layer's decode kernels stream from DRAM that fit the L2 cache beside the
+// step: the dense operands (gated residuals, mixer projections, router, shared expert). The routed
+// experts are chosen on the device by the router and are not read ahead.
+
+void add_spans(ReadAheadSpans& spans, const GatedResidualParameters& p) {
+    spans.add(p.down.weight);
+    if (p.inject) { spans.add(p.inject->weight); }
+    spans.add(p.up.weight);
+}
+
+void add_spans(ReadAheadSpans& spans, const ops::ProjectionWeights& projection) {
+    if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&projection)) {
+        spans.add(pair->first);
+        spans.add(pair->second);
+    } else {
+        spans.add(std::get<LinearParameters>(projection).weight);
+    }
+}
+
+// What a layer's kernels read from the attention (or GDN) gated residual through the mixer's input
+// projections, in the order they run.
+void add_head_spans(ReadAheadSpans& spans, const BlockParameters& block) {
+    const auto& hyper_b = *block.hyper;
+    add_spans(spans, hyper_b.mixer_residual);
+    if (const auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
+        add_spans(spans, attention->projection);
+        if (attention->indexer) { spans.add(attention->indexer->key.weight); }
+    } else {
+        const auto& gdn = std::get<GdnParameters>(block.mixer);
+        add_spans(spans, gdn.control);
+        add_spans(spans, gdn.projection);
+    }
+}
+
+// What follows them: the mixer's output projection, the MoE gated residual, the router and the
+// shared expert.
+void add_tail_spans(ReadAheadSpans& spans, const BlockParameters& block) {
+    const auto& hyper_b = *block.hyper;
+    if (const auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
+        spans.add(attention->output.weight);
+    } else {
+        spans.add(std::get<GdnParameters>(block.mixer).output.weight);
+    }
+    add_spans(spans, hyper_b.ffn_residual);
+    if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&block.ffn)) {
+        spans.add(moe->router_shared_gate);
+        spans.add(moe->shared_gate_up);
+        spans.add(moe->shared_down);
+    }
+}
+
 } // namespace
 
 void TextContext::hyper_embed(const Tensor& ids, Tensor& x, Tensor& embedded,
@@ -362,7 +419,20 @@ void TextContext::hyper_block(const BlockParameters& block, Tensor& x, Phase ph,
 void TextContext::hyper_layers(Tensor& x, Phase ph) {
     const bool prefill      = ph == Phase::Prefill;
     std::uint32_t ple_index = 0;
-    for (std::size_t layer = 0; layer < parameters_.text.layers.size(); ++layer) {
+    // A decode or verify pass of few columns streams each layer's weights once beside the kernels
+    // that leave the memory idle: at a layer's start a lane reads what the layer's kernels come
+    // to after the mixer's input projections, then the next layer's first ones, into L2.
+    ReadAheadLanes* const lanes = qwen4_ != nullptr ? qwen4_->read_ahead : nullptr;
+    const bool ahead = lanes != nullptr && !prefill && lanes->reads(x.ne[1]);
+    if (ahead) { lanes->begin(); }
+    const std::size_t layer_count = parameters_.text.layers.size();
+    for (std::size_t layer = 0; layer < layer_count; ++layer) {
+        if (ahead) {
+            ReadAheadSpans spans;
+            add_tail_spans(spans, parameters_.text.layers[layer]);
+            if (layer + 1 < layer_count) { add_head_spans(spans, parameters_.text.layers[layer + 1]); }
+            lanes->launch(spans, ctx_.stream);
+        }
         const auto& block  = parameters_.text.layers[layer];
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact = dimension(config_.compact_layer_indices[layer]);
@@ -378,6 +448,8 @@ void TextContext::hyper_layers(Tensor& x, Phase ph) {
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
     }
+    // A capture ends with every stream it forked joined.
+    if (ahead) { lanes->join(ctx_.stream); }
 }
 
 // Derived from sybrix ninfer-flash-next@a2fd69b (Apache-2.0): qwen4_exp_mtp_core, the draft stem

@@ -862,6 +862,49 @@ per token, staging, workspace), not RAM (12 GiB of KV at 1M tokens). MTP (`--dra
 identical output and acceptance statistics at 21K and 65K; MTP above 65K, other prefill chunk sizes
 and contexts beyond 1M were not measured.
 
+### Weight read-ahead (L2) in decode
+
+A decode step streams each layer's dense weights from DRAM once, and between the kernels that do it the
+memory sits idle (most kernels are latency-bound). `ops::weight_read_ahead` (`include/ninfer/ops/
+weight_read_ahead.h`) reads device spans into the L2 cache and discards the values: no tensor, weight or
+state value changes, so the output is bit-identical with and without it. At the start of layer `i` the
+decode pass launches one such kernel on a lane beside its stream with the spans layer `i`'s kernels reach
+after the mixer's input projections (mixer output projection, MoE gated residual `down`/`inject`/`up`,
+router, shared expert) and then layer `i+1`'s first ones (mixer gated residual, the QSA indexer key, the
+attention Q/K/gate/V or the GDN `a`/`b` and `qkv`/`z` projections), in the order the kernels use them, as far
+as the L2 cache holds them. The routed experts are chosen on the device and are not read ahead. One launch
+carries 20 spans and 41-47 MiB of the card's 72 MiB. A kernel of 32 blocks (one per 4 SMs) reads one line per
+thread at a time; two lanes alternate, and a launch that runs late stops when the next one starts (a turn word,
+zeroed at the start of every pass).
+
+Ownership: the lanes (two streams, two events, the 8-byte turn state in the Program's persistent layout) are
+`Qwen4State::read_ahead()`, created at planning, never in the hot path. `hyper_layers` calls `begin()`, one
+`launch()` per layer and `join()`; inside a CUDA Graph capture the lanes fork from the pass's stream and join
+back before the capture ends, so every decode Graph family (including the MTP rounds' target pass) captures,
+updates and replays with them. Cost: 256 B of persistent device memory and two non-blocking streams (the
+startup summary's "free after startup" moves by at most 0.01 GiB; the planned total and KV capacity are
+unchanged). Derived from iamwavecut/ninfer-all@dab19476 (Apache-2.0), see the provenance lines.
+
+Where it applies is decided by measurement. RTX 4090, `qwen4_35b_a3b.ninfer`, greedy, `--kv-dtype fp8`, no
+thinking, one binary with the read-ahead switched on and off (alternating order, median of three decode speeds):
+
+| Workload | Off | On (every call of up to 8 columns) |
+|---|---|---|
+| Decode, short chat, 256 tokens, context 8192 | 189.5 tok/s (189.4-189.6) | 199.4 (198.6-201.0), +5.2 % |
+| Decode after the 8K edit prompt, context 12288 | 178.2 (178.2-178.2) | 187.2 (186.6-187.3), +5.0 % |
+| MTP 2, `--lm-head-draft`, chat (verify of 3 columns) | 288.0 | 274.3 (264.4-276.5), -4.8 % |
+| MTP 2, `--lm-head-draft`, 8K edit | 373.2 | 344.7 (343.5-346.5), -7.6 % |
+| MTP 1 (verify of 2 columns), chat | 247.9 | 229.2 (221.3-232.2), -7.5 % |
+
+Calls of two or more columns read their own weights with less spare bandwidth and the lane takes it from them,
+so only a call of one column (`kReadAheadMaxColumns = 1`) launches; MTP verify rounds, batched decode and
+prefill run as before and their output and speed are unchanged. Generated text was byte-identical with and
+without the read-ahead in every run above (decode, MTP, prefill 8K). Grid size (blocks of the read kernel,
+decode tok/s): 64 blocks 146.5, 43 blocks 198.3, 32 blocks 200.4 (kept), 26 blocks 191, 22 blocks 183, 16
+blocks 147-165; a half-cache budget 194.5 and reading two layers ahead 157 (both worse than one layer).
+Not read ahead: the draft block of an MTP round (one token through one layer) and the output head (379 MiB).
+Not measured: other cards, batched decode with several requests, a conversion with other weight formats.
+
 ## Not yet qualified
 
 DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051

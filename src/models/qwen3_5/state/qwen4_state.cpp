@@ -65,6 +65,8 @@ Qwen4StateLayout plan_qwen4_state(LayoutBuilder& builder, const TextConfig& conf
     out.ones_columns = checked_dimension(ones_columns, "stream broadcast width exceeds int32");
     out.stream_ones =
         builder.add_tensor(DType::FP32, {streams, out.ones_columns}, kAlignment, "Qwen4 stream ones");
+    out.read_ahead_state = builder.add_tensor(DType::I32, {ops::kWeightReadAheadStateWords},
+                                              kAlignment, "Qwen4 weight read-ahead state");
     if (config.ple && record_columns != 0) {
         const auto channels =
             checked_dimension(config.residual_width(), "PLE channel count exceeds int32");
@@ -120,6 +122,8 @@ Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
                        const PagedKVCache& text_kv, const PagedKVCache* mtp_kv,
                        cudaStream_t stream)
     : stream_ones_(layout.stream_ones.bind(backing)) {
+    read_ahead_ = std::make_unique<ReadAheadLanes>(layout.read_ahead_state.bind(backing),
+                                                   kReadAheadMaxColumns, stream);
     for (std::uint32_t index = 0; index < states.ple_layers(); ++index) {
         ple_conv_states_.push_back(states.ple_conv_layer(index));
     }

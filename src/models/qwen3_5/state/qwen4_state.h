@@ -34,6 +34,7 @@
 #include "core/tensor.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/state/decoder_state.h"
+#include "models/qwen3_5/state/read_ahead_lanes.h"
 #include "models/qwen3_5/state/state_image.h"
 #include "ninfer/ops/qsa.h"
 
@@ -41,6 +42,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -79,6 +81,8 @@ struct Qwen4HotCacheLayerLayout {
 
 struct Qwen4StateLayout {
     TensorRegion stream_ones; // FP32 [S, ones_columns]
+    // I32 [ops::kWeightReadAheadStateWords] turn and sink words of the weight read-ahead lanes.
+    TensorRegion read_ahead_state;
     std::vector<Qwen4HotCacheLayerLayout> hot_layers;
     bool hot_stage = false; // the last entry of hot_layers is the shared staging cache
     TensorRegion hot_marker, hot_misses, hot_control;
@@ -131,6 +135,9 @@ public:
     }
     // FP32 [S, ones_columns] of ones.
     [[nodiscard]] const Tensor& stream_ones() const noexcept { return stream_ones_; }
+    // The decode passes' weight read-ahead lanes (read_ahead_lanes.h); inactive on a device whose
+    // L2 cache is too small to hold a layer's weights.
+    [[nodiscard]] ReadAheadLanes& read_ahead() const noexcept { return *read_ahead_; }
     // Host-resident Main KV: per attention layer in compact order the Device block cache, and the
     // state they share. Empty / null without a hot cache.
     // Per-layer caches followed, when `has_hot_stage()`, by the shared prefill staging cache.
@@ -158,6 +165,7 @@ private:
     Tensor mtp_index_pages_;
     Tensor mtp_pooled_index_pages_;
     Tensor stream_ones_;
+    std::unique_ptr<ReadAheadLanes> read_ahead_;
     std::vector<ops::QsaHotCacheLayer> hot_layers_;
     ops::QsaHotCacheScratch hot_scratch_;
     bool hot_stage_ = false;
