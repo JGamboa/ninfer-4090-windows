@@ -8,7 +8,7 @@ Architecture, memory budget and every measurement table are in the
 ## Artifact
 
 [jgamboa/Qwen4-35B-A3B-NInfer-4090](https://huggingface.co/jgamboa/Qwen4-35B-A3B-NInfer-4090):
-three variants, each a pair of files (`<name>.ninfer` plus `<name>.ninfer.part-0001`; keep both files of a
+four variants, each a pair of files (`<name>.ninfer` plus `<name>.ninfer.part-0001`; keep both files of a
 pair in the same folder, the first refers to the second by name). Pick one pair, see
 [Artifact options](#artifact-options). Each file holds text, the vision tower, the official MTP
 layer and an indexed proposal head; the vision tower loads only with `--vision`, the MTP layer and
@@ -23,7 +23,7 @@ hf download jgamboa/Qwen4-35B-A3B-NInfer-4090 --local-dir E:\models\qwen4 `
   --include "qwen4_35b_a3b.ninfer*"
 ```
 
-Replace the pattern with `qwen4_35b_a3b_a8.ninfer*` or `qwen4_35b_a3b_longctx.ninfer*` for the other variants.
+Replace the pattern with `qwen4_35b_a3b_a8.ninfer*`, `qwen4_35b_a3b_longctx.ninfer*` or `qwen4_35b_a3b_lowram.ninfer*` for the other variants.
 
 ### Artifact options
 
@@ -35,12 +35,12 @@ conversion recipe, and each is a separate file pair (the converter writes them w
 |---|---|---|---|
 | `qwen4_35b_a3b.ninfer` (default) | published | the recipe described above | reference figures in this guide; largest context on the GPU 106,496 tokens with MTP 3 + chain |
 | `qwen4_35b_a3b_a8.ninfer` (A8 prefill) | published, same Hugging Face repo | same stored weights; the converter grants the int8-activation route (A8) to the Q8 attention/GDN projections and the routed experts | prefill +9 to +17 % (10K to 70K, device or `--kv-host`, any chunk); decode and memory unchanged; perplexity 5.3423 against 5.3381 (+0.08 %); greedy text can differ after a few tokens on near-ties |
-| IQ4_NL format for the n-gram table (`tools/convert/qwen4_ple_iq4_override.py`) | convert it yourself, not published | the n-gram table is stored in 4-bit blocks instead of FP8; the file goes from 40 to 32 GB, with the same drop in host RAM | perplexity +0.03 %; decode equal; saves host RAM, not VRAM |
+| `qwen4_35b_a3b_lowram.ninfer` (IQ4_NL n-gram table; `tools/convert/qwen4_ple_iq4_override.py`) | published, same Hugging Face repo | the n-gram table is stored in 4-bit blocks instead of FP8; the file goes from 42.9 to 34 GB, with the same drop in host RAM (20.5 to 11.5 GiB) | quick-corpus perplexity 5.3403 against 5.3386 (+0.03 %); decode 292 tok/s chat and 639 tok/s 8K code edit (MTP 3 + chain); 64K needle answered correctly; saves host RAM, not VRAM |
 | `qwen4_35b_a3b_longctx.ninfer` (expert down in Q4; `tools/convert/qwen4_expertdq4_override.py`) | published, same Hugging Face repo | the routed experts' down banks in Q4 instead of Q5/Q6, except layers 34, 38 and 39 (-1.16 GiB on the GPU); `qwen4_expertdq4_all_override.py` converts every layer (-1.34 GiB, not published) | largest context on the GPU (MTP 3 + chain, FP8 KV) 106,496 -> 184,320 tokens (MTP 2, no chain: 140,288 -> 203,776, and 231,424 for all layers); perplexity 5.3587 against 5.3386 (+0.38 %; +0.58 % all layers); decode and prefill equal; greedy text differs from the default on near-ties; needle prompt of 159,825 tokens answered correctly |
 | Dense Q6 (`tools/convert/qwen4_densequant.py`, branch `densequant`) | not published, not merged | dense projections in Q6 instead of Q8 (-367 MB on the GPU) | decode +2 %, prefill -3 to -6 %; not recommended unless the context gain matters |
 
 **MTP weights of 2026-12-07.** Qwen republished the `mtp.*` weights of Qwen/Qwen4-35B-A3B (commit `e45bb95`,
-"Update MTP weights (1207)"); nothing else in the checkpoint changed. All three published pairs carry the
+"Update MTP weights (1207)"); nothing else in the checkpoint changed. All four published pairs carry the
 updated layer. Files converted earlier (for example your own) keep the earlier MTP weights;
 `tools/convert/qwen4_mtp_update.py` swaps only the 28 MTP objects of an existing
 file (default or A8) for the updated layer and leaves the other 1,291 objects identical byte for byte
@@ -66,7 +66,7 @@ The n-gram table is read from the file mapping as text is processed. The first p
 reads from disk (a prefetch hides most of it); a fast NVMe drive or enough free RAM to keep the file
 cached avoids the slowdown.
 
-With little free RAM, convert the table as IQ4_NL instead (about half the host RAM: 11.5 GB for the table, a 34 GB
+With little free RAM, take the low-RAM file (or convert the table as IQ4_NL yourself) (about half the host RAM: 11.5 GB for the table, a 34 GB
 artifact instead of 42.9 GB) using `tools/convert/qwen4_ple_iq4_override.py`, see
 [Weight conversion](weight-conversion.md). It costs a little accuracy: quick-corpus perplexity 5.3416 against
 5.3385 and a different greedy continuation in free-form chat; speed measured the same
