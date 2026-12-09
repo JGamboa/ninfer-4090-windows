@@ -20,7 +20,12 @@ inline constexpr std::int32_t kSparseMoePrefillQ4Q4Min      = 47;
 inline constexpr std::int32_t kSparseMoePrefillQ4Q5Min      = 47;
 inline constexpr std::int32_t kSparseMoePrefillQ4Q6Min      = 47;
 inline constexpr std::int32_t kSparseMoePrefillQ8Q8Min      = 20;
-inline constexpr std::int32_t kSparseMoePrefillWideMin      = 768;
+// First slice width that takes the 64-column (wide) route tile. A routed expert sees about T / 32
+// columns, so below the bound a 32-column tile wastes less of the decode work than a half-empty
+// 64-column one. Measured on the RTX 4090 (Q4+Q5, trace-like, cold): A16 narrow beats wide up to
+// about T = 2048 (1024: 1192 against 1383 us; 2048: equal), while A8 narrow is slower from 768 on.
+inline constexpr std::int32_t kSparseMoePrefillWideMinA16   = 2048;
+inline constexpr std::int32_t kSparseMoePrefillWideMinA8    = 768;
 inline constexpr std::int32_t kSparseMoePrefillSliceMax     = 4096;
 inline constexpr std::int32_t kSparseMoeRouteTileTokens     = 8;
 // With an AllowA8 permission the routed Q4 gate/up and Q4/Q5/Q6 down quantize their activation from

@@ -769,6 +769,21 @@ the hyper-connection `down` mixer ([256, 8192], 421 ms) ran on only 32 CTAs and 
 single dense item (fixed below, not an A8 route). MoE gate/up Q4 is 796 ms and down 311 ms of the
 same profile. The A8 artifact is opt-in because it changes prefill numerics.
 
+#### Routed MoE prefill tile (A16)
+
+The routed gate/up and down GEMMs take a 32-column route tile (4 warps) below
+`kSparseMoePrefillWideMinA16` slice tokens and a 64-column tile (8 warps) from there up; with an `AllowA8`
+permission the bound is `kSparseMoePrefillWideMinA8` (768). A routed expert sees about T / 32 columns, so
+at chunk 1024 the 64-column tile is half empty. Op bench on the RTX 4090 (`ninfer_sparse_moe_bench`, Q4+Q5,
+A16, trace-like, cold, graph replay, full Op, median us, wide / narrow): T = 1024 1383 / 1192, 1280 1499 /
+1288, 1536 1525 / 1444, 1792 1624 / 1552, 2048 1694 / 1681, 2304 1802 / 1799, 3072 2169 / 2243, 4096 2826 /
+2891 (independent routing: 1024 1379 / 1082, 1536 1508 / 1373, 2048 1647 / 1561); A8: wide wins at 768 and
+1024 (1315 / 1389). The A16 bound is therefore 2048. End to end (official artifact, KV fp8, greedy, 64 new
+tokens, alternating runs, prefill tok/s medians, before / after): 10K prompt chunk 1024 9.64k / 10.0k (+3.7 %,
+5 pairs, run-to-run spread about 5 %); 32K edit prompt chunk 1024 10.3k / 10.3k; chunk 2048 and 4096 are
+unchanged by construction. The prefill kernels are latency bound at chunk 1024 (ncu: tensor pipe 19 %, DRAM
+29-37 %, barrier stalls dominant), not tensor or bandwidth bound.
+
 #### Hyper-connection `down` mixer tile (prefill)
 
 The base `select_q8_n256_k8192` used the 32-row tile `r32_c128` below T = 896 and the 64-row tile

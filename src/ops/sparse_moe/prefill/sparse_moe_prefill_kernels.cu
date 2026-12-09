@@ -1665,7 +1665,9 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             scores, ids, alpha, shared_scale, local_rank, tile_counts, tokens);
         CUDA_CHECK(cudaGetLastError());
 
-        const bool wide_plan   = tokens >= kSparseMoePrefillWideMin;
+        const bool wide_plan =
+            tokens >= (plan.a8.gate_up || plan.a8.down ? kSparseMoePrefillWideMinA8
+                                                       : kSparseMoePrefillWideMinA16);
         const int route_job_bn = wide_plan ? 64 : 32;
         // The scan emits one route job per nonempty column tile of an expert, so it cannot
         // emit more than one job per full tile of assignments plus one tail per expert --
