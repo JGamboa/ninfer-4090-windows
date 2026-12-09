@@ -3,7 +3,7 @@
 :: 200000-token context (needs about 2.4 GiB of host RAM for KV on top of the ~21 GiB PLE table),
 :: MTP 3 + n-gram chain, prefill chunk 2048 (at least 212992 starts at chunk 2048 with the chain; 333824 without it).
 :: OpenAI and Anthropic APIs on http://localhost:8080/v1. Guide: docs\qwen4.md
-if "%MODEL%"=="" set MODEL=E:\LLM\qwen4_35b_a3b_mtp1207.ninfer
+if "%MODEL%"=="" set MODEL=E:\LLM\qwen4_35b_a3b_mtp1207_a8.ninfer
 set ROOT=%~dp0..
 set BIN=%ROOT%\build\apps
 set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4

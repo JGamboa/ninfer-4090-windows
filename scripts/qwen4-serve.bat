@@ -5,7 +5,7 @@
 :: 2026-12-07 (all published files do; python -m tools.convert.qwen4_mtp_update updates an older one):
 :: with the earlier MTP weights use --draft-tokens 2.
 :: Device KV starts up to --max-context 106496 with MTP 3 and the chain (docs\qwen4.md).
-if "%MODEL%"=="" set MODEL=E:\LLM\qwen4_35b_a3b_mtp1207.ninfer
+if "%MODEL%"=="" set MODEL=E:\LLM\qwen4_35b_a3b_mtp1207_a8.ninfer
 set ROOT=%~dp0..
 set BIN=%ROOT%\build\apps
 set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4
