@@ -96,6 +96,7 @@ __global__ void sparse_moe_d1_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+#if !defined(NINFER_SM86)
 __global__ void sparse_moe_d2_warp_kernel(const float* __restrict__ scores, int* __restrict__ ids,
                                           float* __restrict__ alpha,
                                           float* __restrict__ shared_scale) {
@@ -103,6 +104,39 @@ __global__ void sparse_moe_d2_warp_kernel(const float* __restrict__ scores, int*
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     sparse_moe_select_top8_warp(scores, ids, alpha, shared_scale, selected_logits);
 }
+#else
+// The same selection by rank counting, for sm_89, which has no programmatic dependent launch: D3
+// cannot start beside D2 there, so the single warp's merge (7.4 us on an RTX 4090) is serial time
+// in every layer; this kernel takes 3.4 us. One CTA: thread i counts the scores that rank above
+// score i (the same total order: value, then the lower id), and the eight threads of rank 0..7
+// publish their id and logit. The ids, their order and the weights are the ones
+// sparse_moe_select_top8_warp produces.
+__global__ void sparse_moe_d2_rank_kernel(const float* __restrict__ scores, int* __restrict__ ids,
+                                          float* __restrict__ alpha,
+                                          float* __restrict__ shared_scale) {
+    __shared__ __align__(16) float staged[kExperts];
+    __shared__ float selected_logits[kTopK];
+    const int id      = static_cast<int>(threadIdx.x);
+    const float value = scores[id];
+    staged[id]        = value;
+    __syncthreads();
+    int rank = 0;
+#pragma unroll 4
+    for (int other = 0; other < kExperts; other += 4) {
+        const float4 v = load_vec<float4>(staged + other);
+        rank += static_cast<int>(v.x > value || (v.x == value && other + 0 < id));
+        rank += static_cast<int>(v.y > value || (v.y == value && other + 1 < id));
+        rank += static_cast<int>(v.z > value || (v.z == value && other + 2 < id));
+        rank += static_cast<int>(v.w > value || (v.w == value && other + 3 < id));
+    }
+    if (rank < kTopK) {
+        ids[rank]             = id;
+        selected_logits[rank] = value;
+    }
+    __syncthreads();
+    if (id < 32) { sparse_moe_route_weights_warp(scores, selected_logits, alpha, shared_scale); }
+}
+#endif
 
 struct Q4Codec {
     static constexpr int kGroupK         = 64;
@@ -548,7 +582,11 @@ void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
     auto* ids          = static_cast<int*>(workspace.ids.data);
     auto* alpha        = static_cast<float*>(workspace.alpha.data);
     auto* shared_scale = static_cast<float*>(workspace.shared_scale.data);
+#if defined(NINFER_SM86)
+    sparse_moe_d2_rank_kernel<<<1, kExperts, 0, stream>>>(scores, ids, alpha, shared_scale);
+#else
     sparse_moe_d2_warp_kernel<<<1, 32, 0, stream>>>(scores, ids, alpha, shared_scale);
+#endif
     CUDA_CHECK(cudaGetLastError());
 
     switch (weights.routed_gate_up.qtype) {

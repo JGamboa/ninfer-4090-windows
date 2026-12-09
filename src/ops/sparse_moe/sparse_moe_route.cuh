@@ -57,6 +57,20 @@ sparse_moe_merge_ranked_runs(SparseMoeRankedValue (&run)[kSparseMoeTopK]) {
     }
 }
 
+// One full warp: the softmax of the eight selected logits (in rank order) and the shared expert's
+// scale.
+__device__ __forceinline__ void sparse_moe_route_weights_warp(const float* scores,
+                                                              const float* selected_logits,
+                                                              float* alpha, float* shared_scale) {
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    float exponential = 0.0f;
+    if (lane < kSparseMoeTopK) { exponential = expf(selected_logits[lane] - selected_logits[0]); }
+    float denominator = warp_reduce_sum(exponential);
+    denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
+    if (lane < kSparseMoeTopK) { alpha[lane] = exponential / denominator; }
+    if (lane == 0) { *shared_scale = sigmoid(scores[kSparseMoeExperts]); }
+}
+
 __device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores, int* ids,
                                                             float* alpha, float* shared_scale,
                                                             float* selected_logits) {
@@ -87,13 +101,7 @@ __device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores,
         }
     }
     __syncwarp();
-
-    float exponential = 0.0f;
-    if (lane < kSparseMoeTopK) { exponential = expf(selected_logits[lane] - selected_logits[0]); }
-    float denominator = warp_reduce_sum(exponential);
-    denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
-    if (lane < kSparseMoeTopK) { alpha[lane] = exponential / denominator; }
-    if (lane == 0) { *shared_scale = sigmoid(scores[kSparseMoeExperts]); }
+    sparse_moe_route_weights_warp(scores, selected_logits, alpha, shared_scale);
 }
 
 } // namespace ninfer::ops::detail
