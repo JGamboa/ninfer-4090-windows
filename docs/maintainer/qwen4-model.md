@@ -779,8 +779,9 @@ A16, trace-like, cold, graph replay, full Op, median us, wide / narrow): T = 102
 1288, 1536 1525 / 1444, 1792 1624 / 1552, 2048 1694 / 1681, 2304 1802 / 1799, 3072 2169 / 2243, 4096 2826 /
 2891 (independent routing: 1024 1379 / 1082, 1536 1508 / 1373, 2048 1647 / 1561); A8: wide wins at 768 and
 1024 (1315 / 1389). The A16 bound is therefore 2048. End to end (official artifact, KV fp8, greedy, 64 new
-tokens, alternating runs, prefill tok/s medians, before / after): 10K prompt chunk 1024 9.64k / 10.0k (+3.7 %,
-5 pairs, run-to-run spread about 5 %); 32K edit prompt chunk 1024 10.3k / 10.3k; chunk 2048 and 4096 are
+tokens, alternating runs, prefill tok/s medians, before / after, artifact with the MTP weights of 2026-12-07,
+chunk 1024): 10K prompt 9.76k / 10.05k (+3.0 %, 8 pairs, run-to-run spread about 5 %); 8K edit prompt 9.93k /
+10.15k (+2.2 %, 4 pairs); 32K edit prompt 10.20k / 10.25k (+0.5 %, 4 pairs); chunk 2048 and 4096 are
 unchanged by construction. The prefill kernels are latency bound at chunk 1024 (ncu: tensor pipe 19 %, DRAM
 29-37 %, barrier stalls dominant), not tensor or bandwidth bound.
 
