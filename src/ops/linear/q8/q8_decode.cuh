@@ -20,16 +20,17 @@ struct Q8DecodeStoreEpilogue {
     }
 };
 
-template <std::int32_t Rows, std::int32_t RowsPerCta, class Output,
+// One activation column (a decode step) against a Q8 G32 weight of K inputs: one warp per output
+// row reads the row's codes and scales straight from global memory, 256 values a phase.
+template <std::int32_t K, std::int32_t Rows, std::int32_t RowsPerCta, class Output,
           class Epilogue = Q8DecodeStoreEpilogue>
-__global__ __launch_bounds__(RowsPerCta * 32,
-                             2) void q8_k2048_decode_kernel(const __nv_bfloat16* __restrict__ x,
-                                                            const std::uint8_t* __restrict__ codes,
-                                                            const std::uint8_t* __restrict__ scales,
-                                                            Output output, Epilogue epilogue = {}) {
+__global__ __launch_bounds__(RowsPerCta * 32, 2) void
+q8_decode_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+                 const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue = {}) {
     static_assert(Rows > 0 && RowsPerCta > 0 && (Rows % RowsPerCta) == 0);
     static_assert(RowsPerCta * 32 <= 1024);
-    constexpr int kK                 = 2048;
+    static_assert(K > 0 && (K % 256) == 0);
+    constexpr int kK                 = K;
     constexpr int kGroup             = 32;
     constexpr int kGroupsPerRow      = kK / kGroup;
     constexpr int kValuesPerLane     = 8;

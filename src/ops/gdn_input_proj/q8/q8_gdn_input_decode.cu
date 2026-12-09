@@ -3,7 +3,7 @@
 
 #include "core/device.h"
 #include "ops/gdn_input_proj/gdn_conv.cuh"
-#include "ops/linear/q8/q8_k2048_decode.cuh"
+#include "ops/linear/q8/q8_decode.cuh"
 
 namespace ninfer::ops::detail {
 namespace {
@@ -59,7 +59,7 @@ void q8_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q
     constexpr int kRowsPerCta = 8;
     static_assert((8192 % kRowsPerCta) == 0 && (4096 % kRowsPerCta) == 0);
     const Output output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};
-    q8_k2048_decode_kernel<kRows, kRowsPerCta>
+    q8_decode_kernel<2048, kRows, kRowsPerCta>
         <<<kRows / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint8_t*>(weight.qdata),
@@ -80,7 +80,7 @@ void q8_gdn_input_decode_conv_snapshot_launch(
                            snapshot_base_slot, query, key, value),
         static_cast<__nv_bfloat16*>(z.data),
     };
-    q8_k2048_decode_kernel<kRows, kRowsPerCta, Output, Q8GdnDecodeConvEpilogue>
+    q8_decode_kernel<2048, kRows, kRowsPerCta, Output, Q8GdnDecodeConvEpilogue>
         <<<kRows / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const std::uint8_t*>(weight.qdata),

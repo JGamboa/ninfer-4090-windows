@@ -1,5 +1,9 @@
 #include "ops/linear/q8/q8_shapes.h"
+#include "ops/linear/q8/q8_decode.cuh"
 #include "ops/linear/q8/q8_ksplit_launch.cuh"
+
+#include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -32,9 +36,36 @@ using C48 = Q8KSplitSchedule<8, 48, 2, Access::Shared, Cache::ca, Cache::cg, Sta
 using C56 = Q8KSplitSchedule<8, 56, 2, Access::Shared, Cache::ca, Cache::cg, Stage::ActiveOnly>;
 using C64 = Q8KSplitSchedule<8, 64, 2, Access::Shared, Cache::ca, Cache::cg, Stage::RuntimeActive>;
 #endif
+
+#if defined(NINFER_SM86)
+// One column, the mixer output projection of a Qwen4 decode step. The K-split tile above spends
+// 15.7 us on it (RTX 4090, in the step, weights read ahead into L2); one warp per row reading its
+// 4096 codes directly takes 5.1 us. 16 rows a CTA is one CTA per SM. An activation column that is
+// not 16-byte aligned keeps the K-split route.
+void launch_q8_decode_r16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    constexpr int kRowsPerCta = 16;
+    if ((reinterpret_cast<std::uintptr_t>(x.data) & 0xfu) != 0) {
+        launch_q8_ksplit<Geometry, 4, C4>(x, weight, out, stream);
+        return;
+    }
+    if (weight.padded_shape[1] != Geometry::kInputRows) {
+        throw std::invalid_argument("q8 decode: padded K differs from the registered geometry");
+    }
+    const Q8ContiguousOutput output{static_cast<__nv_bfloat16*>(out.data), Geometry::kOutputRows};
+    q8_decode_kernel<Geometry::kInputRows, Geometry::kOutputRows, kRowsPerCta>
+        <<<Geometry::kOutputRows / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), output);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
 } // namespace
 
 Q8Launch select_q8_n2048_k4096(std::int32_t tokens) {
+#if defined(NINFER_SM86)
+    if (tokens == 1) return launch_q8_decode_r16;
+#endif
     if (tokens <= 4) return launch_q8_ksplit<Geometry, 4, C4>;
     if (tokens <= 8) return launch_q8_ksplit<Geometry, 8, C8>;
     if (tokens <= 16) return launch_q8_ksplit<Geometry, 16, C16>;
