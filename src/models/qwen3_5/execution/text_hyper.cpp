@@ -24,6 +24,7 @@
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ninfer/ops/zero_fill.h"
 
 #include <algorithm>
 #include <cmath>
@@ -127,7 +128,7 @@ void TextContext::hyper_embed(const Tensor& ids, Tensor& x, Tensor& embedded,
         qwen4_->stream_ones.ne[1] >= t) {
         // Kernel form (zero, then a unit-weight injection, which is exact) keeps CUDA Graph
         // updates legal across workspace layouts.
-        CUDA_CHECK(cudaMemsetAsync(x.data, 0, x.bytes(), s));
+        ops::zero_fill(x.data, x.bytes(), s);
         const Tensor ones = qwen4_->stream_ones.slice(1, 0, t);
         ops::hyper_connection_inject(embedded, ones, x, s);
         return;
@@ -409,7 +410,7 @@ void TextContext::hyper_block(const BlockParameters& block, Tensor& x, Phase ph,
         gated_residual(config_, hyper_b.ffn_residual, x, mixed, &inject, work_, s);
         Tensor y = workspace::hyper_output(work_, config_, T);
         // The FFN Ops only add into a residual: start the branch output from zero.
-        CUDA_CHECK(cudaMemsetAsync(y.data, 0, y.bytes(), s));
+        ops::zero_fill(y.data, y.bytes(), s);
         ffn(mixed, block.ffn, y, next_projection_hints(static_cast<int>(layer)), work_, s);
         ops::hyper_connection_inject(y, inject, x, s);
     }

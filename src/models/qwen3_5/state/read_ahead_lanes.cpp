@@ -4,6 +4,8 @@
 
 #include "core/device.h"
 #include "core/weight_view.h"
+#include "ninfer/ops/weight_read_ahead.h"
+#include "ninfer/ops/zero_fill.h"
 
 #include <cstddef>
 #include <stdexcept>
@@ -80,7 +82,9 @@ bool ReadAheadLanes::launch(const ReadAheadSpans& spans, cudaStream_t stream) {
     }
     if (kept == 0) { return false; }
     // The chain's turn starts from zero in every pass, whatever the pass before it left there.
-    if (launches_ == 0) { CUDA_CHECK(cudaMemsetAsync(state_, 0, 4, stream)); }
+    // A kernel, not a memset node: a memset node in this graph stalls the main branch's first
+    // kernels for hundreds of microseconds while a lane runs.
+    if (launches_ == 0) { ops::zero_fill(state_, ops::kWeightReadAheadStateWords * 4, stream); }
     const std::uint32_t id = ++launches_;
     const std::size_t lane = id & 1u;
     CUDA_CHECK(cudaEventRecord(fork_, stream));

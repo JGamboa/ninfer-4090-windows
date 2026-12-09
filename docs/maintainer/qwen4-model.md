@@ -905,6 +905,21 @@ blocks 147-165; a half-cache budget 194.5 and reading two layers ahead 157 (both
 Not read ahead: the draft block of an MTP round (one token through one layer) and the output head (379 MiB).
 Not measured: other cards, batched decode with several requests, a conversion with other weight formats.
 
+#### Memset nodes stall the main branch (zero_fill)
+
+A `cudaMemsetAsync` in a captured graph that has a concurrent branch does not start until that branch's
+running kernels finish. With the read-ahead lanes forked, the memset that zeroes the FFN branch output (before
+`sparse_moe_d1`, every layer) held the main branch back until the lane's read kernel ended: nsys showed
+`sparse_moe_d1` starting 6.4-7.6 µs after the read kernel ended in 92 % of the layers, with an idle gap of
+about 28 µs a layer (4.9 µs without the read-ahead). The decode memsets (embedding stream, FFN branch output,
+the lane state) are now `ops::zero_fill`, a kernel node. RTX 4090, same binary and prompt as above, no other
+GPU client, decode tok/s: 196.6-196.8 (five runs) before, 215-226 after (about +11 %, run-to-run spread
+larger than before); greedy text unchanged over 16 tokens. nsys kernel-time sum per step, read kernels
+excluded: 4.3 ms with the read-ahead against 4.6 ms for iamwavecut/ninfer-all@dab19476 on the same prompt,
+whose step is 4.2 ms because it overlaps the MoE's shared and routed expert kernels on side streams; here the
+shared expert is already fused into the routed kernels. Other graph memsets on the step path (sampling counts
+and similar) remain.
+
 ## Not yet qualified
 
 DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051
