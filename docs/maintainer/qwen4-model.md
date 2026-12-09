@@ -1027,6 +1027,48 @@ beside the input projection (+1 % e2e as a prototype, but it needs workspace lif
 L2 with layer 0 in the host gap, fusing `inject` with the next stats and `rmsnorm_d128` with `gate_mul`
 (about 1 % each). Weight bytes are the floor: a step reads about 2.8 GB, 3.0 ms at 0.94 TB/s against 3.97 ms.
 
+### Routed gate/up in prefill: line read-ahead and the direct-decode kernel (sm_89)
+
+A Q4 row is 32 bytes per 64-column group, so a k tile of the routed gate/up stages one 32-byte sector per row.
+On an RTX 4090 a miss is answered per 128-byte line and one sector costs about what the line costs
+(`moeprefill2/proto/memtest.cu`, cold 290 MB bank): a kernel that asks for the four sectors of a line a k tile
+apart streams at 290-300 GB/s whatever its pipeline depth, block count or barriers; one that asks for the four
+sectors from one warp instruction streams at 926-940 GB/s. `prefill_line_read_ahead`
+(`sparse_moe_prefill_gate_up_direct.cuh`) does that: four-byte `cp.async` copies, four adjacent lanes a line,
+into a 64-byte pad nobody reads, two k tiles ahead of the staging, and only for an expert's first column tile
+(the later ones find the codes in L2, where the extra requests cost at T = 4096). Not equivalent, measured: a
+16-byte `cg` copy to the pad, `ca` for the staging itself, two of the four sectors (397 GB/s).
+
+With the stream fixed the old decoded-tile kernel was bound by its barriers (two a k tile: decode into shared
+memory, then MMA). `sparse_moe_prefill_q4_gate_up_direct_kernel` replaces it for every A16 slice: a warp owns one
+m16 tile (8 gate rows and their 8 up rows) by 32 columns, builds its A fragments in registers from the staged
+codes, and the CTA has one barrier a k tile. Same MMAs per (row, column) in the same order, so the output is
+bitwise the old one. The A8 gate/up keeps its kernel and gains the read-ahead. The routed down does not: its
+tile is 64 rows of 256 bytes per plane and the read-ahead measured no gain (Op 885 against 873 us at T = 1024).
+
+Measured, Qwen4-35B-A3B (`qwen4_35b_a3b_mtp1207`), RTX 4090, greedy, `--kv-dtype fp8`, base `cca6660b`:
+
+| | base | now |
+|---|---|---|
+| gate/up kernel in the model, chunk 1024 (ncu, us a layer) | 513-645 | 348-364 |
+| same, chunk 4096 | not profiled | 1080-1140 |
+| stalls per issue slot, chunk 1024: barrier / long scoreboard / math pipe | 8.3 / 3.0 / 2.0 | 0.9 / 0.35 / 2.75 |
+| Op, q4+q5 A16, trace-like, cold, T = 47 / 512 / 1024 / 2048 / 4096 (us) | 625 / 1053 / 1384 / 1694 / 2824 | 410 / 713 / 873 / 1386 / 2613 |
+| Op, q4+q5 A8, T = 129 / 1024 / 4096 (us) | 1070 / 1319 / 2333 | 573 / 845 / 2288 |
+| prefill tok/s, p10k, chunk 1024 (median of 5 alternated) | 10.0k | 10.6k |
+| prefill tok/s, edit_32k, chunk 1024 | 10.3k | 11.2k |
+| prefill tok/s, p10k, chunk 4096 | 11.4k | 12.0k |
+
+Where it stands against the two floors (tensor pipe 169 TFLOP/s of bf16 m16n8k16 measured by
+`moeprefill2/proto/mmatest.cu`; DRAM 940 GB/s): at chunk 1024 the kernel reads about 190 MB in 356 us, 57 % of
+the DRAM rate, and does 34 GFLOP, 57 % of the tensor rate, at once; at chunk 4096 it is 73 % of the tensor rate
+and 20 % of DRAM. Neither reaches 90 %. What is left is not a wait on memory or on a barrier: the dominant stall
+is the tensor pipe's throttle with 16 warps resident, and the register decode of the codes takes issue slots
+between MMAs. Tried and slower or equal: three stages with three CTAs an SM (10.2-10.7k), scales read from
+global instead of staged, 64-column warps, a grid of exactly the resident block count, read-ahead for the
+non-first column tiles. The other 64-k-tile Q4/Q5 GEMMs (dense prefill linears) stage sectors the same way and
+have not been measured for it.
+
 ## Not yet qualified
 
 DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051

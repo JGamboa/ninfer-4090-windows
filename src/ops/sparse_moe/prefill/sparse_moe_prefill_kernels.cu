@@ -1,5 +1,6 @@
 #include "core/weight.h"
 #include "ops/sparse_moe/prefill/sparse_moe_prefill.h"
+#include "ops/sparse_moe/prefill/sparse_moe_prefill_gate_up_direct.cuh"
 
 #include "core/device.h"
 #include "ops/common/math.cuh"
@@ -282,13 +283,8 @@ constexpr int kExpertBM     = 64;
 constexpr int kExpertBN     = 64;
 constexpr int kExpertBK     = 64;
 constexpr int kExpertStages = 2;
-// The narrow routed gate/up walks 32 k-tiles per job and stages a 32-column B tile, so six
-// stages still fit the 48 KiB static shared limit (49 152 B exactly). The routed down walks
-// 8 tiles and the wide plan stages 64 columns; neither has room or reason for more, so both
-// keep the two-stage default.
-constexpr int kGateUpNarrowStages = 6;
-constexpr int kExpertWarps        = 8;
-constexpr int kExpertThreads      = 32 * kExpertWarps;
+constexpr int kExpertWarps   = 8;
+constexpr int kExpertThreads = 32 * kExpertWarps;
 // Upper bound on the persistent grid. The routed GEMMs stride their work list by gridDim.x,
 // so any grid is correct; this caps the launch when the work list is long. Sized from the
 // live SM count (see core/device.h) rather than a fixed literal: capping too high here
@@ -296,255 +292,6 @@ constexpr int kExpertThreads      = 32 * kExpertWarps;
 // same as the exact-wave sizing sites elsewhere in this file.
 constexpr int kPrefillMaxBlocksPerSm = 32;
 int prefill_max_blocks() { return kPrefillMaxBlocksPerSm * device_sm_count(); }
-
-// The narrow routed gate/up ships in both depths and the route picks one. A job is one nonempty
-// column tile of one expert, so more than one job per touched expert means an expert's rows
-// outgrow a tile and its neighbouring jobs re-read the weights it already pulled in. Those reads
-// hit L2, there is no latency left to hide, and the deep pipeline is left paying its 24 KiB of
-// extra shared memory, which cuts the blocks resident on an SM from three to two. Both counts
-// are built on the device by the scan, so the choice is made there: both shapes are launched
-// over the same work list and each leaves at once unless the route picked it. The adaptive path
-// below already dispatches off this same counter.
-enum class GateUpRoute { Any, Spread, Packed };
-// Where the two depths swap is measured, and it is measured on the server rather than on the
-// operator fixture, because the two disagree by about six times. A round-robin fixture that
-// walks the ratio continuously from 1.0 to 2.0 puts the crossing at 1.56 to 1.58 with a warm
-// L2 and at 1.68 to 1.95 with a cold one, over expert counts 64, 96, 128 and 176. The server
-// sits on the cold side: sweeping the threshold through the product at 1.5, 1.5625, 1.625,
-// 1.75 and 2.0, prefill is fastest at 7/4, and the two warm-cache candidates are the worst of
-// the five. Against 2/1 the move is worth 0.10 to 0.17 points of server prefill on prompts below
-// the wide-plan bound, over two four-pass runs, against +0.01 to +0.02 above it, which is the
-// null control the same runs carry.
-constexpr int kGateUpDeepJobsNum = 7;
-constexpr int kGateUpDeepJobsDen = 4;
-
-template <int ExpertWarps, int ExpertBN, int Stages = kExpertStages,
-          GateUpRoute Route = GateUpRoute::Any>
-__global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gate_up_kernel(
-    const __nv_bfloat16* __restrict__ x, const int* __restrict__ packed_token,
-    const int* __restrict__ expert_offsets, const int* __restrict__ route_job_experts,
-    const int* __restrict__ route_job_columns, const int* __restrict__ route_job_count,
-    const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-    __nv_bfloat16* __restrict__ activation) {
-    if constexpr (Route != GateUpRoute::Any) {
-        const bool spread =
-            route_job_count[0] * kGateUpDeepJobsDen < kGateUpDeepJobsNum * route_job_count[1];
-        if (spread != (Route == GateUpRoute::Spread)) { return; }
-    }
-    constexpr int ExpertThreads = ExpertWarps * 32;
-    constexpr int GroupsPerRow  = kHidden / 64;
-    constexpr int WarpCols      = ExpertBN / ExpertWarps;
-    constexpr int WarpNT        = WarpCols / 8;
-    constexpr int StageChunks   = kExpertBK / 8;
-    constexpr int StageIters    = ExpertBN * StageChunks / ExpertThreads;
-    static_assert(ExpertBN % ExpertWarps == 0 && WarpCols % 8 == 0);
-    static_assert(StageIters * ExpertThreads == ExpertBN * StageChunks,
-                  "the staging loop is unrolled, so every thread must take the same column count");
-    __shared__ __align__(16) __nv_bfloat16 As[kExpertBM * kExpertBK];
-    __shared__ __align__(16) __nv_bfloat16 Bs[Stages][ExpertBN * kExpertBK];
-    __shared__ __align__(16) std::uint8_t Cr[Stages][kExpertBM * 32];
-    __shared__ __align__(16) std::uint8_t Sr[kExpertBM * GroupsPerRow * 2];
-
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    const int a_mat          = lane >> 3;
-    const int a_rin          = lane & 7;
-    const int a_rowoff       = a_rin + ((a_mat & 1) << 3);
-    const int a_coloff       = (a_mat >> 1) << 3;
-    const int b_rin          = lane & 7;
-    const int b_koff         = ((lane >> 3) & 1) << 3;
-    const int gid            = lane >> 2;
-    const int lid            = lane & 3;
-    constexpr int row_blocks = kIntermediate / (kExpertBM / 2);
-    const int total_work     = *route_job_count * row_blocks;
-    for (int work = static_cast<int>(blockIdx.x); work < total_work;
-         work += static_cast<int>(gridDim.x)) {
-        const int route_job   = work / row_blocks;
-        const int row_block   = work - route_job * row_blocks;
-        const int expert      = route_job_experts[route_job];
-        const int logical0    = row_block * (kExpertBM / 2);
-        const int begin       = expert_offsets[expert];
-        const int count       = expert_offsets[expert + 1] - begin;
-        const int column_base = route_job_columns[route_job];
-        const int cols        = count - column_base < ExpertBN ? count - column_base : ExpertBN;
-        // A thread stages the same columns of all kHidden / kExpertBK tiles, so it resolves their
-        // rows once for the whole job instead of reading the map and redoing the row multiply per
-        // tile. A column past the tile is clamped onto a live one and then zero-filled.
-        // ptxas allots exactly 80 registers per thread at __launch_bounds__(256, 3) on
-        // sm_120a and this kernel now uses all of them, so widening this array spills.
-        const __nv_bfloat16* src_row[StageIters];
-#pragma unroll
-        for (int i = 0; i < StageIters; ++i) {
-            const int col = (tid + i * ExpertThreads) / StageChunks;
-            const int row = packed_token[col < cols ? begin + column_base + col : begin];
-            src_row[i]    = x + static_cast<std::int64_t>(row) * kHidden;
-        }
-        float acc[4][WarpNT][4] = {};
-
-        auto global_row = [&](int local_row) {
-            const int logical = logical0 + (local_row & (kExpertBM / 2 - 1));
-            return expert * 1024 + logical + (local_row >= kExpertBM / 2 ? kIntermediate : 0);
-        };
-
-        auto stage_scales = [&] {
-            constexpr int ScaleBytesPerRow = GroupsPerRow * 2;
-            constexpr int ChunksPerRow     = ScaleBytesPerRow / 16;
-            for (int item = tid; item < kExpertBM * ChunksPerRow; item += ExpertThreads) {
-                const int row   = item / ChunksPerRow;
-                const int chunk = item - row * ChunksPerRow;
-                const std::int64_t gi =
-                    static_cast<std::int64_t>(global_row(row)) * GroupsPerRow + chunk * 8;
-                cp_async<16, Cache::cg>(&Sr[row * ScaleBytesPerRow + chunk * 16], &scales[gi * 2]);
-            }
-        };
-
-        auto stage_inputs = [&](int stage, int kt) {
-            const int k0 = kt * kExpertBK;
-#pragma unroll
-            for (int i = 0; i < StageIters; ++i) {
-                const int item = tid + i * ExpertThreads;
-                const int col  = item / StageChunks;
-                const int k8   = item - col * StageChunks;
-                auto* dst      = &Bs[stage][col * kExpertBK + gemm_swz64(col, k8 * 8)];
-                cp_async_zfill<16, Cache::cg>(dst, src_row[i] + k0 + k8 * 8, col < cols ? 16 : 0);
-            }
-
-            const int group = kt;
-            for (int item = tid; item < kExpertBM * 2; item += ExpertThreads) {
-                const int row  = item >> 1;
-                const int half = item & 1;
-                const std::int64_t gi =
-                    static_cast<std::int64_t>(global_row(row)) * GroupsPerRow + group;
-                cp_async<16, Cache::cg>(&Cr[stage][row * 32 + half * 16],
-                                        &codes[gi * 32 + half * 16]);
-            }
-        };
-
-        auto decode_weight = [&](int stage) {
-            constexpr int CodeChunksPerRow = Q4RowSplitStorage::kCodeBytesPerGroup / 4;
-            static_assert(CodeChunksPerRow * 8 == kExpertBK,
-                          "a row of codes must decode to exactly the tile's k width");
-            for (int item = tid; item < kExpertBM * CodeChunksPerRow; item += ExpertThreads) {
-                const int row   = item / CodeChunksPerRow;
-                const int chunk = item - row * CodeChunksPerRow;
-                unsigned decoded[4];
-                Q4MmaDecodeAtom::decode_eight(
-                    *reinterpret_cast<const unsigned*>(&Cr[stage][row * 32 + chunk * 4]), decoded);
-                store_vec(&As[row * kExpertBK + gemm_swz64(row, chunk * 8)],
-                          make_int4(static_cast<int>(decoded[0]), static_cast<int>(decoded[1]),
-                                    static_cast<int>(decoded[2]), static_cast<int>(decoded[3])));
-            }
-        };
-
-        stage_scales();
-        cp_commit();
-#pragma unroll
-        for (int stage = 0; stage < Stages; ++stage) {
-            stage_inputs(stage, stage);
-            cp_commit();
-        }
-
-#pragma unroll 1
-        for (int kt = 0; kt < kHidden / kExpertBK; ++kt) {
-            const int stage = kt % Stages;
-            cp_wait<Stages - 1>();
-            __syncthreads();
-            decode_weight(stage);
-            __syncthreads();
-
-            if (warp * WarpCols < cols) {
-                float partial[4][WarpNT][4] = {};
-#pragma unroll
-                for (int ki = 0; ki < kExpertBK / 16; ++ki) {
-                    unsigned af[4][4];
-                    unsigned bf[WarpNT][2];
-#pragma unroll
-                    for (int mi = 0; mi < 4; ++mi) {
-                        const int row = mi * 16 + a_rowoff;
-                        const int col = ki * 16 + a_coloff;
-                        ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
-                                    smem_addr(&As[row * kExpertBK + gemm_swz64(row, col)]));
-                    }
-#pragma unroll
-                    for (int ni = 0; ni < WarpNT; ++ni) {
-                        const int brow = warp * WarpCols + ni * 8 + b_rin;
-                        const int bcol = ki * 16 + b_koff;
-                        ldmatrix_x2(
-                            bf[ni][0], bf[ni][1],
-                            smem_addr(&Bs[stage][brow * kExpertBK + gemm_swz64(brow, bcol)]));
-#pragma unroll
-                        for (int mi = 0; mi < 4; ++mi) {
-                            mma_bf16(partial[mi][ni][0], partial[mi][ni][1], partial[mi][ni][2],
-                                     partial[mi][ni][3], af[mi][0], af[mi][1], af[mi][2], af[mi][3],
-                                     bf[ni][0], bf[ni][1]);
-                        }
-                    }
-                }
-#pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
-                    const int row0 = mi * 16 + gid;
-                    const int row1 = row0 + 8;
-                    float scale0 =
-                        lid == 0
-                            ? __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
-                                  &Sr[(row0 * GroupsPerRow + kt) * 2])))
-                            : 0.0f;
-                    float scale1 =
-                        lid == 0
-                            ? __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
-                                  &Sr[(row1 * GroupsPerRow + kt) * 2])))
-                            : 0.0f;
-                    scale0 = __shfl_sync(0xffffffffu, scale0, gid * 4);
-                    scale1 = __shfl_sync(0xffffffffu, scale1, gid * 4);
-#pragma unroll
-                    for (int ni = 0; ni < WarpNT; ++ni) {
-                        acc[mi][ni][0] = fmaf(partial[mi][ni][0], scale0, acc[mi][ni][0]);
-                        acc[mi][ni][1] = fmaf(partial[mi][ni][1], scale0, acc[mi][ni][1]);
-                        acc[mi][ni][2] = fmaf(partial[mi][ni][2], scale1, acc[mi][ni][2]);
-                        acc[mi][ni][3] = fmaf(partial[mi][ni][3], scale1, acc[mi][ni][3]);
-                    }
-                }
-            }
-
-            __syncthreads();
-            const int next = kt + Stages;
-            if (next < kHidden / kExpertBK) { stage_inputs(stage, next); }
-            cp_commit();
-        }
-        cp_wait<0>();
-        __syncthreads();
-
-        if (warp * WarpCols < cols) {
-#pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                const int row0 = logical0 + mi * 16 + gid;
-                const int row1 = row0 + 8;
-#pragma unroll
-                for (int ni = 0; ni < WarpNT; ++ni) {
-                    const int col0       = begin + column_base + warp * WarpCols + ni * 8 + 2 * lid;
-                    const int col1       = col0 + 1;
-                    const int local_col0 = warp * WarpCols + ni * 8 + 2 * lid;
-                    const int local_col1 = local_col0 + 1;
-                    if (local_col0 < cols) {
-                        activation[static_cast<std::int64_t>(col0) * kIntermediate + row0] =
-                            __float2bfloat16_rn(silu(acc[mi][ni][0]) * acc[mi + 2][ni][0]);
-                        activation[static_cast<std::int64_t>(col0) * kIntermediate + row1] =
-                            __float2bfloat16_rn(silu(acc[mi][ni][2]) * acc[mi + 2][ni][2]);
-                    }
-                    if (local_col1 < cols) {
-                        activation[static_cast<std::int64_t>(col1) * kIntermediate + row0] =
-                            __float2bfloat16_rn(silu(acc[mi][ni][1]) * acc[mi + 2][ni][1]);
-                        activation[static_cast<std::int64_t>(col1) * kIntermediate + row1] =
-                            __float2bfloat16_rn(silu(acc[mi][ni][3]) * acc[mi + 2][ni][3]);
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
-}
 
 template <bool Routed, bool Adaptive = false>
 __global__ __launch_bounds__(kExpertThreads, 1) void sparse_moe_prefill_q8_gate_up_kernel(
@@ -1267,6 +1014,7 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
     static_assert(ExpertBN == ExpertWarps * 8);
     constexpr int ExpertThreads = ExpertWarps * 32;
     constexpr int GroupsPerRow  = kHidden / 64;
+    __shared__ __align__(16) std::uint8_t Pad[kPrefillReadAheadPadBytes];
     __shared__ __align__(16) std::uint8_t As[kExpertBM * 64];
     __shared__ __align__(16) std::uint8_t Bs[kA8Stages][ExpertBN * 64];
     __shared__ __align__(16) std::uint8_t Cr[kA8Stages][kExpertBM * 32];
@@ -1338,6 +1086,23 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
             }
         };
 
+        // Line read-ahead (prefill_line_read_ahead's note): an expert's first column tile is the
+        // one that pulls its codes from DRAM; the later ones find them in L2 and would only
+        // add requests.
+        const bool read_ahead = column_base == 0;
+        auto read_ahead_line  = [&](int line) {
+            for (int item = tid; item < kExpertBM * 4; item += ExpertThreads) {
+                cp_async<4>(&Pad[(item & 3) * 16],
+                            codes +
+                                static_cast<std::int64_t>(global_row(item >> 2)) * GroupsPerRow *
+                                    32 +
+                                line * 128 + (item & 3) * 32);
+            }
+        };
+        if (read_ahead) {
+#pragma unroll
+            for (int line = 0; line <= (kA8Stages + 1) / 4; ++line) { read_ahead_line(line); }
+        }
         stage_scales();
         cp_commit();
 #pragma unroll
@@ -1371,6 +1136,9 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
             __syncthreads();
             const int next = kt + kA8Stages;
             if (next < kHidden / 64) { stage_inputs(stage, next); }
+            if (read_ahead && ((next + 2) & 3) == 0 && next + 2 < kHidden / 64) {
+                read_ahead_line((next + 2) >> 2);
+            }
             cp_commit();
         }
         cp_wait<0>();
@@ -1736,19 +1504,17 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                         routed_activation);
             }
         } else if (routed_gate_up_q4) {
+            // Work items: (32-column tile, 64-row block) pairs of every route job.
+            const int direct_work   = max_route_jobs * (route_job_bn / 32) * 8;
+            const int direct_blocks = std::min(direct_work, max_blocks);
             if (wide_plan) {
-                sparse_moe_prefill_q4_gate_up_kernel<8, 64>
-                    <<<routed_gate_blocks, 8 * 32, 0, stream>>>(
+                sparse_moe_prefill_q4_gate_up_direct_kernel<64>
+                    <<<direct_blocks, 8 * 32, 0, stream>>>(
                         input, packed_token, offsets, route_job_experts, route_job_columns,
                         route_job_count, routed_gate_codes, routed_gate_scales, routed_activation);
             } else {
-                sparse_moe_prefill_q4_gate_up_kernel<4, 32, kExpertStages, GateUpRoute::Packed>
-                    <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
-                        input, packed_token, offsets, route_job_experts, route_job_columns,
-                        route_job_count, routed_gate_codes, routed_gate_scales, routed_activation);
-                sparse_moe_prefill_q4_gate_up_kernel<4, 32, kGateUpNarrowStages,
-                                                     GateUpRoute::Spread>
-                    <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
+                sparse_moe_prefill_q4_gate_up_direct_kernel<32>
+                    <<<direct_blocks, 8 * 32, 0, stream>>>(
                         input, packed_token, offsets, route_job_experts, route_job_columns,
                         route_job_count, routed_gate_codes, routed_gate_scales, routed_activation);
             }

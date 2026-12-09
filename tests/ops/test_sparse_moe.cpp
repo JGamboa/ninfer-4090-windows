@@ -720,18 +720,19 @@ int main() {
 
     // These are public-behavior cases, not route assertions. They exercise decode (T=1), the
     // Small-T supported-domain edges, each profile's first prefill T, the wide-prefill boundaries
-    // (768 with an A8 permission, 2048 without),
-    // and one call crossing the 4096-token internal slice without observing any private plan.
-    constexpr std::array<std::int32_t, 8> kQ4Q5Tokens{{1, 2, 46, 47, 768, 2047, 2048, 4097}};
-    constexpr std::array<std::int32_t, 6> kQ4Q6Tokens{{1, 2, 46, 47, 768, 2048}};
+    // (768 with an A8 permission, 2048 without), the prefill chunk widths (1024, 4096), and one
+    // call crossing the 4096-token internal slice, without observing any private plan.
+    constexpr std::array<std::int32_t, 10> kQ4Q5Tokens{
+        {1, 2, 46, 47, 768, 1024, 2047, 2048, 4096, 4097}};
+    constexpr std::array<std::int32_t, 8> kQ4Q6Tokens{{1, 2, 46, 47, 768, 1024, 2048, 4097}};
     constexpr std::array<std::int32_t, 5> kQ8Q8Tokens{{1, 2, 19, 20, 768}};
-    constexpr std::array<std::int32_t, 6> kA8Tokens{{1, 47, 129, 300, 768, 4096}};
-    constexpr std::array<std::int32_t, 4> kA8Q6Tokens{{47, 129, 300, 768}};
+    constexpr std::array<std::int32_t, 9> kA8Tokens{{1, 47, 129, 300, 768, 1024, 2048, 4096, 4097}};
+    constexpr std::array<std::int32_t, 6> kA8Q6Tokens{{47, 129, 300, 768, 1024, 4097}};
     // Q4 down: decode, the small-T edges (the D4 row-split crossovers at 2/17/18), the adaptive
     // window (47..51) and its first token beyond, the A8 threshold, wide prefill and a slice split.
-    constexpr std::array<std::int32_t, 13> kQ4Q4Tokens{
-        {1, 2, 3, 17, 18, 46, 47, 51, 52, 768, 1024, 2048, 4097}};
-    constexpr std::array<std::int32_t, 7> kA8Q4Tokens{{1, 47, 129, 300, 768, 4097, 4300}};
+    constexpr std::array<std::int32_t, 14> kQ4Q4Tokens{
+        {1, 2, 3, 17, 18, 46, 47, 51, 52, 768, 1024, 2048, 4096, 4097}};
+    constexpr std::array<std::int32_t, 8> kA8Q4Tokens{{1, 47, 129, 300, 768, 1024, 4097, 4300}};
     const std::array<CodecProfile, 7> profiles{{
         {"sparse_moe q4+q5 a16", QType::Q4_G64_FP16, QType::Q5_G64_FP16, kQ4Q5Tokens, true},
         {"sparse_moe q4+q6 a16", QType::Q4_G64_FP16, QType::Q6_G64_FP16, kQ4Q6Tokens, false},
