@@ -920,6 +920,59 @@ whose step is 4.2 ms because it overlaps the MoE's shared and routed expert kern
 shared expert is already fused into the routed kernels. Other graph memsets on the step path (sampling counts
 and similar) remain.
 
+#### Serial kernels of the one-column step on sm_89
+
+sm_89 has no programmatic dependent launch (`core/pdl.cuh` launches plainly there), so the kernels of a decode
+step run one after another on the pass's stream and every kernel's own time is step time. Measured without a
+profiler, the graph launch call returns in 8 µs and the host spends about 50 µs between steps: the step is the
+sum of its kernels (4.36 ms of a 4.38 ms period at 228 tok/s). An nsys node trace
+(`--cuda-graph-trace=node`) reports 0.8 ms inside `cudaGraphLaunch` and as much idle device time before the
+first kernel; both are the tracer's.
+
+Two kernels stood out in the per-family sum against iamwavecut/ninfer-all@dab19476 (RTX 4090, same prompt, µs a
+step, read kernels excluded):
+
+| Family | Before | Now | ninfer-all (overlapped streams) |
+|---|---|---|---|
+| Mixer output projection `[2048,4096]` Q8 | 629 | 216 | 221 |
+| Mixer input projections (with GDN gating) | 729 | 673 | 545 |
+| Sparse MoE (router, top-8, gate/up, down) | 1238 | 1281 | 2061 kernel time, about 1120 wall |
+| Hyper-connection gated residuals | 812 | 795 | 700 |
+| Output head | 424 | 424 | 445 |
+| GDN core / attention core | 230 / 201 | 229 / 201 | 249 / 246 |
+| Sum of kernel time | 4360 | 3921 | 4644 (union 3851) |
+
+- The mixer output projection ran one column through the K-split tensor-core tile (15.7 µs a layer, 10 µs with
+  no read kernel beside it). `ops::linear` now takes a Q8 `[2048,4096]` call of one column on sm_89 with
+  `q8_decode_kernel` (`src/ops/linear/q8/q8_decode.cuh`, the kernel of the mixers' input projections with K as
+  a parameter): one warp a row, 16 rows a CTA, 5.4 µs. Decode tok/s 228.2 (220.0-228.7) to 246.4 (245.7-247.1),
+  five alternated runs. The route changes the accumulation order of that projection, so greedy text is not
+  byte-identical to the build before it (on the short chat prompt the two texts part in the first paragraph and
+  both stay coherent); `ninfer_linear_q8_a16_test` qualifies the route against its FP64 oracle. The K-split tile stays for 2-4
+  columns: the SIMT row-split route there changed an MTP round by less than the run-to-run spread (7.0-7.2 ms
+  against 7.1 ms a round).
+- The top-8 selection (`sparse_moe_d2`) was one warp merging sorted runs, 7.4 µs a layer in which the rest of
+  the device idles; with PDL the gate/up kernel starts beside it, without PDL it does not. On sm_89 one CTA of
+  256 threads ranks every score by counting (same total order, same ids, order and weights; output
+  byte-identical), 3.4 µs. Decode tok/s 246.1 (238.3-246.7) to 250.5 (250.2-251.2), three alternated runs.
+
+Both together, same session, no other GPU client: 228.1 tok/s (217.1-228.5) to 251.4 (244.9-251.6), five
+alternated runs; decode after the 8K edit prompt (context 12288) 206.0-208.2 to 227.5-227.6 with identical
+text; ninfer-all 249.9-252.2. MTP 2 with `--lm-head-draft` keeps its text and its round time (the verify
+rounds have three columns and keep the K-split tile), and prefill is unchanged.
+Not measured: sm_120a (both changes are compiled for sm_89 only), several requests, a Qwen3.5 MoE artifact,
+which reaches the same two kernels.
+
+What the faster step shows: the 4 µs taken from the selection returned 1.7 µs a layer, because the gate/up and
+down kernels grew (12.0 to 15.4 µs and 8.8 to 10.3 µs). They stream the routed experts (13.6 MB a layer, not
+read ahead) from DRAM while the read kernel streams the next layer's input projection, and the read kernel
+(88 µs for 41-47 MiB) now takes as long as the layer. The read-ahead grid is still best at 32 blocks with the
+faster step (tok/s with 24 / 28 / 32 / 36 / 40 / 44 / 52 blocks: 249 / 251 / 250.5 / 249 / 243 / 237 / 216).
+A layer reads about 61 MB in 88 µs, 0.69 TB/s against the 0.94 TB/s the output head sustains. A read
+kernel that pauses while the gate/up and down kernels run (a third state word the top-8 kernel sets and the
+down kernel clears) gave 251.1-251.5 to 250.6-251.4 at 32 blocks and 252.3-253.3 at 36, and lost at 48 and
+more (234, 213, 163 at 48, 56, 64): not kept.
+
 ## Not yet qualified
 
 DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051
