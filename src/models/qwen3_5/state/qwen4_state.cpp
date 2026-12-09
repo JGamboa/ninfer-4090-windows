@@ -174,6 +174,7 @@ Qwen4State::Qwen4State(DeviceSpan backing, const Qwen4StateLayout& layout,
     if (layout.ple_staging_bytes != 0) {
         ple_staging_.emplace(layout.ple_staging_bytes);
         ple_staging_pointer_ = static_cast<std::uint8_t*>(ple_staging_->data());
+        ple_lookahead_       = std::make_unique<execution::PleLookahead>();
         ple_staging_bytes_   = layout.ple_staging_bytes;
     }
     const std::vector<float> ones(static_cast<std::size_t>(stream_ones_.numel()), 1.0F);

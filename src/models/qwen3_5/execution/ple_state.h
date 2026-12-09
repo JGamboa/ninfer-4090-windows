@@ -7,10 +7,25 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace ninfer::models::qwen3_5::execution {
 
 using qwen3_5::ReadAheadLanes;
+
+/**
+ * The PLE rows of the next Prefill chunk, gathered on the host while the device runs the current
+ * chunk: `rows` holds `count` column slots of embed_dim bytes for the prompt positions
+ * [begin, begin+count), hashed from `tokens` (the prompt from `window_begin`). The consumer uses
+ * them only if its own prompt window holds the same tokens.
+ */
+struct PleLookahead {
+    std::vector<std::uint8_t> rows;
+    std::vector<int> tokens;
+    std::size_t window_begin = 0;
+    std::size_t begin        = 0;
+    std::size_t count        = 0;
+};
 
 /**
  * PLE inputs the Program (state owner) provides to the text execution. Qwen4 has one PLE layer
@@ -32,6 +47,8 @@ struct PleRuntime {
     // prompt it is handed, so it needs no token state.
     std::uint8_t* staging       = nullptr;
     std::size_t staging_bytes   = 0;
+    // Rows of the next Prefill chunk (Program state); null: every chunk gathers its own.
+    PleLookahead* lookahead     = nullptr;
 
     // Speculative verify binds the same pointer to U8 slots [embed_dim, W*B], column b*W+j the
     // rows of lane b's j-th verify column.

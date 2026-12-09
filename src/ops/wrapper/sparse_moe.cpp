@@ -1,5 +1,6 @@
 #include "core/weight.h"
 #include "ninfer/ops/sparse_moe.h"
+#include "ninfer/ops/zero_fill.h"
 
 #include "core/nvtx.h"
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
@@ -208,9 +209,10 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
 void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilogue epilogue,
                 Tensor& destination, const SparseMoeHints& hints, WorkspaceArena& workspace,
                 cudaStream_t stream) {
-    if (epilogue != SparseMoeEpilogue::AddResidual) {
+    if (epilogue != SparseMoeEpilogue::AddResidual && epilogue != SparseMoeEpilogue::Store) {
         throw std::invalid_argument("sparse_moe: unsupported epilogue");
     }
+    const bool store = epilogue == SparseMoeEpilogue::Store;
     const std::int32_t tokens = require_tensor(x, "x");
     if (require_tensor(destination, "destination") != tokens) {
         throw std::invalid_argument("sparse_moe: x and destination token counts must match");
@@ -254,6 +256,11 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
     require_disjoint(ranges);
 
     auto scope = workspace.scope();
+    // The wide routes add into the destination: Store starts them from zero. The one-column
+    // route stores from its last kernel instead.
+    if (store && (use_prefill || use_small_t)) {
+        zero_fill(destination.data, destination.bytes(), stream);
+    }
     if (use_prefill) {
         const detail::SparseMoePrefillPlan plan = detail::resolve_sparse_moe_prefill_plan(
             tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype, a8);
@@ -271,8 +278,9 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
         return;
     }
 
-    const detail::SparseMoeDecodePlan plan = detail::resolve_sparse_moe_decode_plan(
+    detail::SparseMoeDecodePlan plan = detail::resolve_sparse_moe_decode_plan(
         weights.routed_gate_up.qtype, weights.routed_down.qtype, hints);
+    plan.store = store;
     const detail::SparseMoeDecodeWorkspace views =
         detail::allocate_sparse_moe_decode_workspace(workspace);
     for (std::int32_t token = 0; token < tokens; ++token) {

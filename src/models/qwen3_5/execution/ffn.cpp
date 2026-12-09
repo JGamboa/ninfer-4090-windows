@@ -70,15 +70,14 @@ void normalized_ffn(const ops::RmsNormPrologue& norm, const FfnParameters& param
 
 void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual,
          const ops::SparseMoeHints& hints, WorkspaceArena& workspace, cudaStream_t stream,
-         bool mtp) {
+         bool mtp, ops::SparseMoeEpilogue moe_epilogue) {
     auto scope         = workspace.scope();
     const auto columns = hidden.ne[1];
     if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&parameters)) {
         const auto storage =
             workspace.alloc_bytes(ffn_workspace_bytes(parameters, columns, columns));
         WorkspaceArena scratch(storage);
-        ops::sparse_moe(hidden, *moe, ops::SparseMoeEpilogue::AddResidual, residual, hints, scratch,
-                        stream);
+        ops::sparse_moe(hidden, *moe, moe_epilogue, residual, hints, scratch, stream);
         return;
     }
     const auto& p    = std::get<DenseParameters>(parameters);

@@ -160,6 +160,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         qwen4_runtime->ple.conv_states   = qwen4_state->ple_conv_states();
         qwen4_runtime->ple.staging       = qwen4_state->ple_staging();
         qwen4_runtime->ple.staging_bytes = qwen4_state->ple_staging_bytes();
+        qwen4_runtime->ple.lookahead     = qwen4_state->ple_lookahead();
         qwen4_runtime->ple.records       = qwen4_state->ple_records();
         qwen4_runtime->qsa.index_pages   = qwen4_state->index_pages();
         qwen4_runtime->qsa.pooled_pages  = qwen4_state->pooled_index_pages();

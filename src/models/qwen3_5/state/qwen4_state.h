@@ -33,6 +33,7 @@
 #include "core/layout.h"
 #include "core/tensor.h"
 #include "models/qwen3_5/config.h"
+#include "models/qwen3_5/execution/ple_state.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/state/read_ahead_lanes.h"
 #include "models/qwen3_5/state/state_image.h"
@@ -156,6 +157,10 @@ public:
     // prefill_chunk * PleConfig::embed_dim bytes; null without PLE.
     [[nodiscard]] std::uint8_t* ple_staging() const noexcept { return ple_staging_pointer_; }
     [[nodiscard]] std::size_t ple_staging_bytes() const noexcept { return ple_staging_bytes_; }
+    // Host rows of the next Prefill chunk; null without PLE.
+    [[nodiscard]] execution::PleLookahead* ple_lookahead() const noexcept {
+        return ple_lookahead_.get();
+    }
 
 private:
     std::vector<Tensor> ple_conv_states_;
@@ -172,6 +177,7 @@ private:
     std::optional<PinnedHostBuffer> ple_staging_;
     std::uint8_t* ple_staging_pointer_ = nullptr;
     std::size_t ple_staging_bytes_     = 0;
+    std::unique_ptr<execution::PleLookahead> ple_lookahead_;
 };
 
 } // namespace ninfer::models::qwen3_5

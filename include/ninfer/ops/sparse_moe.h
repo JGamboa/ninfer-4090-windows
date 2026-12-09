@@ -27,6 +27,9 @@ struct SparseMoeWeights {
 
 enum class SparseMoeEpilogue : std::uint8_t {
     AddResidual,
+    // The destination's incoming value is not read: the result is what AddResidual leaves on a
+    // zeroed destination.
+    Store,
 };
 
 /**

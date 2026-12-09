@@ -9,7 +9,8 @@ namespace ninfer::models::qwen3_5::execution {
                                               std::int32_t last, bool mtp = false);
 void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual,
          const ops::SparseMoeHints& hints, WorkspaceArena& workspace, cudaStream_t stream,
-         bool mtp = false);
+         bool mtp = false,
+         ops::SparseMoeEpilogue moe_epilogue = ops::SparseMoeEpilogue::AddResidual);
 
 // Whether the dense FFN registers rmsnorm_swiglu_mlp, which normalizes the residual itself
 // instead of reading a materialized normalized hidden state. ffn_workspace_bytes (mtp = false)

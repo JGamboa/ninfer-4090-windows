@@ -600,6 +600,49 @@ public:
         return failures;
     }
 
+    // Store ignores the destination's incoming value and writes what AddResidual leaves on a zeroed
+    // destination: the Store call, over a destination holding the residual seed, must be bit-equal
+    // to the AddResidual call over zeros (AddResidual itself is qualified against the oracle in run).
+    int run_store(std::int32_t tokens, int first_pattern) {
+        const std::string label =
+            std::string(profile_.name) + " T=" + std::to_string(tokens) + " store";
+        std::vector<float> input(static_cast<std::size_t>(kHidden) * tokens);
+        std::vector<float> residual(static_cast<std::size_t>(kHidden) * tokens);
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            const int pattern = (first_pattern + token) % static_cast<int>(kRoutePatterns.size());
+            std::copy(inputs_[pattern].begin(), inputs_[pattern].end(),
+                      input.begin() + static_cast<std::size_t>(token) * kHidden);
+            std::copy(residuals_[pattern].begin(), residuals_[pattern].end(),
+                      residual.begin() + static_cast<std::size_t>(token) * kHidden);
+        }
+        const std::vector<std::uint16_t> input_bits = bf16_bits(input);
+        DeviceBuffer device_input                   = to_device(input_bits);
+        const ops::SparseMoeWeights weights{
+            dense_bf16_weight(device_router_.p, kExperts + 1, kHidden),
+            routed_gate_.weight(),
+            routed_down_.weight(),
+            shared_gate_.weight(),
+            shared_down_device_.weight(),
+            profile_.a8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only,
+            profile_.a8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only,
+        };
+        Tensor x(device_input.p, DType::BF16, {kHidden, tokens});
+        const std::size_t workspace_bytes = ops::sparse_moe_workspace_capacity_bytes(
+            weights.routed_gate_up.qtype, weights.routed_down.qtype, weights.routed_gate_up_policy,
+            weights.routed_down_policy, tokens, tokens);
+        auto result = [&](ops::SparseMoeEpilogue epilogue, const std::vector<float>& seed) {
+            DeviceBuffer buffer = to_device(bf16_bits(seed));
+            Tensor destination(buffer.p, DType::BF16, {kHidden, tokens});
+            WorkspaceArena workspace(workspace_bytes);
+            ops::sparse_moe(x, weights, epilogue, destination, workspace, nullptr);
+            cuda_synchronize();
+            return from_device<std::uint16_t>(buffer, residual.size());
+        };
+        const std::vector<float> zeros(residual.size(), 0.0f);
+        return verify_exact(label.c_str(), result(ops::SparseMoeEpilogue::Store, residual),
+                            result(ops::SparseMoeEpilogue::AddResidual, zeros));
+    }
+
     int verify_persistent_inputs() const {
         int failures = 0;
         failures += verify_exact((std::string(profile_.name) + " router preservation").c_str(),
@@ -654,6 +697,7 @@ int run_profile(const CodecProfile& profile) {
         // high/low expert ids, and a different ordering of the same experts.
         failures +=
             fixture.run(tokens, index == 0 ? 1 : 0, profile.verify_graph_replay && index == 1);
+        failures += fixture.run_store(tokens, index == 0 ? 1 : 0);
     }
     const std::size_t interval = ops::sparse_moe_workspace_capacity_bytes(
         profile.routed_gate_up, profile.routed_down, policy, policy, 1,

@@ -28,8 +28,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -156,6 +158,49 @@ void TextContext::hyper_publish_carried(const Tensor& x, Tensor& destination) {
                                ctx_.stream));
 }
 
+namespace {
+
+// First prompt position a hash at `begin` reads.
+std::size_t ple_history_start(const PleConfig& ple, std::size_t begin) {
+    const std::size_t reach = ple.history();
+    return begin >= reach ? begin - reach : 0;
+}
+
+// Gathers the rows of the prompt positions [begin, begin+len) into `ahead`, with the tokens they
+// were hashed from.
+void store_ple_lookahead(PleLookahead& ahead, const PleParameters& parameters, const PleConfig& ple,
+                         std::span<const int> prompt, std::size_t begin, std::size_t len) {
+    const std::size_t first = ple_history_start(ple, begin);
+    ahead.count             = 0;
+    ahead.rows.resize(len * ple.embed_dim);
+    gather_ple_rows(parameters, ple, prompt, 0, begin, len, ahead.rows.data(), ple.embed_dim);
+    ahead.tokens.assign(prompt.begin() + static_cast<std::ptrdiff_t>(first),
+                        prompt.begin() + static_cast<std::ptrdiff_t>(begin + len));
+    ahead.window_begin = first;
+    ahead.begin        = begin;
+    ahead.count        = len;
+}
+
+// Copies the stored rows into `staging` when they are the rows of [begin, begin+len) of this very
+// token window; the stored rows are consumed either way.
+bool take_ple_lookahead(PleLookahead* ahead, const PleConfig& ple, std::span<const int> prompt,
+                        std::size_t begin, std::size_t len, std::uint8_t* staging) {
+    if (ahead == nullptr) { return false; }
+    const std::size_t count = std::exchange(ahead->count, 0);
+    const std::size_t first = ple_history_start(ple, begin);
+    const std::size_t span  = begin + len - first;
+    if (count < len || ahead->begin != begin || ahead->window_begin != first ||
+        ahead->tokens.size() < span || begin + len > prompt.size() ||
+        !std::equal(ahead->tokens.begin(), ahead->tokens.begin() + static_cast<std::ptrdiff_t>(span),
+                    prompt.begin() + static_cast<std::ptrdiff_t>(first))) {
+        return false;
+    }
+    std::memcpy(staging, ahead->rows.data(), len * ple.embed_dim);
+    return true;
+}
+
+} // namespace
+
 void TextContext::hyper_stage_ple_rows(std::span<const int> prompt, std::uint32_t begin,
                                        std::int32_t len, Tensor& rows) {
     const auto& ple = *config_.ple;
@@ -169,8 +214,13 @@ void TextContext::hyper_stage_ple_rows(std::span<const int> prompt, std::uint32_
         rows.bytes() != bytes) {
         throw std::logic_error("Qwen4 PLE staging is unavailable, too small or misshapen");
     }
-    gather_ple_rows(parameters, ple, prompt, 0, begin, static_cast<std::size_t>(len),
-                    qwen4_->ple.staging, ple.embed_dim);
+    // The previous chunk gathered these rows while the device ran (hyper_prefetch_ple_rows); they
+    // are used only if they were hashed from the same tokens this chunk reads.
+    if (!take_ple_lookahead(qwen4_->ple.lookahead, ple, prompt, begin, static_cast<std::size_t>(len),
+                            qwen4_->ple.staging)) {
+        gather_ple_rows(parameters, ple, prompt, 0, begin, static_cast<std::size_t>(len),
+                        qwen4_->ple.staging, ple.embed_dim);
+    }
     CUDA_CHECK(cudaMemcpyAsync(rows.data, qwen4_->ple.staging, bytes, cudaMemcpyHostToDevice,
                                ctx_.stream));
 }
@@ -179,9 +229,15 @@ void TextContext::hyper_prefetch_ple_rows(std::span<const int> prompt, std::uint
                                           std::uint32_t len) {
     if (begin >= prompt.size()) { return; }
     len = static_cast<std::uint32_t>(std::min<std::size_t>(len, prompt.size() - begin));
-    const auto& ple = *config_.ple;
-    prefetch_ple_rows(*parameters_.text.layers[ple.layers[0].layer].hyper->ple, ple, prompt, 0,
-                      begin, len);
+    const auto& ple        = *config_.ple;
+    const auto& parameters = *parameters_.text.layers[ple.layers[0].layer].hyper->ple;
+    if (qwen4_ != nullptr && qwen4_->ple.lookahead != nullptr) {
+        // The device is busy with the current chunk: gather the next chunk's rows now, instead of
+        // between the chunks where the device would wait for them.
+        store_ple_lookahead(*qwen4_->ple.lookahead, parameters, ple, prompt, begin, len);
+    } else {
+        prefetch_ple_rows(parameters, ple, prompt, 0, begin, len);
+    }
 }
 
 void TextContext::hyper_ple(const PleParameters& p, std::uint32_t ple_index, Tensor& x,
@@ -409,9 +465,11 @@ void TextContext::hyper_block(const BlockParameters& block, Tensor& x, Phase ph,
         Tensor inject     = branch.inject;
         gated_residual(config_, hyper_b.ffn_residual, x, mixed, &inject, work_, s);
         Tensor y = workspace::hyper_output(work_, config_, T);
-        // The FFN Ops only add into a residual: start the branch output from zero.
-        ops::zero_fill(y.data, y.bytes(), s);
-        ffn(mixed, block.ffn, y, next_projection_hints(static_cast<int>(layer)), work_, s);
+        // The sparse MoE stores its branch output; a dense FFN adds into a zeroed buffer.
+        const bool moe = std::holds_alternative<ops::SparseMoeWeights>(block.ffn);
+        if (!moe) { ops::zero_fill(y.data, y.bytes(), s); }
+        ffn(mixed, block.ffn, y, next_projection_hints(static_cast<int>(layer)), work_, s, false,
+            moe ? ops::SparseMoeEpilogue::Store : ops::SparseMoeEpilogue::AddResidual);
         ops::hyper_connection_inject(y, inject, x, s);
     }
 }

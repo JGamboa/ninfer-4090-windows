@@ -437,7 +437,7 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
     const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_high,
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, __nv_bfloat16* __restrict__ destination,
-    const char* __restrict__ prefetch_data, unsigned long long prefetch_bytes) {
+    const char* __restrict__ prefetch_data, unsigned long long prefetch_bytes, int store) {
     __shared__ float paths[kTopK + 1][Rows];
     pdl::wait_for_dependencies();
     const int warp     = static_cast<int>(threadIdx.x) >> 5;
@@ -476,7 +476,7 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
     }
     __syncthreads();
     if (warp == 0 && lane < Rows) {
-        float value = __bfloat162float(destination[row_base + lane]);
+        float value = store != 0 ? 0.0f : __bfloat162float(destination[row_base + lane]);
 #pragma unroll
         for (int path = 0; path < kTopK + 1; ++path) { value += paths[path][lane]; }
         destination[row_base + lane] = __float2bfloat16_rn(value);
@@ -604,7 +604,7 @@ void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
 template <class Codec>
 void launch_d4_dependent_codec(const SparseMoeWeights& weights, Tensor& destination,
                                const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream,
-                               const void* prefetch_data, std::size_t prefetch_bytes) {
+                               const void* prefetch_data, std::size_t prefetch_bytes, bool store) {
     const auto* ids           = static_cast<const int*>(workspace.ids.data);
     const auto* alpha         = static_cast<const float*>(workspace.alpha.data);
     const auto* shared_scale  = static_cast<const float*>(workspace.shared_scale.data);
@@ -619,28 +619,28 @@ void launch_d4_dependent_codec(const SparseMoeWeights& weights, Tensor& destinat
         {dim3(kHidden), dim3(9 * 32), 0, stream}, sparse_moe_d4_nine_warp_kernel<Codec, 1>, ids,
         alpha, shared_scale, act, routed_codes, routed_high, routed_scales, shared_codes,
         shared_scales, output, static_cast<const char*>(prefetch_data),
-        static_cast<unsigned long long>(prefetch_bytes)));
+        static_cast<unsigned long long>(prefetch_bytes), store ? 1 : 0));
 }
 
 void launch_d4_dependent(const SparseMoeWeights& weights, Tensor& destination,
                          const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream,
-                         const void* prefetch_data, std::size_t prefetch_bytes) {
+                         const void* prefetch_data, std::size_t prefetch_bytes, bool store) {
     switch (weights.routed_down.qtype) {
     case QType::Q4_G64_FP16:
         launch_d4_dependent_codec<Q4Codec>(weights, destination, workspace, stream, prefetch_data,
-                                           prefetch_bytes);
+                                           prefetch_bytes, store);
         return;
     case QType::Q5_G64_FP16:
         launch_d4_dependent_codec<Q5Codec>(weights, destination, workspace, stream, prefetch_data,
-                                           prefetch_bytes);
+                                           prefetch_bytes, store);
         return;
     case QType::Q6_G64_FP16:
         launch_d4_dependent_codec<Q6Codec>(weights, destination, workspace, stream, prefetch_data,
-                                           prefetch_bytes);
+                                           prefetch_bytes, store);
         return;
     case QType::Q8_G32_FP16:
         launch_d4_dependent_codec<Q8Codec>(weights, destination, workspace, stream, prefetch_data,
-                                           prefetch_bytes);
+                                           prefetch_bytes, store);
         return;
     default:
         throw std::invalid_argument("sparse_moe: unsupported D4 codec");
@@ -819,7 +819,7 @@ void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, 
     launch_d1(x, weights, workspace, stream);
     launch_d2_d3(x, weights, workspace, stream);
     launch_d4_dependent(weights, destination, workspace, stream, plan.next_weight_prefetch,
-                        plan.next_weight_prefetch_bytes);
+                        plan.next_weight_prefetch_bytes, plan.store);
 }
 
 } // namespace ninfer::ops::detail

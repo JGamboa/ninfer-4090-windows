@@ -20,6 +20,8 @@ struct SparseMoeDecodePlan {
     // L2 cache hint resolved from the caller's SparseMoeHints. No numeric effect.
     const void* next_weight_prefetch       = nullptr;
     std::size_t next_weight_prefetch_bytes = 0;
+    // Store epilogue: D4 does not read the destination.
+    bool store = false;
 };
 
 struct SparseMoeDecodeWorkspace {

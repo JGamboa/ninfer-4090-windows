@@ -2,10 +2,12 @@
 //
 // Fused Qwen4 gated residual for narrow column counts (decode and verify rounds). The composed
 // route (grouped_rmsnorm, two projections, gates, mix) is seven small launches whose cost is
-// launch and tail latency, not bytes. Here the whole residual is three launches and the normalized
-// stream state N is never materialized:
+// launch and tail latency, not bytes. Here the whole residual is three launches (two for one
+// column) and the normalized stream state N is never materialized:
 //
-//   stats kernel: per-(token, group) RMS statistics;
+//   stats kernel: per-(token, group) RMS statistics; for one column the down kernel computes them
+//                 itself (every CTA, in the same order) and CTA 0 publishes them, so the launch
+//                 is dropped;
 //   down kernel:  N on the fly into (a) the Q8 down mixer [256,8192] with the SiLU gate in its
 //                 epilogue and (b) the BF16 inject mixer [4,8192] with the 2*sigmoid epilogue;
 //   up+mix kernel: the Q8 up mixer [8192,256] for the four streams of one column, then the
@@ -46,6 +48,17 @@ __device__ __forceinline__ float bf16_round(float v) {
 
 // ---- Statistics kernel -------------------------------------------------------------------------
 
+// Thread i0 of a group's 256: the squares of elements i0, i0 + 256, ... of the group, in that order.
+__device__ __forceinline__ float group_square_sum(const __nv_bfloat16* __restrict__ in, int i0) {
+    float v[kH / 256];
+#pragma unroll
+    for (int j = 0; j < kH / 256; ++j) { v[j] = __bfloat162float(in[i0 + 256 * j]); }
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kH / 256; ++j) { sum += v[j] * v[j]; }
+    return sum;
+}
+
 // inv[t, g] = rsqrt(mean(x[g*H:(g+1)*H, t]^2) + eps), bitwise as grouped_rmsnorm_kernel computes it:
 // thread i of a group's 256 accumulates elements i, i + 256, ..., warps then reduce in shuffle-down
 // order and the eight warp totals reduce through one more warp reduction. One CTA per token, one
@@ -59,12 +72,7 @@ __global__ __launch_bounds__(kS * 256) void hyper_gr_stats_kernel(
     const int lane = tid & 31;
     const int wig  = i0 >> 5;
     const __nv_bfloat16* in = x + static_cast<std::int64_t>(blockIdx.x) * kWidth + g * kH;
-    float v[kH / 256];
-#pragma unroll
-    for (int j = 0; j < kH / 256; ++j) { v[j] = __bfloat162float(in[i0 + 256 * j]); }
-    float sum = 0.0f;
-#pragma unroll
-    for (int j = 0; j < kH / 256; ++j) { sum += v[j] * v[j]; }
+    float sum = group_square_sum(in, i0);
     sum = warp_reduce_sum(sum);
     if (lane == 0) { partials[g][wig] = sum; }
     __syncthreads();
@@ -84,7 +92,8 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ inject_weight, __nv_bfloat16* __restrict__ hidden,
-    float* __restrict__ inject, const float* __restrict__ inv_in, std::int32_t tokens) {
+    float* __restrict__ inject, const float* __restrict__ inv_in, std::int32_t tokens,
+    float* __restrict__ inv_out, float eps) {
     constexpr int V        = 16;                    // Q8 codes per lane and phase
     constexpr int kPerWarp = 32 * V;                // 512
     constexpr int kPhases  = kWidth / (kWarps * kPerWarp); // 2
@@ -112,6 +121,37 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
         }
     }
 
+    // One column: every CTA computes the four group statistics itself, in the order of
+    // hyper_gr_stats_kernel (its 256 threads are one group's 256), so no statistics launch
+    // precedes this kernel; CTA 0 publishes them for the up-and-mix kernel.
+    __shared__ float stat_partials[kS][kWarps];
+    __shared__ float stat_inv[kS];
+    if constexpr (TM == 1) {
+        float sums[kS];
+#pragma unroll
+        for (int g = 0; g < kS; ++g) { sums[g] = group_square_sum(x + g * kH, tid); }
+#pragma unroll
+        for (int g = 0; g < kS; ++g) { sums[g] = warp_reduce_sum(sums[g]); }
+        if (lane == 0) {
+#pragma unroll
+            for (int g = 0; g < kS; ++g) { stat_partials[g][warp] = sums[g]; }
+        }
+        __syncthreads();
+        if (warp == 0) {
+#pragma unroll
+            for (int g = 0; g < kS; ++g) {
+                float total = lane < kWarps ? stat_partials[g][lane] : 0.0f;
+                total       = warp_reduce_sum(total);
+                if (lane == 0) {
+                    const float inv = rsqrtf(total / static_cast<float>(kH) + eps);
+                    stat_inv[g]     = inv;
+                    if (blockIdx.x == 0) { inv_out[g] = inv; }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
     // N[k] = bf16(x[k] * inv * (1 + w[k])), as grouped_rmsnorm_kernel rounds it.
     const float inv_streams = 1.0f / static_cast<float>(kS);
     if (!inject_block) {
@@ -137,7 +177,7 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
 #pragma unroll
             for (int t = 0; t < TM; ++t) {
                 const int column        = t < tokens ? t : 0;
-                const float inv         = __ldg(inv_in + column * kS + g);
+                const float inv         = TM == 1 ? stat_inv[g] : __ldg(inv_in + column * kS + g);
                 const __nv_bfloat16* xp = x + static_cast<std::int64_t>(column) * kWidth + k0;
                 float xv[V];
 #pragma unroll
@@ -193,7 +233,7 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
     for (int phase = 0; phase < kInjPhases; ++phase) {
         const int offset = (phase * kWarps + warp) * 32 * kInjV + lane * kInjV;
         const int g      = offset / kH;
-        const float inv  = __ldg(inv_in + token * kS + g);
+        const float inv  = TM == 1 ? stat_inv[g] : __ldg(inv_in + token * kS + g);
         const uint4 raw  = __ldg(reinterpret_cast<const uint4*>(
             x + static_cast<std::int64_t>(token) * kWidth + offset));
         const uint4 wraw = __ldg(reinterpret_cast<const uint4*>(norm_weight + offset));
@@ -351,9 +391,11 @@ __global__ __launch_bounds__(kThreads) void hyper_gr_up_mix_kernel(
 template <int TM>
 void launch_tm(const GatedResidualArgs& a, cudaStream_t stream) {
     const std::int32_t tokens = a.x.ne[1];
-    hyper_gr_stats_kernel<<<static_cast<unsigned>(tokens), kS * 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(a.x.data), static_cast<float*>(a.inv.data), a.eps);
-    CUDA_CHECK(cudaGetLastError());
+    if (TM != 1) {
+        hyper_gr_stats_kernel<<<static_cast<unsigned>(tokens), kS * 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(a.x.data), static_cast<float*>(a.inv.data), a.eps);
+        CUDA_CHECK(cudaGetLastError());
+    }
     // 257+ CTAs of 256 threads must all be resident at once (launch bounds: three per SM, 128 SMs),
     // or the inject block waits for a second wave behind the whole down projection.
     const unsigned down_blocks = kR + (a.inject_weight != nullptr ? static_cast<unsigned>(tokens) : 0u);
@@ -364,7 +406,7 @@ void launch_tm(const GatedResidualArgs& a, cudaStream_t stream) {
         static_cast<const std::uint8_t*>(a.down->scales),
         a.inject_weight != nullptr ? static_cast<const __nv_bfloat16*>(a.inject_weight->qdata) : nullptr,
         static_cast<__nv_bfloat16*>(a.hidden.data), static_cast<float*>(a.inject.data),
-        static_cast<const float*>(a.inv.data), tokens);
+        static_cast<const float*>(a.inv.data), tokens, static_cast<float*>(a.inv.data), a.eps);
     CUDA_CHECK(cudaGetLastError());
     hyper_gr_up_mix_kernel<TM><<<kH / kWarps, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(a.x.data),

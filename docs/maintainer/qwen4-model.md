@@ -149,7 +149,7 @@ Every row is a 128-byte random read of a table that is never cached up front, so
 row is a storage page fault (about 135 us). A gather therefore hashes all its rows first and queues
 them with one `artifact::prefetch_pages` call (`PrefetchVirtualMemory` / `MADV_WILLNEED`), so a decode
 step or MTP round pays one storage round trip instead of 16 or 48 serial ones; the prefill chunk
-loop queues the next chunk's rows (`prefetch_ple_rows`) while the GPU runs the current one. On the
+loop gathers the next chunk's rows on the host (`PleLookahead`, see below) while the GPU runs the current one. On the
 RTX 4090 with never-seen text this took decode from 129-131 to 166 tok/s (172 on a cached table),
 MTP 2 from 131-159 to 211-231 tok/s (224-252 cached) and a 10K-token prefill from 4.3-4.9k to
 7.9-8.2k tok/s (8.9k cached). Benchmarks that repeat a prompt see none of it.
@@ -972,6 +972,44 @@ A layer reads about 61 MB in 88 µs, 0.69 TB/s against the 0.94 TB/s the output 
 kernel that pauses while the gate/up and down kernels run (a third state word the top-8 kernel sets and the
 down kernel clears) gave 251.1-251.5 to 250.6-251.4 at 32 blocks and 252.3-253.3 at 36, and lost at 48 and
 more (234, 213, 163 at 48, 56, 64): not kept.
+
+#### Host gaps and launches the step still paid (PLE lookahead, stats in the down kernel, MoE Store)
+
+An nsys trace of the stationary one-column step (405 steps) showed 835 kernels in one serial chain with 0.03-0.05 µs
+between them and a host gap of about 55 µs (1.4 %) between a sync and the next graph launch: no launch dead time
+inside the step. What was left was individual kernels and one host gap in prefill:
+
+- **PLE rows gathered ahead.** The `gather_ple_rows` of the next prefill chunk (16,384 random rows of the mapped
+  table at chunk 1024) ran after the chunk's sync, so the device idled 5.2-6.9 ms between chunks of a 10K prompt
+  (4.9 % of the time). The chunk loop now gathers the next chunk's rows into `PleLookahead` (Program state, owned by
+  `Qwen4State`) while the device runs the current one; the next chunk copies them into the pinned staging when its
+  window begins at the same position and its token window equals the one the rows were hashed from, and gathers
+  itself otherwise (another request, a changed prompt). Rows are bit-identical either way.
+- **Group statistics inside `hyper_gr_down` (one column).** Every CTA of the down kernel computes the four
+  `inv` values itself, in the order of `hyper_gr_stats_kernel`, and CTA 0 publishes them for the up-and-mix kernel:
+  one launch less per gated residual, 80 per step. Wider columns keep the statistics kernel.
+- **`SparseMoeEpilogue::Store`.** The FFN branch output no longer needs a `zero_fill` before the sparse MoE: with
+  Store the one-column D4 kernel writes its sum instead of reading the destination, and the wide routes zero the
+  destination inside the Op. `ninfer_sparse_moe_test` checks that Store over a destination holding other values
+  equals AddResidual over zeros, bit for bit, in every profile and token case.
+
+RTX 4090, no other GPU client, 256 new tokens, four alternated runs of the build before and after, same prompts:
+
+| | Before | After |
+|---|---|---|
+| Decode, short chat (tok/s) | 251.6-252.4 | 255.5-257.0 |
+| Decode after the 10K prompt (tok/s) | 226.1-226.2 | 229.7-230.0 |
+| Prefill, 10,303-token prompt (tok/s) | 9.56-9.61k | 10.0-10.1k |
+
+Greedy text of every run is byte-identical to the build before (md5 of all eight outputs per prompt).
+`ninfer_hyper_connection_test`, `ninfer_qwen4_hyper_connection_test` (fused against composed, bit for bit) and
+`ninfer_sparse_moe_test` pass. Not measured: sm_120a, several requests, a Qwen3.5 MoE artifact, the 32K prompt
+(the gap vanishes in nsys there, 2.5 % of the prefill, without a resolvable tok/s change).
+
+Not done, ranked by what a profile of this step suggests (inferred, not measured): the gating on a side stream
+beside the input projection (+1 % e2e as a prototype, but it needs workspace lifetimes held across streams), priming
+L2 with layer 0 in the host gap, fusing `inject` with the next stats and `rmsnorm_d128` with `gate_mul`
+(about 1 % each). Weight bytes are the floor: a step reads about 2.8 GB, 3.0 ms at 0.94 TB/s against 3.97 ms.
 
 ## Not yet qualified
 
