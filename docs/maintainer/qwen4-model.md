@@ -889,8 +889,8 @@ after the mixer's input projections (mixer output projection, MoE gated residual
 router, shared expert) and then layer `i+1`'s first ones (mixer gated residual, the QSA indexer key, the
 attention Q/K/gate/V or the GDN `a`/`b` and `qkv`/`z` projections), in the order the kernels use them, as far
 as the L2 cache holds them. The routed experts are chosen on the device and are not read ahead. One launch
-carries 20 spans and 41-47 MiB of the card's 72 MiB. A kernel of 32 blocks (one per 4 SMs) reads one line per
-thread at a time; two lanes alternate, and a launch that runs late stops when the next one starts (a turn word,
+carries 20 spans and 41-47 MiB of the card's 72 MiB. A kernel of 36 blocks (nine per 32 SMs; 32 until
+the L2 eviction policy below) reads one line per thread at a time; two lanes alternate, and a launch that runs late stops when the next one starts (a turn word,
 zeroed at the start of every pass).
 
 Ownership: the lanes (two streams, two events, the 8-byte turn state in the Program's persistent layout) are
@@ -1101,7 +1101,7 @@ Measured and not kept:
 
 - **GDN `a`/`b` gating as a SIMT GEMV** for one column (one row a warp, and 64 CTAs of one row each): 264.5 and
   about 268 against 265; it changes the summation order (the text changes) for a gain inside the spread.
-- **Read-ahead lane geometry** (blocks x threads, tok/s; 32 x 128 is the shipped one at 264.9): 16 x 256 255.2,
+- **Read-ahead lane geometry** (blocks x threads, tok/s; 32 x 128 was the shipped one at 264.9 before the eviction hints below, which moved it to 36 x 128): 16 x 256 255.2,
   32 x 96 260.6, 32 x 192 237.0, 32 x 256 193.5, 64 x 64 162.9, 64 x 96 169.1, 128 x 24 158.5, 128 x 32 162.2,
   128 x 48 165.1. Spreading the lane over more SMs, or giving it more threads, slows the main chain far more than
   the extra reads return.
@@ -1115,6 +1115,66 @@ Not tried: fusing `rmsnorm_d128` with `gate_mul`, the PLE grouped RMSNorm and th
 above they are worth well under 0.5 % each (inferred). The step is at about 3.74 ms against a DRAM floor of
 3.26 ms; what is left is the rate at which the lane and the main chain share the DRAM, and no static or
 cooperative schedule tried here improves on the shipped one.
+
+#### L2 eviction policy of the step's weight loads (sm_89)
+
+The L2 cache honours PTX eviction policies on an RTX 4090, and a decode step reads every weight once, so its own
+loads can say so. A probe (a throwaway kernel, not kept in the tree: a 32-block lane reads 44 MiB, a second kernel streams B
+bytes, a third reads the 44 MiB again; the fraction of that third read served from L2) measured:
+
+| Stream B | plain load | `evict_first` on B |
+|---|---|---|
+| 14.4 MB | 1.00 | 1.00 |
+| 42 MB | 0.14 | 1.00 |
+| 100 MB, 397 MB | 0.00 | 1.00 |
+
+A hit with `evict_first` also demotes a line that was loaded normally (two 30 MiB spans in L2, the first read
+again, then 20-30 MB streamed: the second span survives 1.00 when that re-read is `evict_first`, 0.30-0.00 when
+it is plain). On sm_89 the qualifier `ld.global.L2::evict_first` assembles only for 256-bit loads, so the policy
+is an operand: `createpolicy.fractional.L2::evict_first` and `ld.global.L2::cache_hint` (`load_vec_l2`,
+`ops/common/memory.cuh`); the load's L1 behaviour and its value are unchanged.
+
+Kept, all hints and one constant:
+
+- The routed-expert loads of the one-column sparse MoE kernels (gate/up and down; 14.4 MB a layer that no lane
+  reads ahead) are `evict_first`.
+- The last-use loads of read-ahead data are `evict_first`: `q8_decode_kernel` (mixer input and output
+  projections) and the gated residual `down` and `up` kernels.
+- With consumed and streamed lines leaving first, the read kernel can run faster without losing its lines:
+  36 blocks (nine per 32 SMs) instead of 32. Without the policy 40 blocks lost 2.6 %.
+
+RTX 4090, A8 artifact, KV fp8, greedy, alternated runs against the build before, median decode tok/s (range), text
+md5 identical in every run:
+
+| | Before | After |
+|---|---|---|
+| Decode, short chat (5 runs) | 264.9 (264.4-265.8) | 269.4 (268.9-270.2), +1.7 % |
+| Decode after the 10K prompt (5 runs) | 237.0 (236.9-237.3) | 248.6 (248.4-248.9), +4.9 % |
+| MTP 3 + chain, chat_long (3 runs) | 269.2 | 269.6 |
+| MTP 3 + chain, edit_8k (3 runs) | 639.7 | 640.4 |
+
+By part, short chat, four alternated runs (before 264.2): experts only 268.5; with the last-use loads 268.2 at 32
+blocks, 270.1 (269.8-270.1) at 36, 270.7 (270.1-271.2) at 40, 268.0 (264.9-269.4) at 44; experts only at 36 / 40
+blocks 269.0 / 267.1 (261.4-267.7). 36 is kept: 40 is as fast and one step from where the spread opens. After the
+10K prompt the experts alone give 245.2 and the whole change 248.4. An nsys node trace of the stationary step
+(250 steps, short chat) has the kernel-time sum at 3691 us before and 3626 us after: sparse MoE 1210 to 1169 (the
+Q5 down 10.6 to 9.7 us a layer), mixer input projections 638 to 612, output projection 216 to 206; the output head
+424 to 434.
+
+Measured and not kept (short chat, switches in one prototype binary, two or three runs): `evict_last` on the
+lane's own loads, 262.0 against 264.8 (in the probe it keeps 0.46-0.49 of the span without a set-aside);
+`evict_last` with `cudaLimitPersistingL2CacheSize` at 48 MiB (the device's maximum is 49.5 of 72 MiB), 252-264
+alone and 267.4 against 266.4 with the hints above, inside the spread. Persisting lines are honoured and sticky:
+in the probe they survive a 512 MB plain stream and are only replaced by other persisting loads, and the rest of
+the step is left with 22.5 MiB. The access policy window (`cudaStreamAttributeAccessPolicyWindow`, streaming
+property, no set-aside) protects against a 42 MB stream and not a 397 MB one: a window is at most 128 MiB, less
+than the routed bank or the head. Not done: a persisting set for per-layer state (inferred: the step reads
+3.06 GB of distinct bytes and 49.5 MiB is 1.6 % of them, paid with the read-ahead's room); the output head, the
+PLE projections and the GDN state with the policy (nothing the lane holds is live while the head streams; the
+other two are 4.2 MB a layer and one layer of 42 MB that the launch order already handles).
+Not measured: sm_120a (the policy and the grid apply there too), several requests, a Qwen3.5 MoE artifact, and
+the consumers' L2 hit rate inside the step: Nsight Compute replays a kernel three times for the `lts` counters
+and serializes the lane, so its in-step hit rates are not the step's (the attempt also ended in `LaunchFailed`).
 
 ### Routed gate/up in prefill: line read-ahead and the direct-decode kernel (sm_89)
 

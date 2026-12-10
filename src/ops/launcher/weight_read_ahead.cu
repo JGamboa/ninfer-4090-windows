@@ -15,10 +15,12 @@ namespace ninfer::ops::detail {
 namespace {
 
 constexpr int kAheadThreads = 128;
-// A block for this many multiprocessors. Qwen4-35B-A3B decode on an RTX 4090 (128 SMs), tok/s
-// with 64 / 43 / 32 / 26 / 22 / 16 blocks: 146.5 / 198.3 / 200.4 / 191 / 183 / 147-165 (189.4
-// without the read-ahead).
-constexpr int kAheadGridShare = 4;
+// Nine blocks for 32 multiprocessors. Qwen4-35B-A3B decode on an RTX 4090 (128 SMs), tok/s with
+// 32 / 36 / 40 / 44 blocks: 268.2 / 270.1 / 270.7 / 268.0 (264.9-269.4), with the step's own
+// weight loads evict-first in L2 (ops/common/memory.cuh); without that policy 32 was the optimum
+// (40 blocks lost 2.6%).
+constexpr int kAheadGridBlocks = 9;
+constexpr int kAheadGridShare  = 32;
 
 struct AheadSpans {
     const unsigned char* data[kWeightReadAheadSpans];
@@ -87,7 +89,8 @@ void weight_read_ahead_launch(const ReadAheadLines* spans, int count, std::uint3
     CUDA_CHECK(cudaGetDevice(&device));
     int multiprocessors = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device));
-    int blocks = std::max(1, (multiprocessors + kAheadGridShare - 1) / kAheadGridShare);
+    int blocks = std::max(
+        1, (multiprocessors * kAheadGridBlocks + kAheadGridShare - 1) / kAheadGridShare);
     if (grid_blocks > 0) { blocks = grid_blocks; }
     read_ahead_kernel<<<blocks, kAheadThreads, 0, stream>>>(s, count, state, launch_id & 63u);
     CUDA_CHECK(cudaGetLastError());

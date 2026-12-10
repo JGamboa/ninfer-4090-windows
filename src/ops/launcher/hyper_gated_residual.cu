@@ -21,6 +21,7 @@
 #include "core/device.h" // CUDA_CHECK
 #include "core/weight.h"
 #include "ops/common/math.cuh"
+#include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/bf16/bf16_gemv.cuh"
 
@@ -115,6 +116,7 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
     // Issue the weight loads first: they do not depend on the normalization statistics.
     uint4 packed[RC][kPhases];
     float scale[RC][kPhases];
+    const unsigned long long once = l2_evict_first_policy(); // last use of the lines in the step
     if (!inject_block) {
 #pragma unroll
         for (int r = 0; r < RC; ++r) {
@@ -122,10 +124,9 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
 #pragma unroll
             for (int phase = 0; phase < kPhases; ++phase) {
                 const int k0 = (phase * kWarps + warp) * kPerWarp + lane * V;
-                packed[r][phase] =
-                    __ldg(reinterpret_cast<const uint4*>(codes + row * kWidth + k0));
-                const std::uint16_t bits = __ldg(reinterpret_cast<const std::uint16_t*>(
-                    scales + (row * (kWidth / 32) + (k0 >> 5)) * 2));
+                packed[r][phase] = load_vec_l2<uint4>(codes + row * kWidth + k0, once);
+                const std::uint16_t bits = load_vec_l2<std::uint16_t>(
+                    scales + (row * (kWidth / 32) + (k0 >> 5)) * 2, once);
                 scale[r][phase] = __half2float(__ushort_as_half(bits));
             }
         }
@@ -317,12 +318,13 @@ __global__ __launch_bounds__(kThreads) void hyper_gr_up_mix_kernel(
 
     uint2 packed[kS];
     float scale[kS];
+    const unsigned long long once = l2_evict_first_policy(); // last use of the lines in the step
 #pragma unroll
     for (int s = 0; s < kS; ++s) {
         const std::int64_t row = static_cast<std::int64_t>(s) * kH + col;
-        packed[s] = __ldg(reinterpret_cast<const uint2*>(codes + row * kR + k0));
+        packed[s] = load_vec_l2<uint2>(codes + row * kR + k0, once);
         const std::uint16_t bits =
-            __ldg(reinterpret_cast<const std::uint16_t*>(scales + (row * (kR / 32) + (k0 >> 5)) * 2));
+            load_vec_l2<std::uint16_t>(scales + (row * (kR / 32) + (k0 >> 5)) * 2, once);
         scale[s] = __half2float(__ushort_as_half(bits));
     }
 

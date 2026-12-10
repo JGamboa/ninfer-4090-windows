@@ -148,19 +148,33 @@ __global__ void sparse_moe_d2_rank4_kernel(const float* __restrict__ scores, int
     }
 }
 
+// A weight load: plain, or (Once) with the L2 eviction policy of a kernel that streams bytes no
+// later kernel of the step reads again.
+template <class V, bool Once>
+__device__ __forceinline__ V load_weight(const std::uint8_t* ptr, unsigned long long policy) {
+    if constexpr (Once) {
+        return load_vec_l2<V>(ptr, policy);
+    } else {
+        return load_vec<V>(ptr);
+    }
+}
+
 struct Q4Codec {
     static constexpr int kGroupK         = 64;
     static constexpr bool kD3PackedWord8 = true;
     static constexpr bool kPackedWord8   = true;
 
     // The Q4 down bank: the same eight-value lane ownership as Q5/Q6, with no high plane.
+    template <bool Once = false>
     __device__ static __forceinline__ void
     load_eight(const std::uint8_t* codes, const std::uint8_t* /*high*/, const std::uint8_t* scales,
-               std::int64_t group_index, int lane_in_group, float (&weights)[8]) {
-        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
-            codes + group_index * Q4RowSplitStorage::kCodeBytesPerGroup + lane_in_group * 4);
-        const auto scale_bits = *reinterpret_cast<const std::uint16_t*>(
-            scales + group_index * Q4RowSplitStorage::kScaleBytesPerGroup);
+               std::int64_t group_index, int lane_in_group, float (&weights)[8],
+               unsigned long long policy = 0) {
+        const std::uint32_t packed = load_weight<std::uint32_t, Once>(
+            codes + group_index * Q4RowSplitStorage::kCodeBytesPerGroup + lane_in_group * 4,
+            policy);
+        const auto scale_bits = load_weight<std::uint16_t, Once>(
+            scales + group_index * Q4RowSplitStorage::kScaleBytesPerGroup, policy);
         Q4SimtDecodeAtom::decode_eight(packed, scale_bits, weights);
     }
 };
@@ -169,15 +183,18 @@ struct Q5Codec {
     static constexpr int kGroupK       = 64;
     static constexpr bool kPackedWord8 = true;
 
+    template <bool Once = false>
     __device__ static __forceinline__ void
     load_eight(const std::uint8_t* codes, const std::uint8_t* high, const std::uint8_t* scales,
-               std::int64_t group_index, int lane_in_group, float (&weights)[8]) {
-        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
-            codes + group_index * Q5RowSplitStorage::kCodeBytesPerGroup + lane_in_group * 4);
-        const std::uint8_t high_bits =
-            high[group_index * Q5RowSplitStorage::kHighBytesPerGroup + lane_in_group];
-        const auto scale_bits = *reinterpret_cast<const std::uint16_t*>(
-            scales + group_index * Q5RowSplitStorage::kScaleBytesPerGroup);
+               std::int64_t group_index, int lane_in_group, float (&weights)[8],
+               unsigned long long policy = 0) {
+        const std::uint32_t packed = load_weight<std::uint32_t, Once>(
+            codes + group_index * Q5RowSplitStorage::kCodeBytesPerGroup + lane_in_group * 4,
+            policy);
+        const std::uint8_t high_bits = load_weight<std::uint8_t, Once>(
+            high + group_index * Q5RowSplitStorage::kHighBytesPerGroup + lane_in_group, policy);
+        const auto scale_bits = load_weight<std::uint16_t, Once>(
+            scales + group_index * Q5RowSplitStorage::kScaleBytesPerGroup, policy);
         Q5SimtDecodeAtom::decode_eight(packed, high_bits, scale_bits, weights);
     }
 };
@@ -186,15 +203,18 @@ struct Q6Codec {
     static constexpr int kGroupK       = 64;
     static constexpr bool kPackedWord8 = true;
 
+    template <bool Once = false>
     __device__ static __forceinline__ void
     load_eight(const std::uint8_t* codes, const std::uint8_t* high, const std::uint8_t* scales,
-               std::int64_t group_index, int lane_in_group, float (&weights)[8]) {
-        const std::uint32_t packed = *reinterpret_cast<const std::uint32_t*>(
-            codes + group_index * Q6RowSplitStorage::kCodeBytesPerGroup + lane_in_group * 4);
-        const std::uint16_t high_bits = *reinterpret_cast<const std::uint16_t*>(
-            high + group_index * Q6RowSplitStorage::kHighBytesPerGroup + lane_in_group * 2);
-        const auto scale_bits = *reinterpret_cast<const std::uint16_t*>(
-            scales + group_index * Q6RowSplitStorage::kScaleBytesPerGroup);
+               std::int64_t group_index, int lane_in_group, float (&weights)[8],
+               unsigned long long policy = 0) {
+        const std::uint32_t packed = load_weight<std::uint32_t, Once>(
+            codes + group_index * Q6RowSplitStorage::kCodeBytesPerGroup + lane_in_group * 4,
+            policy);
+        const std::uint16_t high_bits = load_weight<std::uint16_t, Once>(
+            high + group_index * Q6RowSplitStorage::kHighBytesPerGroup + lane_in_group * 2, policy);
+        const auto scale_bits = load_weight<std::uint16_t, Once>(
+            scales + group_index * Q6RowSplitStorage::kScaleBytesPerGroup, policy);
         Q6SimtDecodeAtom::decode_eight(packed, high_bits, scale_bits, weights);
     }
 };
@@ -221,11 +241,12 @@ struct Q8Codec {
     }
 };
 
-template <class Codec, int K>
+template <class Codec, int K, bool Once = false>
 __device__ __forceinline__ void dot_two_rows(const std::uint8_t* codes, const std::uint8_t* high,
                                              const std::uint8_t* scales, int row0, int row1,
                                              const __nv_bfloat16* x, int k_begin, int k_end,
-                                             float& result0, float& result1) {
+                                             float& result0, float& result1,
+                                             unsigned long long policy = 0) {
     constexpr int kGroups = K / Codec::kGroupK;
     const int lane        = static_cast<int>(threadIdx.x) & 31;
     float acc0            = 0.0f;
@@ -242,12 +263,12 @@ __device__ __forceinline__ void dot_two_rows(const std::uint8_t* codes, const st
             const int group           = group_base + lane_group;
             const std::int64_t index0 = static_cast<std::int64_t>(row0) * kGroups + group;
             const std::int64_t index1 = static_cast<std::int64_t>(row1) * kGroups + group;
-            const std::uint32_t packed0 =
-                *reinterpret_cast<const std::uint32_t*>(codes + index0 * 32 + lane_in_group * 4);
-            const std::uint32_t packed1 =
-                *reinterpret_cast<const std::uint32_t*>(codes + index1 * 32 + lane_in_group * 4);
-            const auto scale0 = *reinterpret_cast<const std::uint16_t*>(scales + index0 * 2);
-            const auto scale1 = *reinterpret_cast<const std::uint16_t*>(scales + index1 * 2);
+            const std::uint32_t packed0 = load_weight<std::uint32_t, Once>(
+                codes + index0 * 32 + lane_in_group * 4, policy);
+            const std::uint32_t packed1 = load_weight<std::uint32_t, Once>(
+                codes + index1 * 32 + lane_in_group * 4, policy);
+            const auto scale0 = load_weight<std::uint16_t, Once>(scales + index0 * 2, policy);
+            const auto scale1 = load_weight<std::uint16_t, Once>(scales + index1 * 2, policy);
             float weights0[8];
             float weights1[8];
             Q4SimtDecodeAtom::decode_eight(packed0, scale0, weights0);
@@ -323,9 +344,13 @@ __global__ void sparse_moe_d3_nine_warp_kernel(
         pdl::wait_for_dependencies();
         const int expert   = ids[warp];
         const int row_base = expert * 1024;
-        dot_two_rows<RoutedCodec, kHidden>(routed_codes, routed_high, routed_scales, row_base + j,
-                                           row_base + kIntermediate + j, x_shared, 0, kHidden, gate,
-                                           up);
+        // The routed rows are chosen on the device, so no read-ahead brings them: they stream
+        // from DRAM here and nothing reads them again in the step. Evict-first keeps them from
+        // pushing the read-ahead's lines out of L2.
+        dot_two_rows<RoutedCodec, kHidden, true>(routed_codes, routed_high, routed_scales,
+                                                 row_base + j, row_base + kIntermediate + j,
+                                                 x_shared, 0, kHidden, gate, up,
+                                                 l2_evict_first_policy());
     } else {
         dot_two_rows<Q8Codec, kHidden>(shared_codes, nullptr, shared_scales, j, kIntermediate + j,
                                        x_shared, 0, kHidden, gate, up);
@@ -398,11 +423,12 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
     }
 }
 
-template <class Codec, int Rows>
+template <class Codec, int Rows, bool Once = false>
 __device__ __forceinline__ void dot_fp32_rows(const std::uint8_t* codes, const std::uint8_t* high,
                                               const std::uint8_t* scales, int row_base,
                                               const float* x, int first_group, int last_group,
-                                              float (&result)[Rows]) {
+                                              float (&result)[Rows],
+                                              unsigned long long policy = 0) {
     constexpr int kGroups = kIntermediate / Codec::kGroupK;
     const int lane        = static_cast<int>(threadIdx.x) & 31;
     float acc[Rows];
@@ -423,7 +449,8 @@ __device__ __forceinline__ void dot_fp32_rows(const std::uint8_t* codes, const s
                 const std::int64_t group_index =
                     static_cast<std::int64_t>(row_base + row) * kGroups + group;
                 float weights[8];
-                Codec::load_eight(codes, high, scales, group_index, lane_in_group, weights);
+                Codec::template load_eight<Once>(codes, high, scales, group_index,
+                                                 lane_in_group, weights, policy);
 #pragma unroll
                 for (int item = 0; item < 8; ++item) {
                     acc[row] = fmaf(weights[item], values[item], acc[row]);
@@ -466,10 +493,11 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
     if (warp < kTopK) {
         const int expert = ids[warp];
         float dot[Rows];
-        dot_fp32_rows<RoutedCodec, Rows>(routed_codes, routed_high, routed_scales,
-                                         expert * kHidden + row_base,
-                                         act + static_cast<std::int64_t>(warp) * kIntermediate, 0,
-                                         kIntermediate / RoutedCodec::kGroupK, dot);
+        // Routed rows: streamed once, evict-first (see sparse_moe_d3_nine_warp_kernel).
+        dot_fp32_rows<RoutedCodec, Rows, true>(
+            routed_codes, routed_high, routed_scales, expert * kHidden + row_base,
+            act + static_cast<std::int64_t>(warp) * kIntermediate, 0,
+            kIntermediate / RoutedCodec::kGroupK, dot, l2_evict_first_policy());
         if (lane == 0) {
 #pragma unroll
             for (int row = 0; row < Rows; ++row) { paths[warp][row] = alpha[warp] * dot[row]; }

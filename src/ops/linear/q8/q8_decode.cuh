@@ -46,19 +46,22 @@ q8_decode_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* __rest
     const std::uint8_t* code_row  = codes + static_cast<std::int64_t>(row) * kK;
     const std::uint8_t* scale_row = scales + static_cast<std::int64_t>(row) * kGroupsPerRow * 2;
 
-    float accumulator = 0.0f;
+    // A decode step reads every weight once: evict-first on the load makes the line the first
+    // L2 gives up once it is consumed, before the lines a read-ahead holds for the next kernels.
+    const unsigned long long once = l2_evict_first_policy();
+    float accumulator             = 0.0f;
 #pragma unroll
     for (int phase = 0; phase < kPhases; ++phase) {
         unsigned scale_bits = 0;
         if (lane < kGroupsPerPhase) {
-            scale_bits = *reinterpret_cast<const std::uint16_t*>(
-                scale_row + static_cast<std::int64_t>(phase * kGroupsPerPhase + lane) * 2);
+            scale_bits = load_vec_l2<std::uint16_t>(
+                scale_row + static_cast<std::int64_t>(phase * kGroupsPerPhase + lane) * 2, once);
         }
         scale_bits        = __shfl_sync(kFullWarpMask, scale_bits, lane >> 2);
         const float scale = __half2float(__ushort_as_half(scale_bits));
 
         const int phase_k  = phase * kValuesPerPhase + lane * kValuesPerLane;
-        const uint2 packed = load_vec<uint2>(code_row + phase_k);
+        const uint2 packed = load_vec_l2<uint2>(code_row + phase_k, once);
         float weights[kValuesPerLane];
 #pragma unroll
         for (int word_index = 0; word_index < 2; ++word_index) {
