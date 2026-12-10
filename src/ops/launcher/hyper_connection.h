@@ -41,4 +41,10 @@ struct GatedResidualArgs {
 
 void hyper_gated_residual_launch(const GatedResidualArgs& args, cudaStream_t stream);
 
+// One-column Q8 [2048,4096] projection with the stream injection in its epilogue
+// (src/ops/linear/q8/shapes/n2048_k4096.cu).
+[[nodiscard]] bool q8_n2048_k4096_hyper_inject_supported(const Tensor& x, const Weight& weight);
+void q8_n2048_k4096_hyper_inject_launch(const Tensor& x, const Weight& weight, const Tensor& inject,
+                                        Tensor& state, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

@@ -1067,6 +1067,55 @@ L2), the PLE grouped RMSNorm and the layer-0 `down` (20.8 us, competes with the 
 stats and `rmsnorm_d128` with `gate_mul` (30-40 us in all), and the gating on a side stream (+1 % as a prototype,
 needs workspace lifetimes held across streams). The estimated ceiling with those is about 275-280 tok/s.
 
+#### Injection in the producing kernel and two rows a CTA in the `down` mixer (sm_89)
+
+The list above was measured one item at a time (RTX 4090, same command and artifact, switches in one binary, one
+or two runs each, so only differences over about 0.5 % count). The result corrects the estimate: removing
+latency-bound kernel time returns a fraction of it, because the step is paced by the DRAM and by the read-ahead
+lane, not by the serial chain. Two changes are kept, both with the arithmetic and the summation order of the
+composed route (bitwise equal, text md5 identical):
+
+- **Injection in the producing kernel.** In a one-column call of the main stack the kernel that produces a
+  branch output writes it straight into the four streams (`state[s] += inject[s] * bf16(y)`, the arithmetic of
+  `hyper_connection_inject`): `ops::hyper_linear_inject` for the Q8 [2048,4096] output projection of attention
+  and GDN, `ops::sparse_moe_inject` for the MoE's last kernel. 80 launches a step go away and `y` is not
+  materialized. The draft block and calls of two or more columns keep the two launches.
+- **`hyper_gr_down_kernel` with two rows a CTA** in the one-column schedule (128 CTAs): the rows share the loads of
+  the state and its normalization; four rows a CTA measured no better than one.
+
+Five alternated runs of the build before and after (MTP rows: three), median decode tok/s, text md5 identical in
+every run:
+
+| | Before | After |
+|---|---|---|
+| Decode, short chat | 264.4 | 267.5 (+1.2 %) |
+| Decode after the 10K prompt | 237.0 | 239.1 (+0.9 %) |
+| MTP 3 + chain, chat_long | 266.5 | 268.7 |
+| MTP 3 + chain, edit_8k | 639.1 | 639.2 |
+
+`ninfer_sparse_moe_test` (the injecting call against Store followed by `hyper_connection_inject`, bit for bit, on
+every route pattern) and `ninfer_qwen4_hyper_connection_test` (`hyper_linear_inject` against the composed route
+bit for bit and against FP64; the fused gated residual against the composed one bit for bit) pass.
+
+Measured and not kept:
+
+- **GDN `a`/`b` gating as a SIMT GEMV** for one column (one row a warp, and 64 CTAs of one row each): 264.5 and
+  about 268 against 265; it changes the summation order (the text changes) for a gain inside the spread.
+- **Read-ahead lane geometry** (blocks x threads, tok/s; 32 x 128 is the shipped one at 264.9): 16 x 256 255.2,
+  32 x 96 260.6, 32 x 192 237.0, 32 x 256 193.5, 64 x 64 162.9, 64 x 96 169.1, 128 x 24 158.5, 128 x 32 162.2,
+  128 x 48 165.1. Spreading the lane over more SMs, or giving it more threads, slows the main chain far more than
+  the extra reads return.
+- **A lane that claims its lines in order from a cursor word** (`atomicAdd`, 8 lines a claim), so that extra
+  threads can join while the main chain is latency-bound and pause (a hold word set by the MoE's rank kernel and
+  cleared by its last one) while it streams: 256.5 with no extra threads (the claims alone cost 3 %), 247-248
+  with 64 extra a block, 215.7 with 128.
+- Four rows a CTA in `hyper_gr_down_kernel` (264.4-265.5).
+
+Not tried: fusing `rmsnorm_d128` with `gate_mul`, the PLE grouped RMSNorm and the layer-0 `down`. By the result
+above they are worth well under 0.5 % each (inferred). The step is at about 3.74 ms against a DRAM floor of
+3.26 ms; what is left is the rate at which the lane and the main chain share the DRAM, and no static or
+cooperative schedule tried here improves on the shipped one.
+
 ### Routed gate/up in prefill: line read-ahead and the direct-decode kernel (sm_89)
 
 A Q4 row is 32 bytes per 64-column group, so a k tile of the routed gate/up stages one 32-byte sector per row.

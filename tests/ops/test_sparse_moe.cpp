@@ -1,4 +1,5 @@
 #include "core/weight.h"
+#include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/sparse_moe.h"
 
 #include "ops/a8_g64_reference.h"
@@ -643,6 +644,81 @@ public:
                             result(ops::SparseMoeEpilogue::AddResidual, zeros));
     }
 
+    // The one-column call that injects its rows into the hyper-connection streams must leave the
+    // streams bit-equal to the Store call followed by hyper_connection_inject (Store itself is
+    // tied to the oracle through run and run_store).
+    int run_inject(int pattern) {
+        const std::string label = std::string(profile_.name) + " T=1 inject";
+        constexpr std::int32_t kStreams = 4;
+        const std::vector<std::uint16_t> input_bits = bf16_bits(inputs_[pattern]);
+        DeviceBuffer device_input                   = to_device(input_bits);
+        const ops::SparseMoeWeights weights{
+            dense_bf16_weight(device_router_.p, kExperts + 1, kHidden),
+            routed_gate_.weight(),
+            routed_down_.weight(),
+            shared_gate_.weight(),
+            shared_down_device_.weight(),
+            profile_.a8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only,
+            profile_.a8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only,
+        };
+        Tensor x(device_input.p, DType::BF16, {kHidden, 1});
+        const std::size_t workspace_bytes = ops::sparse_moe_workspace_capacity_bytes(
+            weights.routed_gate_up.qtype, weights.routed_down.qtype, weights.routed_gate_up_policy,
+            weights.routed_down_policy, 1, 1);
+        // Streams: the residual patterns, so that every stream holds different values.
+        std::vector<float> streams(static_cast<std::size_t>(kStreams) * kHidden);
+        for (std::int32_t s = 0; s < kStreams; ++s) {
+            const auto& source = residuals_[static_cast<std::size_t>(s) % residuals_.size()];
+            for (std::int32_t h = 0; h < kHidden; ++h) {
+                streams[static_cast<std::size_t>(s) * kHidden + h] =
+                    source[static_cast<std::size_t>((h + 37 * s) % kHidden)];
+            }
+        }
+        const std::vector<std::uint16_t> stream_bits = bf16_bits(streams);
+        const std::vector<float> gains{0.0625F, 1.9375F, 1.0F, 0.731F};
+        DeviceBuffer device_gains = to_device(gains);
+        Tensor inject(device_gains.p, DType::FP32, {kStreams, 1});
+
+        DeviceBuffer composed_state = to_device(stream_bits);
+        DeviceBuffer fused_state    = to_device(stream_bits);
+        Tensor composed(composed_state.p, DType::BF16, {kStreams * kHidden, 1});
+        Tensor fused(fused_state.p, DType::BF16, {kStreams * kHidden, 1});
+        DeviceBuffer branch = to_device(std::vector<std::uint16_t>(kHidden, 0));
+        Tensor y(branch.p, DType::BF16, {kHidden, 1});
+        {
+            WorkspaceArena workspace(workspace_bytes);
+            ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::Store, y, workspace, nullptr);
+            ops::hyper_connection_inject(y, inject, composed, nullptr);
+        }
+        int failures = 0;
+        if (!ops::sparse_moe_inject_supported(1) || ops::sparse_moe_inject_supported(2)) {
+            std::cerr << label << ": the injecting call is the one-column call\n";
+            ++failures;
+        }
+        {
+            WorkspaceArena workspace(workspace_bytes);
+            ops::sparse_moe_inject(x, weights, inject, fused, ops::SparseMoeHints{}, workspace,
+                                   nullptr);
+            if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+                std::cerr << label << ": workspace query/execution high-water mismatch\n";
+                ++failures;
+            }
+        }
+        cuda_synchronize();
+        const auto expected = from_device<std::uint16_t>(composed_state, stream_bits.size());
+        if (expected == stream_bits) {
+            std::cerr << label << ": the composed route left the streams unchanged\n";
+            ++failures;
+        }
+        failures += verify_exact(label.c_str(),
+                                 from_device<std::uint16_t>(fused_state, stream_bits.size()),
+                                 expected);
+        failures +=
+            verify_exact((label + " input preservation").c_str(),
+                         from_device<std::uint16_t>(device_input, input_bits.size()), input_bits);
+        return failures;
+    }
+
     int verify_persistent_inputs() const {
         int failures = 0;
         failures += verify_exact((std::string(profile_.name) + " router preservation").c_str(),
@@ -698,6 +774,11 @@ int run_profile(const CodecProfile& profile) {
         failures +=
             fixture.run(tokens, index == 0 ? 1 : 0, profile.verify_graph_replay && index == 1);
         failures += fixture.run_store(tokens, index == 0 ? 1 : 0);
+        if (tokens == 1) {
+            for (int pattern = 0; pattern < static_cast<int>(kRoutePatterns.size()); ++pattern) {
+                failures += fixture.run_inject(pattern);
+            }
+        }
     }
     const std::size_t interval = ops::sparse_moe_workspace_capacity_bytes(
         profile.routed_gate_up, profile.routed_down, policy, policy, 1,

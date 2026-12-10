@@ -191,8 +191,14 @@ private:
     void hyper_layers(Tensor& x, Phase phase);
     void hyper_block(const BlockParameters& block, Tensor& x, Phase phase, std::size_t layer,
                      int compact, std::uint32_t& ple_index);
-    void hyper_attention(const AttentionParameters& p, const Tensor& u, Tensor& y, int fidx);
-    void hyper_gdn(const GdnParameters& p, const Tensor& u, Tensor& y, int gidx, Phase phase);
+    // Both mixers end with their output projection and the injection of its result into the
+    // streams `x` with the weights `inject`; `y` is the projection's scratch.
+    void hyper_attention(const AttentionParameters& p, const Tensor& u, Tensor& y, int fidx,
+                         const Tensor& inject, Tensor& x);
+    void hyper_gdn(const GdnParameters& p, const Tensor& u, Tensor& y, int gidx, Phase phase,
+                   const Tensor& inject, Tensor& x);
+    void hyper_project_inject(const Tensor& input, const LinearParameters& output, Tensor& y,
+                              const Tensor& inject, Tensor& x);
     // Hashes the PLE rows of prompt columns [begin, begin+len) on the host and uploads them to
     // `rows` (FP8 [embed_dim,len]) through the pinned staging buffer.
     void hyper_stage_ple_rows(std::span<const int> prompt, std::uint32_t begin, std::int32_t len,

@@ -96,4 +96,21 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
                 Tensor& destination, const SparseMoeHints& hints, WorkspaceArena& workspace,
                 cudaStream_t stream);
 
+/** Whether `sparse_moe_inject` implements a call of this many columns (the one-column route). */
+[[nodiscard]] bool sparse_moe_inject_supported(std::int32_t tokens) noexcept;
+
+/**
+ * The one-column SparseMoe with the hyper-connection stream injection in its last kernel:
+ *
+ *   y            = SparseMoe(x) as SparseMoeEpilogue::Store leaves it (BF16 [2048])
+ *   state[s*H+h] = bf16(state[s*H+h] + inject[s] * y[h])        s = 0..3, H = 2048
+ *
+ * bitwise equal to `sparse_moe` with Store followed by `hyper_connection_inject`; `y` is not
+ * materialized. `x` is BF16 [2048,1], `inject` FP32 [4,1], `state` BF16 [8192,1], updated in
+ * place. Weights, hints and workspace are those of `sparse_moe`; no operand may overlap another.
+ */
+void sparse_moe_inject(const Tensor& x, const SparseMoeWeights& weights, const Tensor& inject,
+                       Tensor& state, const SparseMoeHints& hints, WorkspaceArena& workspace,
+                       cudaStream_t stream);
+
 } // namespace ninfer::ops

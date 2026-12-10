@@ -85,9 +85,11 @@ __global__ __launch_bounds__(kS * 256) void hyper_gr_stats_kernel(
 
 // ---- Down kernel -------------------------------------------------------------------------------
 
-// Blocks [0, kR) each own one down-mixer row; the remaining `tokens` blocks (when the inject mixer
-// is present) each own one token of the inject mixer. Tokens beyond `tokens` are padding.
-template <int TM>
+// Blocks [0, kR / RC) each own RC adjacent down-mixer rows; the remaining `tokens` blocks (when the
+// inject mixer is present) each own one token of the inject mixer. Tokens beyond `tokens` are
+// padding. RC > 1 (one column only) shares a CTA's statistics, state loads and normalization
+// between its rows; every row keeps its own accumulation order.
+template <int TM, int RC>
 __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
@@ -98,26 +100,34 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
     constexpr int kPerWarp = 32 * V;                // 512
     constexpr int kPhases  = kWidth / (kWarps * kPerWarp); // 2
 
-    __shared__ float reduce_partials[kWarps][TM > kS ? TM : kS];
+    static_assert(RC == 1 || TM == 1, "several rows a CTA is the one-column schedule");
+    static_assert(kR % RC == 0 && RC <= 32);
+    constexpr int kDownBlocks = kR / RC;
+    constexpr int kSlots      = TM * RC > kS ? TM * RC : kS;
+    __shared__ float reduce_partials[kWarps][kSlots];
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const bool inject_block = blockIdx.x >= kR;
-    const int only_token    = inject_block ? static_cast<int>(blockIdx.x) - kR : -1;
+    const bool inject_block = blockIdx.x >= kDownBlocks;
+    const int only_token    = inject_block ? static_cast<int>(blockIdx.x) - kDownBlocks : -1;
 
     // Issue the weight loads first: they do not depend on the normalization statistics.
-    uint4 packed[kPhases];
-    float scale[kPhases];
+    uint4 packed[RC][kPhases];
+    float scale[RC][kPhases];
     if (!inject_block) {
-        const std::int64_t row = blockIdx.x;
 #pragma unroll
-        for (int phase = 0; phase < kPhases; ++phase) {
-            const int k0 = (phase * kWarps + warp) * kPerWarp + lane * V;
-            packed[phase] = __ldg(reinterpret_cast<const uint4*>(codes + row * kWidth + k0));
-            const std::uint16_t bits = __ldg(reinterpret_cast<const std::uint16_t*>(
-                scales + (row * (kWidth / 32) + (k0 >> 5)) * 2));
-            scale[phase] = __half2float(__ushort_as_half(bits));
+        for (int r = 0; r < RC; ++r) {
+            const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * RC + r;
+#pragma unroll
+            for (int phase = 0; phase < kPhases; ++phase) {
+                const int k0 = (phase * kWarps + warp) * kPerWarp + lane * V;
+                packed[r][phase] =
+                    __ldg(reinterpret_cast<const uint4*>(codes + row * kWidth + k0));
+                const std::uint16_t bits = __ldg(reinterpret_cast<const std::uint16_t*>(
+                    scales + (row * (kWidth / 32) + (k0 >> 5)) * 2));
+                scale[r][phase] = __half2float(__ushort_as_half(bits));
+            }
         }
     }
 
@@ -155,9 +165,9 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
     // N[k] = bf16(x[k] * inv * (1 + w[k])), as grouped_rmsnorm_kernel rounds it.
     const float inv_streams = 1.0f / static_cast<float>(kS);
     if (!inject_block) {
-        float acc[TM];
+        float acc[TM * RC]; // slot t * RC + r: token t, row blockIdx.x * RC + r
 #pragma unroll
-        for (int t = 0; t < TM; ++t) { acc[t] = 0.0f; }
+        for (int t = 0; t < TM * RC; ++t) { acc[t] = 0.0f; }
 #pragma unroll
         for (int phase = 0; phase < kPhases; ++phase) {
             const int k0 = (phase * kWarps + warp) * kPerWarp + lane * V;
@@ -173,7 +183,6 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
                     w[v + 2 * q + 1] = 1.0f + __uint_as_float(words[q] & 0xffff0000u);
                 }
             }
-            const std::uint32_t* word = reinterpret_cast<const std::uint32_t*>(&packed[phase]);
 #pragma unroll
             for (int t = 0; t < TM; ++t) {
                 const int column        = t < tokens ? t : 0;
@@ -191,31 +200,38 @@ __global__ __launch_bounds__(kThreads, 3) void hyper_gr_down_kernel(
                                                        w[v + 2 * q + 1]);
                     }
                 }
-                float partial = 0.0F;
 #pragma unroll
-                for (int i = 0; i < V; ++i) {
-                    const auto code = static_cast<std::int8_t>(word[i >> 2] >> ((i & 3) * 8));
-                    partial         = fmaf(static_cast<float>(code), xv[i], partial);
+                for (int r = 0; r < RC; ++r) {
+                    const std::uint32_t* word =
+                        reinterpret_cast<const std::uint32_t*>(&packed[r][phase]);
+                    float partial = 0.0F;
+#pragma unroll
+                    for (int i = 0; i < V; ++i) {
+                        const auto code = static_cast<std::int8_t>(word[i >> 2] >> ((i & 3) * 8));
+                        partial         = fmaf(static_cast<float>(code), xv[i], partial);
+                    }
+                    acc[t * RC + r] = fmaf(partial, scale[r][phase], acc[t * RC + r]);
                 }
-                acc[t] = fmaf(partial, scale[phase], acc[t]);
             }
         }
 #pragma unroll
-        for (int t = 0; t < TM; ++t) { acc[t] = warp_reduce_sum(acc[t]); }
+        for (int t = 0; t < TM * RC; ++t) { acc[t] = warp_reduce_sum(acc[t]); }
         if (lane == 0) {
 #pragma unroll
-            for (int t = 0; t < TM; ++t) { reduce_partials[warp][t] = acc[t]; }
+            for (int t = 0; t < TM * RC; ++t) { reduce_partials[warp][t] = acc[t]; }
         }
         __syncthreads();
         if (warp == 0) {
-            for (int t = lane; t < TM; t += 32) {
+            for (int slot = lane; slot < TM * RC; slot += 32) {
+                const int t = slot / RC;
+                const int r = slot - t * RC;
                 float total = 0.0F;
 #pragma unroll
-                for (int s = 0; s < kWarps; ++s) { total += reduce_partials[s][t]; }
+                for (int s = 0; s < kWarps; ++s) { total += reduce_partials[s][slot]; }
                 if (t < tokens) {
                     // down (BF16) -> hidden = SiLU(down / S), BF16.
                     const float v = __bfloat162float(__float2bfloat16_rn(total)) * inv_streams;
-                    hidden[static_cast<std::int64_t>(t) * kR + blockIdx.x] =
+                    hidden[static_cast<std::int64_t>(t) * kR + blockIdx.x * RC + r] =
                         __float2bfloat16_rn(v * sigmoidf_(v));
                 }
             }
@@ -388,7 +404,7 @@ __global__ __launch_bounds__(kThreads) void hyper_gr_up_mix_kernel(
     }
 }
 
-template <int TM>
+template <int TM, int RC = 1>
 void launch_tm(const GatedResidualArgs& a, cudaStream_t stream) {
     const std::int32_t tokens = a.x.ne[1];
     if (TM != 1) {
@@ -398,8 +414,9 @@ void launch_tm(const GatedResidualArgs& a, cudaStream_t stream) {
     }
     // 257+ CTAs of 256 threads must all be resident at once (launch bounds: three per SM, 128 SMs),
     // or the inject block waits for a second wave behind the whole down projection.
-    const unsigned down_blocks = kR + (a.inject_weight != nullptr ? static_cast<unsigned>(tokens) : 0u);
-    hyper_gr_down_kernel<TM><<<down_blocks, kThreads, 0, stream>>>(
+    const unsigned down_blocks =
+        kR / RC + (a.inject_weight != nullptr ? static_cast<unsigned>(tokens) : 0u);
+    hyper_gr_down_kernel<TM, RC><<<down_blocks, kThreads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(a.x.data),
         static_cast<const __nv_bfloat16*>(a.norm_weight.data),
         static_cast<const std::uint8_t*>(a.down->qdata),
@@ -423,7 +440,9 @@ void launch_tm(const GatedResidualArgs& a, cudaStream_t stream) {
 void hyper_gated_residual_launch(const GatedResidualArgs& args, cudaStream_t stream) {
     const std::int32_t tokens = args.x.ne[1];
     if (tokens <= 1) {
-        launch_tm<1>(args, stream);
+        // One column: two rows a CTA, 128 CTAs. The rows share the loads of the normalized input
+        // and each keeps its own summation order (measured against one and four rows a CTA).
+        launch_tm<1, 2>(args, stream);
     } else if (tokens <= 2) {
         launch_tm<2>(args, stream);
     } else if (tokens <= 4) {

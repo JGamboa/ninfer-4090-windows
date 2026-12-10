@@ -291,4 +291,48 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
     }
 }
 
+bool sparse_moe_inject_supported(std::int32_t tokens) noexcept { return tokens == 1; }
+
+void sparse_moe_inject(const Tensor& x, const SparseMoeWeights& weights, const Tensor& inject,
+                       Tensor& state, const SparseMoeHints& hints, WorkspaceArena& workspace,
+                       cudaStream_t stream) {
+    const std::int32_t tokens = require_tensor(x, "x");
+    if (!sparse_moe_inject_supported(tokens)) {
+        throw std::invalid_argument("sparse_moe_inject: one column only");
+    }
+    if (inject.dtype != DType::FP32 || inject.ne[0] != 4 || inject.ne[1] != 1 ||
+        inject.ne[2] != 1 || inject.ne[3] != 1 || !inject.is_contiguous() ||
+        inject.data == nullptr) {
+        throw std::invalid_argument("sparse_moe_inject: inject must be contiguous FP32 [4,1]");
+    }
+    if (state.dtype != DType::BF16 || state.ne[0] != 4 * kHidden || state.ne[1] != 1 ||
+        state.ne[2] != 1 || state.ne[3] != 1 || !state.is_contiguous() || state.data == nullptr) {
+        throw std::invalid_argument("sparse_moe_inject: state must be contiguous BF16 [8192,1]");
+    }
+    std::vector<AddressRange> ranges;
+    ranges.reserve(16);
+    ranges.push_back(address_range(x.data, x.bytes(), "x"));
+    ranges.push_back(address_range(inject.data, inject.bytes(), "inject"));
+    ranges.push_back(address_range(state.data, state.bytes(), "state"));
+    validate_weights(weights, ranges);
+    detail::SparseMoeDecodePlan plan = detail::resolve_sparse_moe_decode_plan(
+        weights.routed_gate_up.qtype, weights.routed_down.qtype, hints);
+    if (workspace.base() == nullptr || workspace.capacity() < plan.workspace_bytes ||
+        workspace.used() > workspace.capacity() - plan.workspace_bytes) {
+        throw std::invalid_argument("sparse_moe_inject: insufficient workspace capacity");
+    }
+    ranges.push_back(address_range(workspace.base(), workspace.capacity(), "workspace"));
+    require_disjoint(ranges);
+
+    nvtx::ScopedRange moe_range(nvtx::Name::SparseMoeDecode, nvtx::Category::Moe, 1);
+    auto scope        = workspace.scope();
+    plan.store        = true;
+    plan.inject       = inject.data;
+    plan.inject_state = state.data;
+    const detail::SparseMoeDecodeWorkspace views =
+        detail::allocate_sparse_moe_decode_workspace(workspace);
+    Tensor unused_destination;
+    detail::sparse_moe_decode_launch(x, weights, unused_destination, plan, views, stream);
+}
+
 } // namespace ninfer::ops

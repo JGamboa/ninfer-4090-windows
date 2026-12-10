@@ -72,6 +72,25 @@ void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& stat
                              cudaStream_t stream);
 
 /**
+ * Whether `hyper_linear_inject` implements this projection: one column, a 16-byte aligned `x` and a
+ * Q8_G32_FP16 RowSplit weight [2048,4096] on a target that builds the one-column Q8 route.
+ */
+bool hyper_linear_inject_supported(const Tensor& x, const Weight& weight);
+
+/**
+ * A block's output projection with the stream injection in its epilogue, one launch:
+ *
+ *   y        = bf16(weight . x)                       the route of `linear` for this call
+ *   state[s*H+h] = bf16(state[s*H+h] + inject[s] * y[h])
+ *
+ * bitwise equal to `linear` followed by `hyper_connection_inject`; `y` is not materialized. `x` is
+ * BF16 [4096,1], `inject` FP32 [4,1], `state` BF16 [4*2048,1], updated in place. `x` and `inject`
+ * must not overlap `state`.
+ */
+void hyper_linear_inject(const Tensor& x, const Weight& weight, const Tensor& inject, Tensor& state,
+                         cudaStream_t stream);
+
+/**
  * Whether `hyper_gated_residual` implements this gated residual: Q8_G32_FP16 RowSplit down [256,8192]
  * and up [8192,256] mixers, an absent or BF16 inject mixer [4,8192], and 1 <= tokens <= 8. Other
  * weights or wider calls compose the Ops above with ordinary projections.

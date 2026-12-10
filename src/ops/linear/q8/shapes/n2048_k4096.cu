@@ -1,4 +1,5 @@
 #include "ops/linear/q8/q8_shapes.h"
+#include "ops/launcher/hyper_connection.h"
 #include "ops/linear/q8/q8_decode.cuh"
 #include "ops/linear/q8/q8_ksplit_launch.cuh"
 
@@ -59,8 +60,66 @@ void launch_q8_decode_r16(const Tensor& x, const Weight& weight, Tensor& out, cu
             static_cast<const std::uint8_t*>(weight.scales), output);
     CUDA_CHECK(cudaGetLastError());
 }
+
+// The row's BF16 projection is injected into the four hyper-connection streams by the lane that
+// would have stored it: state[s * 2048 + row] += inject[s] * bf16(row), the arithmetic of
+// hyper_connection_inject_kernel.
+struct Q8DecodeHyperInjectEpilogue {
+    const float* inject;
+    __nv_bfloat16* state;
+
+    template <class Output>
+    __device__ __forceinline__ void operator()(const Output&, std::int32_t, std::int32_t row,
+                                               float accumulator) const {
+        const __nv_bfloat16 y = __float2bfloat16_rn(accumulator);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            __nv_bfloat16* slot = state + s * Geometry::kOutputRows + row;
+            const float v       = __bfloat162float(*slot) + inject[s] * __bfloat162float(y);
+            *slot               = __float2bfloat16_rn(v);
+        }
+    }
+};
 #endif
 } // namespace
+
+bool q8_n2048_k4096_hyper_inject_supported(const Tensor& x, const Weight& weight) {
+#if defined(NINFER_SM86)
+    return x.ne[1] == 1 && (reinterpret_cast<std::uintptr_t>(x.data) & 0xfu) == 0 &&
+           weight.qtype == QType::Q8_G32_FP16 && weight.layout == QuantLayout::RowSplit &&
+           weight.n == Geometry::kOutputRows && weight.k == Geometry::kInputRows &&
+           weight.padded_shape[1] == Geometry::kInputRows && weight.qdata != nullptr &&
+           weight.scales != nullptr;
+#else
+    (void)x;
+    (void)weight;
+    return false;
+#endif
+}
+
+void q8_n2048_k4096_hyper_inject_launch(const Tensor& x, const Weight& weight, const Tensor& inject,
+                                        Tensor& state, cudaStream_t stream) {
+#if defined(NINFER_SM86)
+    constexpr int kRowsPerCta = 16;
+    const Q8ContiguousOutput output{nullptr, Geometry::kOutputRows};
+    const Q8DecodeHyperInjectEpilogue epilogue{static_cast<const float*>(inject.data),
+                                               static_cast<__nv_bfloat16*>(state.data)};
+    q8_decode_kernel<Geometry::kInputRows, Geometry::kOutputRows, kRowsPerCta, Q8ContiguousOutput,
+                     Q8DecodeHyperInjectEpilogue>
+        <<<Geometry::kOutputRows / kRowsPerCta, kRowsPerCta * 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), output, epilogue);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    (void)x;
+    (void)weight;
+    (void)inject;
+    (void)state;
+    (void)stream;
+    throw std::logic_error("q8 hyper inject: route is not built for this target");
+#endif
+}
 
 Q8Launch select_q8_n2048_k4096(std::int32_t tokens) {
 #if defined(NINFER_SM86)

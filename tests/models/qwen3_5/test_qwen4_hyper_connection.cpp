@@ -12,6 +12,7 @@
 #include "ops/quantized_weight.h"
 
 #include "ninfer/ops/hyper_connection.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/ple.h"
 
 #include <cuda_fp8.h>
@@ -319,7 +320,74 @@ int gated_residual_q8_case(std::int32_t t, bool with_inject, std::uint32_t seed)
     return failures;
 }
 
-constexpr std::int8_t kIq4NlLevels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+// The one-column output projection that injects its rows into the streams (Q8 [2048,4096], the
+// attention and GDN output projections) must leave the streams bit-equal to the projection
+// followed by hyper_connection_inject, and both are checked against the FP64 evaluation.
+int linear_inject_case(std::uint32_t seed) {
+    const std::string label = "hyper_linear_inject q8 [2048,4096]";
+    constexpr std::int32_t kInput = 4096;
+    const auto x_host     = random_bf16(kInput, seed, -3.0F, 3.0F);
+    const auto state_host = random_bf16(kWidth, seed + 1, -8.0F, 8.0F);
+    std::vector<float> source(static_cast<std::size_t>(kHidden) * kInput);
+    fill_uniform(source, seed + 2, -0.05F, 0.05F);
+    const auto packed = quantized_weight::pack_q8_g32_row_split(source, kHidden, kInput);
+    DeviceBuffer weight_device(packed.payload.size());
+    weight_device.copy_from_host(packed.payload.data(), packed.payload.size());
+    const Weight weight = packed.device_weight(weight_device.p);
+    const std::vector<float> gains{0.0625F, 1.9375F, 1.0F, 0.731F};
+    DeviceBuffer dgains(gains.size() * sizeof(float));
+    dgains.copy_from_host(gains.data(), dgains.bytes);
+
+    auto dx         = upload_bf16(x_host);
+    auto dstate     = upload_bf16(state_host);
+    auto dstate_ref = upload_bf16(state_host);
+    GuardedDeviceBuffer dy(static_cast<std::size_t>(kHidden) * sizeof(std::uint16_t));
+    Tensor x         = bf16_tensor(dx, {kInput, 1});
+    Tensor state     = bf16_tensor(dstate, {kWidth, 1});
+    Tensor state_ref = bf16_tensor(dstate_ref, {kWidth, 1});
+    Tensor y         = bf16_tensor(dy, {kHidden, 1});
+    Tensor inject(dgains.p, DType::FP32, {kStreams, 1});
+
+    int failures = 0;
+    if (!ops::hyper_linear_inject_supported(x, weight)) {
+        std::cerr << label << ": the one-column Q8 projection is not supported\n";
+        return 1;
+    }
+    Tensor two_columns = bf16_tensor(dx, {kInput / 2, 2});
+    if (ops::hyper_linear_inject_supported(two_columns, weight)) {
+        std::cerr << label << ": a call of two columns must keep the composed route\n";
+        ++failures;
+    }
+    ops::linear(x, weight, y, nullptr);
+    ops::hyper_connection_inject(y, inject, state_ref, nullptr);
+    ops::hyper_linear_inject(x, weight, inject, state, nullptr);
+    cuda_synchronize();
+    const auto fused    = from_device<std::uint16_t>(dstate.data(), static_cast<std::size_t>(kWidth));
+    const auto composed = from_device<std::uint16_t>(dstate_ref.data(), static_cast<std::size_t>(kWidth));
+    if (fused != composed) {
+        std::cerr << label << ": streams differ from the projection followed by the injection\n";
+        ++failures;
+    }
+    std::vector<double> expected(static_cast<std::size_t>(kWidth));
+    for (int h = 0; h < kHidden; ++h) {
+        double sum = 0.0;
+        for (int k = 0; k < kInput; ++k) {
+            sum += quantized_weight::logical_weight_fp64(packed, h, k) *
+                   static_cast<double>(x_host[static_cast<std::size_t>(k)]);
+        }
+        for (int s = 0; s < kStreams; ++s) {
+            const std::size_t at = static_cast<std::size_t>(s) * kHidden + h;
+            expected[at] = static_cast<double>(state_host[at]) +
+                           static_cast<double>(gains[static_cast<std::size_t>(s)]) * sum;
+        }
+    }
+    failures += verify_reduction(label, from_device_bf16(dstate.data(), expected.size()), expected,
+                                 composition_criterion());
+    failures += dstate.verify_guards(label) + dx.verify_guards(label);
+    return failures;
+}
+
+constexpr std::int8_t kIq4NlLevels[16] ={-127, -104, -83, -65, -49, -35, -22, -10,
                                           1,    13,   25,  38,  53,  69,  89,  113};
 
 double fp16_value(std::uint16_t h) {
@@ -502,6 +570,7 @@ int main() {
         }
         failures += gated_residual_q8_case(1, false, 450);
         failures += gated_residual_q8_case(6, false, 451);
+        failures += linear_inject_case(470);
         // Splits well inside the 9-column window, exactly on it, and past it.
         for (const auto format : {ops::PleTable::Fp8E4M3, ops::PleTable::Iq4Nl}) {
             failures += ple_case(4, 6, 500, format);

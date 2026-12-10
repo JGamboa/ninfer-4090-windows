@@ -112,6 +112,24 @@ void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& stat
     detail::hyper_connection_inject_launch(y, inject, state, stream);
 }
 
+bool hyper_linear_inject_supported(const Tensor& x, const Weight& weight) {
+    return detail::q8_n2048_k4096_hyper_inject_supported(x, weight);
+}
+
+void hyper_linear_inject(const Tensor& x, const Weight& weight, const Tensor& inject, Tensor& state,
+                         cudaStream_t stream) {
+    constexpr const char* op = "hyper_linear_inject";
+    if (!hyper_linear_inject_supported(x, weight)) {
+        throw std::invalid_argument("hyper_linear_inject: unsupported weight, column count or x");
+    }
+    require_matrix(x, DType::BF16, weight.k, 1, op, "x");
+    require_matrix(inject, DType::FP32, 4, 1, op, "inject");
+    require_matrix(state, DType::BF16, 4 * weight.n, 1, op, "state");
+    require_disjoint(x, state, op);
+    require_disjoint(inject, state, op);
+    detail::q8_n2048_k4096_hyper_inject_launch(x, weight, inject, state, stream);
+}
+
 bool hyper_gated_residual_supported(const Weight& down, const Weight* inject, const Weight& up,
                                     std::int32_t tokens) {
     const auto q8 = [](const Weight& w, std::int32_t n, std::int32_t k) {

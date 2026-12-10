@@ -296,8 +296,21 @@ void TextContext::hyper_ple(const PleParameters& p, std::uint32_t ple_index, Ten
     ple_layer(config_, p, *active_ple_rows_, x, state, work_, ctx_.stream);
 }
 
+void TextContext::hyper_project_inject(const Tensor& input, const LinearParameters& output,
+                                       Tensor& y, const Tensor& inject, Tensor& x) {
+    cudaStream_t s = ctx_.stream;
+    // One column of the main stack: the projection's kernel injects its rows itself. The draft
+    // block and wider calls keep the projection and the injection as two launches.
+    if (!mtp_block_ && ops::hyper_linear_inject_supported(input, output.weight)) {
+        ops::hyper_linear_inject(input, output.weight, inject, x, s);
+        return;
+    }
+    project(input, output, y, work_, s);
+    ops::hyper_connection_inject(y, inject, x, s);
+}
+
 void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u, Tensor& y,
-                                  int fidx) {
+                                  int fidx, const Tensor& inject, Tensor& x) {
     const auto& a   = *config_.attention;
     const auto& qsa = *config_.qsa;
     cudaStream_t s  = ctx_.stream;
@@ -429,19 +442,18 @@ void TextContext::hyper_attention(const AttentionParameters& p, const Tensor& u,
             s, hot);
     }
     ops::sigmoid_mul(gate, attended, s);
-    project(attended.view({d * qh, T}), p.output, y, work_, s);
+    hyper_project_inject(attended.view({d * qh, T}), p.output, y, inject, x);
 }
 
 void TextContext::hyper_gdn(const GdnParameters& p, const Tensor& u, Tensor& y, int gidx,
-                            Phase ph) {
-    cudaStream_t s = ctx_.stream;
+                            Phase ph, const Tensor& inject, Tensor& x) {
     const int T    = u.ne[1];
     const auto ctl = workspace::hyper_gdn_control(work_, config_, T);
     Tensor g       = ctl.g;
     Tensor beta    = ctl.beta;
     gdn_control(u, p, g, beta, work_, ctx_.execution_view());
     const Tensor normalized = gdn_core(p, u, g, beta, gidx, ph);
-    project(normalized, p.output, y, work_, s);
+    hyper_project_inject(normalized, p.output, y, inject, x);
 }
 
 void TextContext::hyper_block(const BlockParameters& block, Tensor& x, Phase ph, std::size_t layer,
@@ -461,11 +473,10 @@ void TextContext::hyper_block(const BlockParameters& block, Tensor& x, Phase ph,
         gated_residual(config_, hyper_b.mixer_residual, x, mixed, &inject, work_, s);
         Tensor y = workspace::hyper_output(work_, config_, T);
         if (const auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
-            hyper_attention(*attention, mixed, y, compact);
+            hyper_attention(*attention, mixed, y, compact, inject, x);
         } else {
-            hyper_gdn(std::get<GdnParameters>(block.mixer), mixed, y, compact, ph);
+            hyper_gdn(std::get<GdnParameters>(block.mixer), mixed, y, compact, ph, inject, x);
         }
-        ops::hyper_connection_inject(y, inject, x, s);
     }
     {
         auto scope        = work_.scope();
@@ -475,7 +486,16 @@ void TextContext::hyper_block(const BlockParameters& block, Tensor& x, Phase ph,
         gated_residual(config_, hyper_b.ffn_residual, x, mixed, &inject, work_, s);
         Tensor y = workspace::hyper_output(work_, config_, T);
         // The sparse MoE stores its branch output; a dense FFN adds into a zeroed buffer.
-        const bool moe = std::holds_alternative<ops::SparseMoeWeights>(block.ffn);
+        const auto* moe_weights = std::get_if<ops::SparseMoeWeights>(&block.ffn);
+        const bool moe          = moe_weights != nullptr;
+        if (moe && !mtp_block_ && ops::sparse_moe_inject_supported(T)) {
+            // One column of the main stack: the MoE's last kernel injects its rows itself.
+            auto call = work_.scope();
+            WorkspaceArena scratch(work_.alloc_bytes(ffn_workspace_bytes(block.ffn, T, T)));
+            ops::sparse_moe_inject(mixed, *moe_weights, inject, x,
+                                   next_projection_hints(static_cast<int>(layer)), scratch, s);
+            return;
+        }
         if (!moe) { ops::zero_fill(y.data, y.bytes(), s); }
         ffn(mixed, block.ffn, y, next_projection_hints(static_cast<int>(layer)), work_, s, false,
             moe ? ops::SparseMoeEpilogue::Store : ops::SparseMoeEpilogue::AddResidual);

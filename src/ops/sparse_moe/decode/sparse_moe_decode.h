@@ -22,6 +22,10 @@ struct SparseMoeDecodePlan {
     std::size_t next_weight_prefetch_bytes = 0;
     // Store epilogue: D4 does not read the destination.
     bool store = false;
+    // InjectStreams epilogue: FP32 [4] injection weights and the BF16 [4*2048] stream state the
+    // rows are injected into; null for the other epilogues.
+    const void* inject = nullptr;
+    void* inject_state = nullptr;
 };
 
 struct SparseMoeDecodeWorkspace {
