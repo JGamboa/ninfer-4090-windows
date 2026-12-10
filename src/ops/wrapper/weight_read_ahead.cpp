@@ -15,7 +15,7 @@
 namespace ninfer::ops {
 
 void weight_read_ahead(const WeightSpan* spans, int count, std::uint32_t* state,
-                       std::uint32_t launch_id, cudaStream_t stream) {
+                       std::uint32_t launch_id, cudaStream_t stream, int grid_blocks) {
     if (count <= 0) { return; }
     if (count > kWeightReadAheadSpans || spans == nullptr || state == nullptr || launch_id == 0) {
         throw std::invalid_argument(
@@ -34,7 +34,7 @@ void weight_read_ahead(const WeightSpan* spans, int count, std::uint32_t* state,
         ++n;
     }
     if (n == 0) { return; }
-    detail::weight_read_ahead_launch(lines.data(), n, state, launch_id, stream);
+    detail::weight_read_ahead_launch(lines.data(), n, state, launch_id, stream, grid_blocks);
 }
 
 std::int64_t weight_read_ahead_budget(int device) {

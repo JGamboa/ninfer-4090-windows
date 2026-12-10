@@ -195,6 +195,15 @@ void device_lanes() {
         std::uint32_t words[ops::kWeightReadAheadStateWords] = {};
         cudaMemcpy(words, state, sizeof(words), cudaMemcpyDeviceToHost);
         check(words[0] >= 1 && words[0] <= 5 && words[1] == 0, "the turn is an id of the last pass");
+        // Between passes: a primed read on its own lane and turn words, then the pass again.
+        check(lanes.prime(spans, stream, 8), "prime between passes");
+        check(!lanes.prime(too_big, stream, 8), "a first span over the budget primes nothing");
+        check(cudaGraphLaunch(exec, stream) == cudaSuccess, "replay after a primed read");
+        check(cudaDeviceSynchronize() == cudaSuccess, "primed read and replay complete");
+        check_unchanged(buffers, host, "a primed read leaves the weights unchanged");
+        cudaMemcpy(words, state, sizeof(words), cudaMemcpyDeviceToHost);
+        check(words[0] >= 1 && words[0] <= 5 && words[1] == 0 && words[3] == 0,
+              "a primed read leaves the chain's turn alone");
         cudaGraphExecDestroy(exec);
         cudaGraphDestroy(graph);
     }

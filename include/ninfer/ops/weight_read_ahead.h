@@ -20,7 +20,8 @@ struct WeightSpan {
 
 inline constexpr int kWeightReadAheadSpans = 64;
 // Device words of the state one chain of read-aheads owns (weight_read_ahead's `state`).
-inline constexpr int kWeightReadAheadStateWords = 2;
+// Words 2 and 3 are a second, independent (turn, sink) pair for a read-ahead outside the chain.
+inline constexpr int kWeightReadAheadStateWords = 4;
 
 /**
  * weight_read_ahead reads `count` spans of device weights (count <= kWeightReadAheadSpans) into
@@ -40,7 +41,7 @@ inline constexpr int kWeightReadAheadStateWords = 2;
  * Enqueued on `stream` without host synchronization; valid inside CUDA Graph capture.
  */
 void weight_read_ahead(const WeightSpan* spans, int count, std::uint32_t* state,
-                       std::uint32_t launch_id, cudaStream_t stream);
+                       std::uint32_t launch_id, cudaStream_t stream, int grid_blocks = 0);
 
 /**
  * The bytes one read-ahead launch may hold on `device`: its L2 cache; 0 on a device whose L2

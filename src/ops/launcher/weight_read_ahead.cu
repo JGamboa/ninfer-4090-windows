@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -76,7 +77,7 @@ __global__ void __launch_bounds__(kAheadThreads)
 } // namespace
 
 void weight_read_ahead_launch(const ReadAheadLines* spans, int count, std::uint32_t* state,
-                              std::uint32_t launch_id, cudaStream_t stream) {
+                              std::uint32_t launch_id, cudaStream_t stream, int grid_blocks) {
     AheadSpans s{};
     for (int i = 0; i < count; ++i) {
         s.data[i]  = spans[i].first;
@@ -86,7 +87,8 @@ void weight_read_ahead_launch(const ReadAheadLines* spans, int count, std::uint3
     CUDA_CHECK(cudaGetDevice(&device));
     int multiprocessors = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device));
-    const int blocks = std::max(1, (multiprocessors + kAheadGridShare - 1) / kAheadGridShare);
+    int blocks = std::max(1, (multiprocessors + kAheadGridShare - 1) / kAheadGridShare);
+    if (grid_blocks > 0) { blocks = grid_blocks; }
     read_ahead_kernel<<<blocks, kAheadThreads, 0, stream>>>(s, count, state, launch_id & 63u);
     CUDA_CHECK(cudaGetLastError());
 }

@@ -67,14 +67,22 @@ public:
     void begin() noexcept;
     // Reads the prefix of `spans` that fits the budget on the next lane, after the work `stream`
     // has issued. False when no span fits or the lanes are inactive.
-    bool launch(const ReadAheadSpans& spans, cudaStream_t stream);
+    // `consumed_first` bytes at the head of `spans` are read by the pass before the rest is held
+    // (a layer's own first weights), so they do not count against the budget.
+    bool launch(const ReadAheadSpans& spans, cudaStream_t stream, std::int64_t consumed_first = 0);
     // Makes `stream` wait for the lanes that launched in this pass.
     void join(cudaStream_t stream);
+    // Outside a pass: reads `spans` into L2 once the work `after` has issued is done, on a lane of
+    // its own turn words, while the host prepares the next pass (the device is idle then). Eager,
+    // never captured; `grid_blocks` 0 keeps the chain's grid. False when nothing was launched.
+    bool prime(const ReadAheadSpans& spans, cudaStream_t after, int grid_blocks);
 
 private:
     std::array<cudaStream_t, 2> lanes_{};
     std::array<bool, 2> forked_{};
     cudaEvent_t fork_ = nullptr, join_ = nullptr;
+    cudaStream_t prime_lane_ = nullptr;
+    cudaEvent_t prime_event_ = nullptr;
     std::uint32_t* state_ = nullptr;
     std::uint32_t launches_ = 0;
     std::int64_t budget_    = 0;

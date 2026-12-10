@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -112,6 +113,14 @@ void add_tail_spans(ReadAheadSpans& spans, const BlockParameters& block) {
 }
 
 } // namespace
+
+bool hyper_prime_read_ahead(const Parameters& parameters, ReadAheadLanes& lanes, cudaStream_t after,
+                            int grid_blocks) {
+    if (parameters.text.layers.empty() || !parameters.text.layers.front().hyper) { return false; }
+    ReadAheadSpans spans;
+    add_head_spans(spans, parameters.text.layers.front());
+    return lanes.prime(spans, after, grid_blocks);
+}
 
 void TextContext::hyper_embed(const Tensor& ids, Tensor& x, Tensor& embedded,
                               const Tensor* visual_indices, const Tensor* visual_embeddings) {
@@ -488,9 +497,26 @@ void TextContext::hyper_layers(Tensor& x, Phase ph) {
     for (std::size_t layer = 0; layer < layer_count; ++layer) {
         if (ahead) {
             ReadAheadSpans spans;
-            add_tail_spans(spans, parameters_.text.layers[layer]);
-            if (layer + 1 < layer_count) { add_head_spans(spans, parameters_.text.layers[layer + 1]); }
-            lanes->launch(spans, ctx_.stream);
+            const auto& own = parameters_.text.layers[layer];
+            std::int64_t consumed_first = 0;
+            // A PLE layer streams its two projections (42 MB) before its mixer: the launch before
+            // it reads those instead of the layer's head, which would not survive them in L2, and
+            // this launch reads the head first, while the PLE kernels run.
+            if (own.hyper->ple) {
+                add_head_spans(spans, own);
+                for (int i = 0; i < spans.count; ++i) { consumed_first += spans.items[std::size_t(i)].bytes; }
+            }
+            add_tail_spans(spans, own);
+            if (layer + 1 < layer_count) {
+                const auto& next = parameters_.text.layers[layer + 1];
+                if (next.hyper->ple) {
+                    spans.add(next.hyper->ple->key_projection.weight);
+                    spans.add(next.hyper->ple->value_projection.weight);
+                } else {
+                    add_head_spans(spans, next);
+                }
+            }
+            lanes->launch(spans, ctx_.stream, consumed_first);
         }
         const auto& block  = parameters_.text.layers[layer];
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;

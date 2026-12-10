@@ -6,6 +6,7 @@
 
 #include "ninfer/types.h"
 #include "models/qwen3_5/execution/parameters.h"
+#include "models/qwen3_5/state/read_ahead_lanes.h"
 #include "ninfer/ops/softmax_attention.h"
 
 #include <cstddef>
@@ -60,5 +61,12 @@ struct HyperWorkspaceQuery {
 /// output. The output head's Linear scratch is not included.
 [[nodiscard]] std::size_t hyper_final_workspace_bytes(const Parameters& parameters,
                                                       std::int32_t first, std::int32_t last);
+
+/// Reads the first layer's head weights (mixer gated residual and the mixer's input projections)
+/// into L2 on the lanes' own stream once the work `after` carries is done: the next one-column
+/// decode pass finds them there. Launched after a pass is submitted, it runs in the host's gap
+/// between two passes, when the device is idle. False when nothing was launched.
+bool hyper_prime_read_ahead(const Parameters& parameters, ReadAheadLanes& lanes, cudaStream_t after,
+                            int grid_blocks);
 
 } // namespace ninfer::models::qwen3_5::execution

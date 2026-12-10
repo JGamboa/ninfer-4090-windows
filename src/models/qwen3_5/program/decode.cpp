@@ -9,6 +9,9 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scatter.h"
 #include "models/qwen3_5/execution/ple_rows.h"
+#include "models/qwen3_5/execution/hyper_workspace.h"
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -404,6 +407,15 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         mark_workspace_usage(workspace_plan.ordinary_round);
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
+        // The next one-column pass begins with weights no lane of this pass reads (layer 0's
+        // gated residual and input projections): read them once this pass is done, while the
+        // host turns the token around and the device is idle.
+        constexpr int kPrimeBlocks = 32;
+        if (qwen4_runtime && qwen4_runtime->read_ahead != nullptr && lanes.size() == 1 &&
+            qwen4_runtime->read_ahead->reads(1)) {
+            execution::hyper_prime_read_ahead(parameters, *qwen4_runtime->read_ahead,
+                                              device.stream, kPrimeBlocks);
+        }
         submit_range.reset();
         timing.begin_wait();
         {

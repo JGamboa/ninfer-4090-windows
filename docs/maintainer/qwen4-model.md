@@ -1022,10 +1022,50 @@ Greedy text of every run is byte-identical to the build before (md5 of all eight
 `ninfer_sparse_moe_test` pass. Not measured: sm_120a, several requests, a Qwen3.5 MoE artifact, the 32K prompt
 (the gap vanishes in nsys there, 2.5 % of the prefill, without a resolvable tok/s change).
 
-Not done, ranked by what a profile of this step suggests (inferred, not measured): the gating on a side stream
-beside the input projection (+1 % e2e as a prototype, but it needs workspace lifetimes held across streams), priming
-L2 with layer 0 in the host gap, fusing `inject` with the next stats and `rmsnorm_d128` with `gate_mul`
-(about 1 % each). Weight bytes are the floor: a step reads about 2.8 GB, 3.0 ms at 0.94 TB/s against 3.97 ms.
+#### Priming layer 0, PLE-aware read-ahead order and a four-CTA top-8 (sm_89)
+
+A per-kernel attribution of the stationary one-column step (nsys, 250 steps; ncu `dram__bytes` on the first 100
+kernels, cold cache) corrected the byte count: a step reads about 3.0-3.06 GB (the output head 397 MB, 14.4 MB a
+layer of routed experts, 15.5 MB on layers 34, 38 and 39), so the DRAM floor at 0.94 TB/s is about 3.26 ms and the
+step was already at about 83 %. Layers 0-2 cost 111 / 117 (with PLE) / 101 us against about 82 in steady state: no
+lane read layer 0's head, and the PLE projections (42 MB, direct) pushed the lane's lines out of L2. Three
+changes, all scheduling of reads or of equal arithmetic:
+
+- **`ReadAheadLanes::prime`**: after a one-column pass a stream of its own reads layer 0's head (gated residual
+  and input projections, 32 blocks) while the host turns the token around.
+- **PLE-aware lists**: on a layer whose own PLE projections stream 42 MB before its mixer, the launch before it
+  reads those, and the launch on that layer reads the layer's head first.
+- **`sparse_moe_d2_rank4_kernel`** replaces the one-CTA rank counting (which is removed): four CTAs rank the
+  ids, the selected logits go to `alpha` and CTA 0 of the gate/up kernel turns them into the weights before the
+  down kernel reads them. Same total order, ids and arithmetic.
+
+RTX 4090, A8 artifact (decode is the same on the A16 one), KV fp8, greedy, five alternated runs of the build
+before and after (MTP rows: three), median decode tok/s, text md5 identical in every run:
+
+| | Before | After |
+|---|---|---|
+| Decode, short chat | 256.1 | 264.9 (+3.4 %) |
+| Decode after the 10K prompt | 229.9 | 237.4 (+3.3 %) |
+| MTP 3 + chain, chat_long | 277.3 | 277.1 |
+| MTP 3 + chain, edit_8k | 634.1 | 633.9 |
+
+The prime covers only one-column passes (`reads(1)`), so the speculative rounds keep their schedule.
+`ninfer_sparse_moe_test` (FP64 oracle, T = 1 included), `ninfer_weight_read_ahead_test` and
+`ninfer_qwen3_5_read_ahead_lanes_test` (a case for `prime`) pass. Measured but not kept: reading a row's Q4 scales
+with one instruction in the gate/up kernel (0 %), the down kernel with two rows per CTA (-0.3 %), priming the
+routed `down` weights while gate/up runs (the DRAM is already saturated there: gate/up goes from 11.7 us with the
+lane idle to about 16 us with it).
+Per-kernel attribution (us a step, short chat, before): sparse MoE 1243, hyper gated residuals 748, mixer input
+projections 701, output head 424 (937 GB/s), mixer output projection 219, GDN core 173, attention core 171, PLE 66.
+The routed gate/up streams at 712 GB/s (0.78-0.80 TB/s with the lane idle) and the Q5 down at 650; 115 kernels
+with direct DRAM cost 431 us over the 0.94 TB/s bound, and 331 kernels of 2.5 us or less add up to 540 us of
+latency-bound time.
+
+Not done, ranked by what the attribution suggests (inferred): the GDN `a`/`b` gating (4 us a layer for 0.29 MB,
+about 1.5-1.8 % if split or fused with the `qkvz` projection), `hyper_gr_down` (5.7 us a call with its weights in
+L2), the PLE grouped RMSNorm and the layer-0 `down` (20.8 us, competes with the lane), fusing `inject` with the next
+stats and `rmsnorm_d128` with `gate_mul` (30-40 us in all), and the gating on a side stream (+1 % as a prototype,
+needs workspace lifetimes held across streams). The estimated ceiling with those is about 275-280 tok/s.
 
 ### Routed gate/up in prefill: line read-ahead and the direct-decode kernel (sm_89)
 

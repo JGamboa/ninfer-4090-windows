@@ -19,6 +19,6 @@ struct ReadAheadLines {
 
 // Host entry; assumes the wrapper trimmed every span to whole lines and 0 < count <= kWeightReadAheadSpans.
 void weight_read_ahead_launch(const ReadAheadLines* spans, int count, std::uint32_t* state,
-                              std::uint32_t launch_id, cudaStream_t stream);
+                              std::uint32_t launch_id, cudaStream_t stream, int grid_blocks = 0);
 
 } // namespace ninfer::ops::detail

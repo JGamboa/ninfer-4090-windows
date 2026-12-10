@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -104,39 +105,48 @@ __global__ void sparse_moe_d2_warp_kernel(const float* __restrict__ scores, int*
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     sparse_moe_select_top8_warp(scores, ids, alpha, shared_scale, selected_logits);
 }
-#else
+#endif
+
 // The same selection by rank counting, for sm_89, which has no programmatic dependent launch: D3
 // cannot start beside D2 there, so the single warp's merge (7.4 us on an RTX 4090) is serial time
-// in every layer; this kernel takes 3.4 us. One CTA: thread i counts the scores that rank above
-// score i (the same total order: value, then the lower id), and the eight threads of rank 0..7
-// publish their id and logit. The ids, their order and the weights are the ones
-// sparse_moe_select_top8_warp produces.
-__global__ void sparse_moe_d2_rank_kernel(const float* __restrict__ scores, int* __restrict__ ids,
-                                          float* __restrict__ alpha,
-                                          float* __restrict__ shared_scale) {
+// in every layer. It is spread over four CTAs (one multiprocessor each): CTA c
+// ranks the ids [64c, 64c + 64), thread (id, q) counts the scores of quarter q that rank above
+// score id (the total order is the value, then the lower id), and the four counts of an id sit in
+// adjacent lanes and add by two shuffles. The ids and their order are the ones
+// sparse_moe_select_top8_warp produces. No single CTA holds the eight selected
+// logits the softmax needs: they go to `alpha` as they are and CTA 0 of the gate/up kernel turns
+// them into the weights (sparse_moe_d3_nine_warp_kernel, the arithmetic of
+// sparse_moe_route_weights_warp), before the down kernel reads them. The shared scale is final.
+constexpr int kD2RankBlocks = 4;
+__global__ void sparse_moe_d2_rank4_kernel(const float* __restrict__ scores, int* __restrict__ ids,
+                                           float* __restrict__ selected_logits,
+                                           float* __restrict__ shared_scale) {
     __shared__ __align__(16) float staged[kExperts];
-    __shared__ float selected_logits[kTopK];
-    const int id      = static_cast<int>(threadIdx.x);
-    const float value = scores[id];
-    staged[id]        = value;
+    constexpr int kIdsPerBlock = kExperts / kD2RankBlocks;
+    const int tid              = static_cast<int>(threadIdx.x);
+    staged[tid]                = scores[tid];
+    if (blockIdx.x == 0 && tid == 0) { *shared_scale = sigmoid(scores[kExperts]); }
     __syncthreads();
-    int rank = 0;
-#pragma unroll 4
-    for (int other = 0; other < kExperts; other += 4) {
-        const float4 v = load_vec<float4>(staged + other);
+    const int id      = static_cast<int>(blockIdx.x) * kIdsPerBlock + (tid >> 2);
+    const int quarter = tid & 3;
+    const float value = staged[id];
+    int rank          = 0;
+#pragma unroll
+    for (int item = 0; item < kExperts / 4; item += 4) {
+        const int other = quarter * (kExperts / 4) + item;
+        const float4 v  = load_vec<float4>(staged + other);
         rank += static_cast<int>(v.x > value || (v.x == value && other + 0 < id));
         rank += static_cast<int>(v.y > value || (v.y == value && other + 1 < id));
         rank += static_cast<int>(v.z > value || (v.z == value && other + 2 < id));
         rank += static_cast<int>(v.w > value || (v.w == value && other + 3 < id));
     }
-    if (rank < kTopK) {
+    rank += __shfl_xor_sync(kFullWarpMask, rank, 1);
+    rank += __shfl_xor_sync(kFullWarpMask, rank, 2);
+    if (quarter == 0 && rank < kTopK) {
         ids[rank]             = id;
         selected_logits[rank] = value;
     }
-    __syncthreads();
-    if (id < 32) { sparse_moe_route_weights_warp(scores, selected_logits, alpha, shared_scale); }
 }
-#endif
 
 struct Q4Codec {
     static constexpr int kGroupK         = 64;
@@ -288,7 +298,7 @@ __global__ void sparse_moe_d3_nine_warp_kernel(
     const __nv_bfloat16* __restrict__ x, const int* __restrict__ ids,
     const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_high,
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
-    const std::uint8_t* __restrict__ shared_scales, float* __restrict__ act) {
+    const std::uint8_t* __restrict__ shared_scales, float* __restrict__ act, float* route_alpha) {
     __shared__ __align__(16) __nv_bfloat16 x_shared[kHidden];
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -298,6 +308,15 @@ __global__ void sparse_moe_d3_nine_warp_kernel(
     __syncthreads();
 
     const int j = static_cast<int>(blockIdx.x);
+    if (route_alpha != nullptr && j == 0 && warp == 0) {
+        // The selection (sparse_moe_d2_rank4_kernel) left the eight selected logits here in rank
+        // order: their softmax, as sparse_moe_route_weights_warp computes it, for the down kernel.
+        float exponential = 0.0f;
+        if (lane < kTopK) { exponential = expf(route_alpha[lane] - route_alpha[0]); }
+        float denominator = warp_reduce_sum(exponential);
+        denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
+        if (lane < kTopK) { route_alpha[lane] = exponential / denominator; }
+    }
     float gate  = 0.0f;
     float up    = 0.0f;
     if (warp < kTopK) {
@@ -562,7 +581,8 @@ void launch_d1(const Tensor& x, const SparseMoeWeights& weights,
 
 template <class Codec>
 void launch_d3_dependent_codec(const Tensor& x, const SparseMoeWeights& weights,
-                               const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream) {
+                               const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream,
+                               float* route_alpha) {
     const auto* input         = static_cast<const __nv_bfloat16*>(x.data);
     const auto* ids           = static_cast<const int*>(workspace.ids.data);
     auto* act                 = static_cast<float*>(workspace.scratch.data);
@@ -573,7 +593,8 @@ void launch_d3_dependent_codec(const Tensor& x, const SparseMoeWeights& weights,
     const auto* shared_scales = static_cast<const std::uint8_t*>(weights.shared_gate_up.scales);
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(kIntermediate), dim3(9 * 32), 0, stream}, sparse_moe_d3_nine_warp_kernel<Codec>,
-        input, ids, routed_codes, routed_high, routed_scales, shared_codes, shared_scales, act));
+        input, ids, routed_codes, routed_high, routed_scales, shared_codes, shared_scales, act,
+        route_alpha));
 }
 
 void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
@@ -582,8 +603,11 @@ void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
     auto* ids          = static_cast<int*>(workspace.ids.data);
     auto* alpha        = static_cast<float*>(workspace.alpha.data);
     auto* shared_scale = static_cast<float*>(workspace.shared_scale.data);
+    float* route_alpha = nullptr;
 #if defined(NINFER_SM86)
-    sparse_moe_d2_rank_kernel<<<1, kExperts, 0, stream>>>(scores, ids, alpha, shared_scale);
+    sparse_moe_d2_rank4_kernel<<<kD2RankBlocks, kExperts, 0, stream>>>(scores, ids, alpha,
+                                                                     shared_scale);
+    route_alpha = alpha;
 #else
     sparse_moe_d2_warp_kernel<<<1, 32, 0, stream>>>(scores, ids, alpha, shared_scale);
 #endif
@@ -591,10 +615,10 @@ void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
 
     switch (weights.routed_gate_up.qtype) {
     case QType::Q4_G64_FP16:
-        launch_d3_dependent_codec<Q4Codec>(x, weights, workspace, stream);
+        launch_d3_dependent_codec<Q4Codec>(x, weights, workspace, stream, route_alpha);
         return;
     case QType::Q8_G32_FP16:
-        launch_d3_dependent_codec<Q8Codec>(x, weights, workspace, stream);
+        launch_d3_dependent_codec<Q8Codec>(x, weights, workspace, stream, route_alpha);
         return;
     default:
         throw std::invalid_argument("sparse_moe: unsupported D3 codec");

@@ -7,7 +7,9 @@
 #include "ninfer/ops/weight_read_ahead.h"
 #include "ninfer/ops/zero_fill.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5 {
@@ -50,6 +52,8 @@ ReadAheadLanes::ReadAheadLanes(const Tensor& state, int max_columns, cudaStream_
     for (cudaStream_t& lane : lanes_) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&lane, cudaStreamNonBlocking));
     }
+    CUDA_CHECK(cudaStreamCreateWithFlags(&prime_lane_, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&prime_event_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&fork_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&join_, cudaEventDisableTiming));
     CUDA_CHECK(cudaMemsetAsync(state_, 0, ops::kWeightReadAheadStateWords * 4, stream));
@@ -63,6 +67,11 @@ ReadAheadLanes::~ReadAheadLanes() {
             cudaStreamDestroy(lane);
         }
     }
+    if (prime_lane_ != nullptr) {
+        cudaStreamSynchronize(prime_lane_);
+        cudaStreamDestroy(prime_lane_);
+    }
+    if (prime_event_ != nullptr) { cudaEventDestroy(prime_event_); }
     if (fork_ != nullptr) { cudaEventDestroy(fork_); }
     if (join_ != nullptr) { cudaEventDestroy(join_); }
 }
@@ -72,19 +81,21 @@ void ReadAheadLanes::begin() noexcept {
     forked_   = {};
 }
 
-bool ReadAheadLanes::launch(const ReadAheadSpans& spans, cudaStream_t stream) {
+bool ReadAheadLanes::launch(const ReadAheadSpans& spans, cudaStream_t stream,
+                            std::int64_t consumed_first) {
     if (!active()) { return false; }
     // The cache keeps what was read last: the spans' prefix that fits the launch's budget.
-    std::int64_t bytes = 0;
-    int kept           = 0;
-    while (kept < spans.count && bytes + spans.items[std::size_t(kept)].bytes <= budget_) {
+    const std::int64_t budget = budget_ + std::max<std::int64_t>(consumed_first, 0);
+    std::int64_t bytes        = 0;
+    int kept                  = 0;
+    while (kept < spans.count && bytes + spans.items[std::size_t(kept)].bytes <= budget) {
         bytes += spans.items[std::size_t(kept++)].bytes;
     }
     if (kept == 0) { return false; }
     // The chain's turn starts from zero in every pass, whatever the pass before it left there.
     // A kernel, not a memset node: a memset node in this graph stalls the main branch's first
     // kernels for hundreds of microseconds while a lane runs.
-    if (launches_ == 0) { ops::zero_fill(state_, ops::kWeightReadAheadStateWords * 4, stream); }
+    if (launches_ == 0) { ops::zero_fill(state_, 2 * 4, stream); }
     const std::uint32_t id = ++launches_;
     const std::size_t lane = id & 1u;
     CUDA_CHECK(cudaEventRecord(fork_, stream));
@@ -101,6 +112,23 @@ void ReadAheadLanes::join(cudaStream_t stream) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, join_));
         forked_[lane] = false;
     }
+}
+
+bool ReadAheadLanes::prime(const ReadAheadSpans& spans, cudaStream_t after, int grid_blocks) {
+    if (!active() || prime_lane_ == nullptr) { return false; }
+    std::int64_t bytes = 0;
+    int kept           = 0;
+    while (kept < spans.count && bytes + spans.items[std::size_t(kept)].bytes <= budget_) {
+        bytes += spans.items[std::size_t(kept++)].bytes;
+    }
+    if (kept == 0) { return false; }
+    // After the pass `after` carries: the device is busy until then, and idle from then until the
+    // host submits the next pass.
+    CUDA_CHECK(cudaEventRecord(prime_event_, after));
+    CUDA_CHECK(cudaStreamWaitEvent(prime_lane_, prime_event_));
+    // Its own turn words (2, 3) and a constant id: it never yields to the chain.
+    ops::weight_read_ahead(spans.items.data(), kept, state_ + 2, 1, prime_lane_, grid_blocks);
+    return true;
 }
 
 } // namespace ninfer::models::qwen3_5
