@@ -110,6 +110,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             qwen4.ple.decode_rows = &ple_rows;
             card.set_qwen4_runtime(&qwen4);
         }
+        card.set_read_ahead(state.execution.read_ahead);
         Tensor anchors            = frame.anchors.slice(0, 0, batch_size);
         Tensor frontiers          = frame.base_frontiers.slice(0, 0, batch_size);
         Tensor budgets            = frame.remaining_budgets.slice(0, 0, batch_size);

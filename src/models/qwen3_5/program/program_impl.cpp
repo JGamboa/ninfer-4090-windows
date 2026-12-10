@@ -172,6 +172,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         qwen4_runtime->stream_ones       = qwen4_state->stream_ones();
         qwen4_runtime->read_ahead        = &qwen4_state->read_ahead();
     }
+    if (plan.persistent.read_ahead_state) {
+        dense_read_ahead = std::make_unique<qwen3_5::ReadAheadLanes>(
+            plan.persistent.read_ahead_state->bind(backing),
+            execution::dense_read_ahead_columns(parameters), device.stream);
+    }
     if (plan.context_cache.host_state_slots != 0) {
         const std::uint64_t host_state_bytes =
             static_cast<std::uint64_t>(state_images->host_layout().image_bytes) *

@@ -611,6 +611,8 @@ public:
     // Qwen4 only: its persistent state buffers and the execution view built on them.
     std::unique_ptr<qwen3_5::Qwen4State> qwen4_state;
     std::unique_ptr<execution::Qwen4Runtime> qwen4_runtime;
+    // Dense ternary models only: the weight read-ahead lanes of the decode passes.
+    std::unique_ptr<qwen3_5::ReadAheadLanes> dense_read_ahead;
     std::unique_ptr<qwen3_5::HostStatePool> host_state_images;
     std::unique_ptr<StateImageStore> state_store;
     std::optional<GdnReplayRecords> replay_records;

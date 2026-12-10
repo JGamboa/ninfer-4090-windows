@@ -32,6 +32,15 @@ enum class GdnStateAction : std::uint8_t {
     RecordForReplay,
 };
 
+// The widest decode call of a dense model that reads ahead (dense_read_ahead_columns), in columns.
+// One: at the four columns of an MTP verify round the lane measured +1.2% on a chat prompt and
+// -1.7% on an edit prompt, and wider calls lose.
+inline constexpr int kDenseReadAheadMaxColumns = 1;
+
+// The widest decode call whose layers read their weights ahead on the Program's lanes, 0 for a
+// model that does not: the dense layers of ternary (T5) weights, see run_layers.
+[[nodiscard]] int dense_read_ahead_columns(const Parameters& parameters);
+
 struct NullTap {
     static constexpr bool enabled = false;
 };
@@ -102,6 +111,11 @@ public:
     // Qwen4: PLE state/staging/rows, QSA index planes and the stream broadcast operand. Required
     // (and only used) when the model has hyper-connections; borrowed for the context's life.
     void set_qwen4_runtime(const Qwen4Runtime* runtime) noexcept { qwen4_ = runtime; }
+
+    // The decode passes' weight read-ahead lanes of a dense model (Program state, borrowed for
+    // the context's life); null where a pass has none. A Qwen4 pass takes its lanes from the
+    // Qwen4 runtime.
+    void set_read_ahead(ReadAheadLanes* lanes) noexcept { read_ahead_ = lanes; }
 
     void set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot);
     void set_gdn_state_action(GdnStateAction action, const GdnReplayRecords* replay_records);
@@ -301,6 +315,7 @@ private:
     const ops::SamplingConfig* sampling_config_ = nullptr;
     const MtpParameters* mtp_                   = nullptr;
     const Qwen4Runtime* qwen4_                  = nullptr;
+    ReadAheadLanes* read_ahead_                 = nullptr;
     const Tensor* active_ple_rows_              = nullptr;
     // True while the draft's hyper block runs: attention then addresses the MTP cache and its
     // index plane instead of the Main layer `fidx`.

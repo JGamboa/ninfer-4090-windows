@@ -2861,6 +2861,55 @@ Next steps, in order:
     - Adopted: `start-bonsai-server - ninfer.bat` serves the retrained artifact. The published
       Hugging Face artifact is unchanged.
 
+38. Weight read-ahead lane in one-column decode (measured 2026-12-10, RTX 4090 headless,
+    CUDA 13.4, base `caa747e7`, `bonsai25_27b_vl_mtp_q4q5.ninfer`, greedy, thinking off,
+    `--kv-dtype rk4v4-e8`, 256 tokens).
+    - Attribution of a plain decode step (nsys, 809 kernels, 7.49 ms of kernel time): a step
+      streams 5.60 GB of weights (64 layers 5.32 GB, head 0.28 GB), 5.96 ms at the card's
+      0.94 TB/s. The ternary GEMVs run at 896 GB/s overall (gate/up 936, GDN input 929,
+      attention input 932, head 943) except the two 5120-row ones (MLP down 890, mixer output
+      680 GB/s). The other 552 kernels of a step (activation quantization 0.51 ms, GDN
+      recurrence/gating/convolution 0.45 ms, attention 0.17 ms, norms and glue) take 1.26 ms
+      during which the memory is idle. With the weights already in L2 the same GEMVs take
+      13.5 / 13.1 / 20.8 / 11.9 / 13.6 us against 23.6 / 21.6 / 45.7 / 12.4 / 25.9 us cold
+      (`ninfer_t5_bench`, quantization included), so their compute is 1.4 to 1.9 times faster
+      than the memory.
+    - Change: the dense layers of an all-ternary model launch the Qwen4 read-ahead lane
+      (`ops::weight_read_ahead`, `ReadAheadLanes`, now also Program state of a dense ternary
+      model) at each layer's start, 48 blocks, over the mixer output projection, the last
+      20 MiB of the MLP gate/up, the MLP down projection and the next layer's input projection
+      (`dense_read_ahead_spans`, `execution/text.cpp`). Memory access only: greedy text is
+      byte-identical in every run below.
+    - Sweep (one run each, tok/s; off 133.4): output+down+next 144.0; with the whole gate/up
+      143.2; output+gate/up tail+down+next at 32 blocks with a 6/12/20/28 MiB tail
+      149.1/150.0/148.0/144.2; 12 MiB tail at 24/40 blocks 142.3/153.0; 20 MiB at
+      36/40/44/48 blocks 152.0/154.1/155.4/155.2; 28 MiB at 40/48/56 blocks
+      151.4/155.7/155.6; 36 MiB at 56 blocks 147.0; a second launch before the MLP instead of
+      one launch 145.8 to 149.4; 16 or 64 blocks for output+down+next 134.5/133.7.
+    - Four-column MTP verify rounds (MTP 3 + n-gram): output+down+next at 48 blocks measured
+      249.3/249.3/249.9 against 246.2/246.5/246.7 on a chat prompt (+1.2 %) and 482.9/482.8
+      against 491.1/491.0 on an 8K edit prompt (-1.7 %); with the gate/up tail, or up to 32
+      columns, it loses on both. The lane therefore runs for one column only
+      (`kDenseReadAheadMaxColumns`).
+    - Prefill is not memory-bound: `gemm_tall_kernel` takes the same time with its weights in
+      L2 as cold, reads DRAM at 3 to 11 % of the sustained peak, and its main stall is the math
+      pipe (ncu: math-pipe throttle 25 %, wait 18 %, MIO throttle 10 % of sampled warp states;
+      one 8-warp CTA per SM at 237 registers). At a 2048-token chunk its int8 rate is 445
+      (gate/up), 370 (GDN input), 364 (down) and 345 (output) TOP/s against the 700 TOP/s
+      measured for the card. The ternary GEMMs are 78 % of prefill time. Unchanged here.
+    - End to end, five alternated runs against the `caa747e7` binary, identical greedy text:
+
+      | Run | Before | After |
+      |---|---:|---:|
+      | Plain decode, short chat | 133.2 to 133.5 tok/s | **154.9 to 155.2 tok/s** (+16.3 %) |
+      | Plain decode after a 10K-token prompt | 125.7 to 126.0 tok/s | **142.4 to 142.9 tok/s** (+13.4 %) |
+      | MTP 3 + n-gram, long chat | 245.9 to 246.4 tok/s | 246.1 to 246.5 tok/s |
+      | MTP 3 + n-gram, 8K edit | 489.5 to 491.6 tok/s | 489.7 to 491.0 tok/s |
+      | Prefill of the 10K-token prompt | 5.55 to 5.62k tok/s | 5.56 to 5.60k tok/s |
+
+      A plain step is now 6.45 ms, 92 % of the 5.96 ms the weight bytes need at 0.94 TB/s
+      (79.5 % before).
+
 ## Appendix: sources
 
 - Model card and packings: https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf

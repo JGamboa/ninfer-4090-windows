@@ -3,6 +3,7 @@
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/hyper_workspace.h"
 #include "models/qwen3_5/execution/mtp.h"
+#include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/planning/startup.h"
@@ -296,6 +297,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             builder, config, static_cast<std::uint32_t>(effective_prefill_chunk),
             std::max(static_cast<std::uint32_t>(effective_prefill_chunk), round_columns),
             record_columns, hot);
+    }
+    if (!plan.causal_scoring && execution::dense_read_ahead_columns(parameters) > 0) {
+        out.read_ahead_state =
+            add_tensor(builder, DType::I32, {ops::kWeightReadAheadStateWords},
+                       "weight read-ahead state");
     }
     if (plan.causal_scoring) {
         out.score_hidden =

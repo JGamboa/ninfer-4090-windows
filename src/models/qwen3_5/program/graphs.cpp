@@ -310,7 +310,8 @@ void ProgramImpl::prepare_graphs() {
                                         prefill_hidden,
                                         prefill_chunk,
                                         proposal_head,
-                                        qwen4_runtime.get()};
+                                        qwen4_runtime.get(),
+                                        dense_read_ahead.get()};
     };
 
     if (speculative_backend == SpeculativeBackend::None) {

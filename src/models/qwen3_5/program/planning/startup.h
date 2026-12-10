@@ -39,6 +39,9 @@ struct PersistentLayout {
     std::optional<GdnReplayRecordLayout> replay_records;
     std::optional<DFlashPersistentLayout> dflash;
     std::optional<qwen3_5::Qwen4StateLayout> qwen4;
+    // I32 [ops::kWeightReadAheadStateWords] turn and sink words of a dense model's weight
+    // read-ahead lanes (execution::dense_read_ahead_columns); absent when it has none.
+    std::optional<TensorLayout> read_ahead_state;
     qwen3_5::RoundStateLayout round;
     TensorLayout prefill_hidden;
     std::optional<TensorLayout> score_hidden;

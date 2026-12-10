@@ -68,8 +68,10 @@ public:
     // Reads the prefix of `spans` that fits the budget on the next lane, after the work `stream`
     // has issued. False when no span fits or the lanes are inactive.
     // `consumed_first` bytes at the head of `spans` are read by the pass before the rest is held
-    // (a layer's own first weights), so they do not count against the budget.
-    bool launch(const ReadAheadSpans& spans, cudaStream_t stream, std::int64_t consumed_first = 0);
+    // (a layer's own first weights), so they do not count against the budget. `grid_blocks` 0
+    // keeps the read kernel's default grid (ops::weight_read_ahead).
+    bool launch(const ReadAheadSpans& spans, cudaStream_t stream, std::int64_t consumed_first = 0,
+                int grid_blocks = 0);
     // Makes `stream` wait for the lanes that launched in this pass.
     void join(cudaStream_t stream);
     // Outside a pass: reads `spans` into L2 once the work `after` has issued is done, on a lane of

@@ -82,7 +82,7 @@ void ReadAheadLanes::begin() noexcept {
 }
 
 bool ReadAheadLanes::launch(const ReadAheadSpans& spans, cudaStream_t stream,
-                            std::int64_t consumed_first) {
+                            std::int64_t consumed_first, int grid_blocks) {
     if (!active()) { return false; }
     // The cache keeps what was read last: the spans' prefix that fits the launch's budget.
     const std::int64_t budget = budget_ + std::max<std::int64_t>(consumed_first, 0);
@@ -100,7 +100,7 @@ bool ReadAheadLanes::launch(const ReadAheadSpans& spans, cudaStream_t stream,
     const std::size_t lane = id & 1u;
     CUDA_CHECK(cudaEventRecord(fork_, stream));
     CUDA_CHECK(cudaStreamWaitEvent(lanes_[lane], fork_));
-    ops::weight_read_ahead(spans.items.data(), kept, state_, id, lanes_[lane]);
+    ops::weight_read_ahead(spans.items.data(), kept, state_, id, lanes_[lane], grid_blocks);
     forked_[lane] = true;
     return true;
 }

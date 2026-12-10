@@ -8,6 +8,7 @@
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
+#include "core/weight_view.h"
 #include "models/qwen3_5/execution/visual_scatter.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_control.h"
@@ -1218,6 +1219,100 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase,
     ffn(h, weights.ffn, x, hints, work_, ctx_.stream);
 }
 
+// ---- Weight read-ahead of the dense layers ---------------------------------------------------
+// A one-column decode step of a dense ternary model streams 5.6 GB of weights. Its GEMVs decode
+// from L2 1.4 to 1.9 times faster than the memory delivers, so the step is bound by the memory's
+// bandwidth while they run; but between them (activation quantization, GDN recurrence and gating,
+// attention, norms: 1.26 ms of a 7.5 ms step on an RTX 4090) the memory idles, and the 5120-row
+// GEMVs are short enough to be latency-bound. At a layer's start a lane reads, in the order their
+// GEMVs run: the mixer's output projection, the tail of the MLP gate/up, the MLP down projection
+// and the next layer's input projection. The head of the gate/up is left to its own GEMV, which
+// streams at the memory's rate, so the lane and the GEMVs keep the memory busy in turns instead
+// of competing for the same lines. Measurements and the sweep behind the constants:
+// docs/maintainer/bonsai-ternary-design.md, 9.1 item 38.
+
+namespace {
+
+// The gate/up code bytes, from the plane's end, that the lane reads.
+constexpr std::int64_t kDenseReadAheadGateUpTail = std::int64_t{20} << 20;
+// The read kernel's grid: 3/8 of an RTX 4090's SMs. Fewer blocks read too slowly to finish before
+// the GEMVs they serve; more take the memory from the GEMV that runs meanwhile.
+constexpr int kDenseReadAheadBlocks = 48;
+
+const ops::ProjectionWeights& mixer_input(const BlockParameters& block) {
+    if (const auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
+        return attention->projection;
+    }
+    return std::get<GdnParameters>(block.mixer).projection;
+}
+
+const Weight& mixer_output(const BlockParameters& block) {
+    if (const auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
+        return attention->output.weight;
+    }
+    return std::get<GdnParameters>(block.mixer).output.weight;
+}
+
+bool ternary(const Weight& weight) {
+    return weight.qtype == QType::T5_G128_FP16 && weight.layout == QuantLayout::TernaryRowK128;
+}
+
+bool ternary(const ops::ProjectionWeights& projection) {
+    if (const auto* single = std::get_if<ops::SingleProjectionWeight>(&projection)) {
+        return ternary(single->weight);
+    }
+    const auto& paired = std::get<ops::PairedProjectionWeights>(projection);
+    return ternary(paired.first) && ternary(paired.second);
+}
+
+void add_projection(ReadAheadSpans& spans, const ops::ProjectionWeights& projection) {
+    if (const auto* single = std::get_if<ops::SingleProjectionWeight>(&projection)) {
+        spans.add(single->weight);
+        return;
+    }
+    const auto& paired = std::get<ops::PairedProjectionWeights>(projection);
+    spans.add(paired.first);
+    spans.add(paired.second);
+}
+
+// The last `bytes` of a ternary weight's code plane (its scales are stored in the codes' units).
+void add_code_tail(ReadAheadSpans& spans, const Weight& weight, std::int64_t bytes) {
+    const std::uint64_t shape[2] = {std::uint64_t(weight.n), std::uint64_t(weight.k)};
+    const WeightGeometry geometry = weight_geometry(weight.qtype, weight.layout, shape);
+    const std::int64_t plane = std::int64_t(weight.n) * std::int64_t(geometry.code_bytes_per_row);
+    const std::int64_t tail  = std::min(plane, bytes);
+    spans.add(static_cast<const std::uint8_t*>(weight.qdata) + (plane - tail), tail);
+}
+
+// The spans the lane launched at `layer`'s start reads.
+ReadAheadSpans dense_read_ahead_spans(const TextParameters& text, std::size_t layer) {
+    ReadAheadSpans spans;
+    const BlockParameters& block = text.layers[layer];
+    const auto& dense            = std::get<DenseParameters>(block.ffn);
+    spans.add(mixer_output(block));
+    add_code_tail(spans, dense.gate_up.weight, kDenseReadAheadGateUpTail);
+    spans.add(dense.down.weight);
+    if (layer + 1 < text.layers.size()) { add_projection(spans, mixer_input(text.layers[layer + 1])); }
+    return spans;
+}
+
+} // namespace
+
+int dense_read_ahead_columns(const Parameters& parameters) {
+    // Measured for ternary weights only: a layer of 84 MB whose GEMVs decode from L2 faster than
+    // the memory streams. Other dense formats keep their schedule until they are measured.
+    if (parameters.text.layers.empty()) { return 0; }
+    for (const BlockParameters& block : parameters.text.layers) {
+        const auto* dense = std::get_if<DenseParameters>(&block.ffn);
+        if (block.hyper || dense == nullptr || !ternary(mixer_input(block)) ||
+            !ternary(mixer_output(block)) || !ternary(dense->gate_up.weight) ||
+            !ternary(dense->down.weight)) {
+            return 0;
+        }
+    }
+    return kDenseReadAheadMaxColumns;
+}
+
 template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     if (hyper()) {
@@ -1228,8 +1323,15 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         return;
     }
     const bool prefill = ph == Phase::Prefill;
+    ReadAheadLanes* const lanes = read_ahead_;
+    const bool ahead = lanes != nullptr && !prefill && lanes->reads(x.ne[1]);
+    if (ahead) { lanes->begin(); }
     for (std::size_t layer = 0; layer < parameters_.text.layers.size(); ++layer) {
         const auto& block  = parameters_.text.layers[layer];
+        if (ahead) {
+            lanes->launch(dense_read_ahead_spans(parameters_.text, layer), ctx_.stream, 0,
+                          kDenseReadAheadBlocks);
+        }
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact = dimension(config_.compact_layer_indices[layer]);
         nvtx::ScopedRange layer_range(
@@ -1265,6 +1367,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
     }
+    // A capture ends with every stream it forked joined.
+    if (ahead) { lanes->join(ctx_.stream); }
 }
 
 void TextContext::run_layers(Tensor& x, Phase ph) {

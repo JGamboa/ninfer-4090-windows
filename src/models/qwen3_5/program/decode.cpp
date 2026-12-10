@@ -53,6 +53,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
             qwen4.ple.decode_rows = &ple_rows;
             card.set_qwen4_runtime(&qwen4);
         }
+        card.set_read_ahead(state.execution.read_ahead);
 
         Tensor tokens             = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions    = ordinary.cache_positions.slice(0, 0, batch_size);
@@ -397,7 +398,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         execution::OrdinaryBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, qwen4_runtime.get()},
+             proposal_head, qwen4_runtime.get(), dense_read_ahead.get()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -609,7 +610,8 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
 
         execution::MtpBatchContext schedule_state{{device, parameters, work, state_images->linear(),
                                                    round_replay_records(width), io,
-                                                   prefill_hidden, prefill_chunk, proposal_head, qwen4_runtime.get()},
+                                                   prefill_hidden, prefill_chunk, proposal_head,
+                                                   qwen4_runtime.get(), dense_read_ahead.get()},
                                                   decoder->text_kv,
                                                   *decoder->mtp_cache(),
                                                   *io.mtp_decode,

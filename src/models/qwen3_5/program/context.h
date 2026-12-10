@@ -40,6 +40,8 @@ struct ExecutionCore {
     ProposalHead proposal_head;
     // Qwen4 PLE windows/staging, QSA index planes and stream operand; null for every other model.
     const Qwen4Runtime* qwen4 = nullptr;
+    // Weight read-ahead lanes of a dense model's decode passes; null for a pass that has none.
+    ReadAheadLanes* read_ahead = nullptr;
 };
 
 struct PrefillContext {

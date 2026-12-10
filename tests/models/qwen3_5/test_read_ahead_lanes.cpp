@@ -95,6 +95,19 @@ void host_spans() {
         check(f.count == 1 && f.items[0].bytes == 257 * 2048 * 4, "FP32 matrix bytes");
     }
     {
+        // Ternary rows are one plane of 13-byte units per 64 columns (26 per 128, scale included).
+        Weight w;
+        w.qtype  = QType::T5_G128_FP16;
+        w.layout = QuantLayout::TernaryRowK128;
+        w.n      = 5120;
+        w.k      = 6144;
+        w.qdata  = arena;
+        ReadAheadSpans s;
+        s.add(w);
+        check(s.count == 1 && s.items[0].bytes == std::int64_t(5120) * 48 * 26,
+              "ternary code plane bytes");
+    }
+    {
         // Nothing for an unsupported form, a null plane, or a full list.
         Weight w = row_split(QType::Q4_G64_FP16, n, k, nullptr, nullptr, nullptr);
         ReadAheadSpans s;
@@ -168,6 +181,7 @@ void device_lanes() {
     lanes.begin();
     check(lanes.launch(spans, stream), "eager launch");
     check(lanes.launch(spans, stream), "second eager launch on the other lane");
+    check(lanes.launch(spans, stream, 0, 48), "eager launch with an explicit grid");
     check(!lanes.launch(too_big, stream), "a first span over the budget launches nothing");
     lanes.join(stream);
     check(cudaStreamSynchronize(stream) == cudaSuccess, "eager pass completes");
