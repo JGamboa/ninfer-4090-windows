@@ -1218,6 +1218,50 @@ global instead of staged, 64-column warps, a grid of exactly the resident block 
 non-first column tiles. The other 64-k-tile Q4/Q5 GEMMs (dense prefill linears) stage sectors the same way and
 have not been measured for it.
 
+### Sparse attention and hyper-connection kernels in prefill (sm_89)
+
+`sparse_attention_kernel` (`src/ops/launcher/qsa.cu`) no longer stages K or V in shared memory. Row r of
+O^T tile mt is d = 32 (r & 7) + 2 mt + (r >> 3), so the 32 values a lane needs of a V row are contiguous: each
+lane loads them itself (FP8: two 16-byte loads per token, `__byte_perm` pairs the codes of two tokens, the row
+scale is applied with `__hmul2`, which equals the FP32 product rounded to FP16) and builds the V^T fragments in
+registers. FP8 loads run two halves ahead of their use (K steps 0-3, K steps 4-7, V tiles 0-7, V tiles 8-15).
+The warps combine through a `[head][d]` FP32 plane in warp order. Every sum has the same terms in the same
+order as before: `ninfer_qsa_test --bench-attn` output hashes are identical to the previous kernel at every
+shape, and the greedy text of the end-to-end runs is unchanged.
+
+Measured, RTX 4090, KV fp8, one layer (`ninfer_qsa_test --bench-attn`; ncu for the counters, 1024 columns at
+10K visible):
+
+| | before | after |
+|---|---:|---:|
+| 1024 columns, 6K-32K visible | 1170 us | 556 us |
+| 1024 columns, 98K visible | 1230 us | 589 us |
+| 4096 columns, 10K visible | 4546 us | 2139 us |
+| 1 column (decode) | 18.1 us | 18.1 us |
+| 3 columns | 19.7 us | 20.7 us |
+| BF16 KV, 1024 columns | 1153 us | 1092 us |
+| static shared memory per CTA | 39.8 KB | 14.2 KB |
+| tensor pipe (hmma, FP16-accumulate scale) | 9.1 % | 18.7 % |
+| L2 throughput | 42 % | 77 % |
+| long-scoreboard stall per issue | 2.43 | 1.04 |
+
+The call does 34.4 GFLOP (floor 204 us at 169 TFLOP/s) and moves 2.2 GB through L2 with no DRAM traffic (the
+selected rows are L2-resident), so the nearer bound is L2 at about 430 us; the kernel is at 77 % of it. Tried
+and slower: three or four CTAs per SM (168 or 128 registers force local-memory spills: 800 and 1160 us), K and
+V rows staged by `cp.async` (48 KB of shared memory takes the L1: 2x slower), E4M3 pairs converted through
+`__nv_fp8x2_e4m3` for K (613 us). Not done because they change the arithmetic: native E4M3 MMA for QK (the
+query would be quantized), FP16 accumulation.
+
+`grouped_rmsnorm`, `hyper_connection_mix` and `hyper_connection_inject` (`hyper_connection.cu`) read and write
+8 BF16 values per 16-byte access when the row is a multiple of 8 values and the pointers are 16-byte aligned
+(the scalar kernels remain for other shapes); the arithmetic per value and the sum order of the norm are
+unchanged (`ninfer_hyper_connection_test --bench` hashes identical). Per call at 4 streams x 2048: 1024 tokens
+17.9 -> 12.6, 18.9 -> 10.5, 26.2 -> 11.5 us; 4096 tokens 148 -> 146, 170 -> 166, 214 -> 160 us (67 MB arrays,
+DRAM-bound).
+
+Summed GPU kernel time of the prefill (nsys, A8 artifact, 10K prompt): 881 -> 718 ms at chunk 1024 and
+815 -> 649 ms at chunk 4096; sparse attention 90.6 -> 43.3 ms and 105.5 -> 47.3 ms.
+
 ## Not yet qualified
 
 DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051

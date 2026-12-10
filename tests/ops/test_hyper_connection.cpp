@@ -178,12 +178,80 @@ int inject_case(std::int32_t streams, std::int32_t h, std::int32_t t, std::uint3
     return failures;
 }
 
+// `ninfer_hyper_connection_test --bench`: mean latency of the three stream kernels at prefill
+// widths (S=4, H=2048) and an FNV-1a hash of each result's bits, equal between two builds exactly
+// when their outputs are bit-identical.
+template <class F> double time_us(F&& f, int iters) {
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    for (int i = 0; i < 3; ++i) f();
+    cudaEventRecord(a);
+    for (int i = 0; i < iters; ++i) f();
+    cudaEventRecord(b);
+    cudaEventSynchronize(b);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, a, b);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return 1.0e3 * ms / iters;
+}
+
+std::uint64_t hash_bf16(const void* device, std::size_t count) {
+    std::vector<std::uint16_t> host(count);
+    cudaMemcpy(host.data(), device, count * 2, cudaMemcpyDeviceToHost);
+    std::uint64_t hash = 1469598103934665603ull;
+    for (std::uint16_t v : host) hash = (hash ^ v) * 1099511628211ull;
+    return hash;
+}
+
+void bench_case(std::int32_t streams, std::int32_t h, std::int32_t t, int iters) {
+    const std::int32_t width = streams * h;
+    const std::size_t count  = static_cast<std::size_t>(width) * t;
+    auto dx = upload_bf16(random_bf16(count, 501 + t, -4.0F, 4.0F));
+    auto dw = upload_bf16(random_bf16(width, 502, -0.75F, 0.75F));
+    auto dl = upload_bf16(random_bf16(count, 503 + t, -6.0F, 6.0F));
+    auto dy = upload_bf16(random_bf16(static_cast<std::size_t>(h) * t, 504 + t, -8.0F, 8.0F));
+    std::vector<float> inject(static_cast<std::size_t>(streams) * t);
+    fill_uniform(inject, 505 + t, 0.0F, 2.0F);
+    GuardedDeviceBuffer di(inject.size() * sizeof(float));
+    di.copy_from_host(inject.data(), di.bytes());
+    GuardedDeviceBuffer dn(count * 2), dm(static_cast<std::size_t>(h) * t * 2);
+    Tensor tx(dx.data(), DType::BF16, {width, t}), tw(dw.data(), DType::BF16, {width});
+    Tensor tn(dn.data(), DType::BF16, {width, t}), tl(dl.data(), DType::BF16, {width, t});
+    Tensor tm(dm.data(), DType::BF16, {h, t}), ty(dy.data(), DType::BF16, {h, t});
+    Tensor ti(di.data(), DType::FP32, {streams, t});
+    const double norm_us =
+        time_us([&] { ops::grouped_rmsnorm(tx, tw, streams, kEps, tn, nullptr); }, iters);
+    const auto norm_hash = hash_bf16(dn.data(), count);
+    const double mix_us =
+        time_us([&] { ops::hyper_connection_mix(tn, tl, streams, tm, nullptr); }, iters);
+    const auto mix_hash = hash_bf16(dm.data(), static_cast<std::size_t>(h) * t);
+    ops::hyper_connection_inject(ty, ti, tx, nullptr);
+    const auto inject_hash = hash_bf16(dx.data(), count);
+    // Timing reuses the state in place; zero weights keep it finite over the repetitions.
+    std::fill(inject.begin(), inject.end(), 0.0F);
+    di.copy_from_host(inject.data(), di.bytes());
+    const double inject_us =
+        time_us([&] { ops::hyper_connection_inject(ty, ti, tx, nullptr); }, iters);
+    std::cout << "bench S=" << streams << " H=" << h << " T=" << t << std::hex
+              << ": grouped_rmsnorm " << std::dec << norm_us << " us hash " << std::hex << norm_hash
+              << ", mix " << std::dec << mix_us << " us hash " << std::hex << mix_hash << ", inject "
+              << std::dec << inject_us << " us hash " << std::hex << inject_hash << std::dec << '\n';
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench") {
+        for (std::int32_t t : {9, 64, 257, 1024, 2048, 4096}) bench_case(4, 2048, t, 50);
+        bench_case(1, 128, 33, 50);
+        bench_case(16, 128, 1024, 50);
+        return 0;
     }
     int failures = 0;
     std::uint32_t seed = 9100;

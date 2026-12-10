@@ -864,6 +864,102 @@ void bench_case(int visible, int width, int iters, std::mt19937& rng) {
               << " us\n";
 }
 
+// `ninfer_qsa_test --bench-attn`: latency of the FP8 sparse attention alone at prefill shapes
+// (Hq 16 / Hkv 2 / D 256, Row256 FP8 K/V with FP16 row scales, shuffled pages). Column c sits at
+// position visible - width + c and attends 512 random complete blocks of its visible tokens (in
+// ascending order, as select emits them) plus its tail tokens. Prints the mean time and an FNV-1a
+// hash of the output bits, which is the same for two builds exactly when their results are
+// bit-identical.
+void bench_attn_case(int visible, int width, int iters, std::mt19937& rng, bool fp8 = true) {
+    constexpr int D = 256, Hkv = 2, Hq = 16;
+    const int logical = (visible + kPage - 1) / kPage;
+    const int pages   = logical;
+    std::vector<int> table(logical);
+    std::iota(table.begin(), table.end(), 0);
+    std::shuffle(table.begin(), table.end(), rng);
+    auto dtable = to_device_i32(table);
+    const std::size_t plane = std::size_t(pages) * Hkv * kPage;
+    std::vector<std::uint8_t> kb(plane * D * (fp8 ? 1 : 2)), vb(kb.size());
+    std::vector<std::uint16_t> ks(plane), vs(plane);
+    std::uniform_int_distribution<int> code(0, 0x7e);
+    std::uniform_real_distribution<float> scale(0.002f, 0.02f);
+    if (fp8) {
+        for (std::size_t i = 0; i < kb.size(); ++i) {
+            kb[i] = std::uint8_t(code(rng) | (rng() & 0x80));
+            vb[i] = std::uint8_t(code(rng) | (rng() & 0x80));
+        }
+    } else {
+        std::uniform_real_distribution<float> value(-1, 1);
+        for (std::size_t i = 0; i < kb.size(); i += 2) {
+            const std::uint16_t k = f32_to_bf16(value(rng));
+            const __half v        = __float2half_rn(value(rng));
+            std::memcpy(&kb[i], &k, 2);
+            std::memcpy(&vb[i], &v, 2);
+        }
+    }
+    for (std::size_t i = 0; i < plane; ++i) {
+        const __half a = __float2half_rn(scale(rng)), b = __float2half_rn(scale(rng));
+        std::memcpy(&ks[i], &a, 2);
+        std::memcpy(&vs[i], &b, 2);
+    }
+    auto dk = to_device(kb), dv = to_device(vb), dks = to_device(ks), dvs = to_device(vs);
+    std::vector<float> qh(std::size_t(D) * Hq * width);
+    std::uniform_real_distribution<float> u(-1, 1);
+    for (auto& v : qh) v = bfr(u(rng));
+    const ops::QsaGeometry geometry{};
+    const int max_selected = geometry.max_selected();
+    std::vector<int> selected(std::size_t(max_selected) * width, 0), counts(width), rows{0};
+    std::vector<int> blocks;
+    for (int c = 0; c < width; ++c) {
+        const int v = visible - width + c + 1, nb = v / kRatio;
+        blocks.resize(nb);
+        std::iota(blocks.begin(), blocks.end(), 0);
+        const int take = std::min(nb, kBudget);
+        for (int i = 0; i < take; ++i) {
+            std::uniform_int_distribution<int> pick(i, nb - 1);
+            std::swap(blocks[i], blocks[pick(rng)]);
+        }
+        std::sort(blocks.begin(), blocks.begin() + take);
+        int* out = &selected[std::size_t(c) * max_selected];
+        int n    = 0;
+        for (int i = 0; i < take; ++i)
+            for (int j = 0; j < kRatio; ++j) out[n++] = blocks[i] * kRatio + j;
+        for (int t = nb * kRatio; t < v; ++t) out[n++] = t;
+        counts[c] = n;
+    }
+    auto dq = to_device(bits(qh)), dsel = to_device_i32(selected), dcnt = to_device_i32(counts);
+    auto drows = to_device_i32(rows);
+    DeviceBuffer dout(std::size_t(D) * Hq * width * 2);
+    PagedKVBatchLayerView view;
+    view.k_pages = Tensor(dk.p, fp8 ? DType::FP8_E4M3FN : DType::BF16, {D, kPage, Hkv, pages});
+    view.v_pages = Tensor(dv.p, fp8 ? DType::FP8_E4M3FN : DType::FP16, {D, kPage, Hkv, pages});
+    if (fp8) {
+        view.k_scale_pages = Tensor(dks.p, DType::FP16, {1, kPage, Hkv, pages});
+        view.v_scale_pages = Tensor(dvs.p, DType::FP16, {1, kPage, Hkv, pages});
+    }
+    view.block_tables  = Tensor(dtable.p, DType::I32, {logical, 1});
+    view.head_dim      = D;
+    view.num_kv_heads  = Hkv;
+    view.storage       = fp8 ? KvCacheStorage::Fp8E4M3Row256 : KvCacheStorage::BFloat16;
+    Tensor tq(dq.p, DType::BF16, {D, Hq, width, 1}), tout(dout.p, DType::BF16, {D, Hq, width, 1});
+    Tensor tsel(dsel.p, DType::I32, {max_selected, width, 1}), tcnt(dcnt.p, DType::I32, {width, 1});
+    Tensor trows(drows.p, DType::I32, {1});
+    WorkspaceArena sws(ops::qsa_sparse_attention_workspace_bytes(Hq, Hkv, width) + 4096);
+    const double t = time_ms(
+        [&] { ops::qsa_sparse_attention(tq, tsel, tcnt, trows, view, 1.0f / 16.0f, sws, tout, nullptr); },
+        iters);
+    cuda_synchronize();
+    const auto out = from_device_bf16(dout.p, std::size_t(D) * Hq * width);
+    std::uint64_t hash = 1469598103934665603ull;
+    for (float v : out) {
+        std::uint32_t b;
+        std::memcpy(&b, &v, 4);
+        hash = (hash ^ b) * 1099511628211ull;
+    }
+    std::cout << "bench-attn " << (fp8 ? "fp8" : "bf16") << " visible=" << visible << " T=" << width << ": sparse_attention "
+              << t * 1e3 << " us, hash " << std::hex << hash << std::dec << '\n';
+}
+
 // Verify windows whose tail columns repeat a live position must leave that slot to its live
 // column: exact comparison of every written slot against the live keys, untouched slots stay 0.
 int append_valid_columns_case(std::mt19937& rng) {
@@ -1053,6 +1149,20 @@ int main(int argc, char** argv) {
         bench_case(98304, 1024, 10, rng);
         bench_case(98304, 2048, 10, rng);
         bench_case(262144, 2048, 5, rng);
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench-attn") {
+        bench_attn_case(4096, 1, 500, rng);
+        bench_attn_case(32768, 1, 500, rng);
+        bench_attn_case(98304, 1, 500, rng);
+        bench_attn_case(32768, 3, 200, rng);
+        bench_attn_case(6000, 1024, 20, rng);
+        bench_attn_case(10240, 1024, 20, rng);
+        bench_attn_case(32768, 1024, 20, rng);
+        bench_attn_case(98304, 1024, 20, rng);
+        bench_attn_case(10240, 4096, 10, rng);
+        bench_attn_case(4096, 1, 500, rng, false);
+        bench_attn_case(10240, 1024, 20, rng, false);
         return 0;
     }
     if (argc > 2 && std::string(argv[1]) == "--quality-scale") g_quality_scale = std::max(1, std::atoi(argv[2]));
