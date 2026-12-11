@@ -53,8 +53,17 @@ struct Config {
     static constexpr std::size_t kSharedBytes = 2 * sizeof(Stage);
 };
 
+// The code format of a row block: Q4 (4-bit codes), Q5 (4 low bits plus one high-plane bit, 8
+// high bytes a group) or Q6 (4 low bits plus two high-plane bits, 16 high bytes a group). Q6 is
+// decoded only by the A8 kernel (rowsplit_tall_a8_mma.cuh); the BF16 kernel here takes Q4 and Q5.
+enum class Codes : std::uint8_t { Q4, Q5, Q6 };
+
+__host__ __device__ constexpr int high_bytes_per_group(Codes codes) {
+    return codes == Codes::Q5 ? 8 : codes == Codes::Q6 ? 16 : 0;
+}
+
 // One decode thread's weight row: its code bytes of group 0 (already offset by the half), the
-// row's high-bit bytes of group 0 (Q5 only, offset by the half) and its FP16 group scales.
+// row's high-bit bytes of group 0 (Q5/Q6 only, offset by the half) and its FP16 group scales.
 struct RowSource {
     const std::uint8_t* codes;
     const std::uint8_t* high;
@@ -93,7 +102,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     // Decode item: weight row tid / 2 of the tile, code bytes 16 (tid % 2) .. + 15.
     const int my_row        = tid >> 1;
     const int my_half       = tid & 1;
-    const bool q5           = problem.q5(row_block);
+    const bool q5           = problem.code_format(row_block) == Codes::Q5;
     const RowSource src     = problem.source(row_block, my_row, my_half, steps);
     uint4 raw               = make_uint4(0, 0, 0, 0);
     unsigned raw_high       = 0;
@@ -302,7 +311,7 @@ struct SwiGluQ4Problem {
     __nv_bfloat16* out;
     std::int32_t intermediate;
 
-    __device__ bool q5(int) const { return false; }
+    __device__ Codes code_format(int) const { return Codes::Q4; }
     __device__ RowSource source(int row_block, int row, int half, int groups) const {
         const std::int64_t grow = static_cast<std::int64_t>(row_block) * 64 + (row >> 6) * 32 +
                                   (row & 31) + ((row >> 5) & 1) * intermediate;
@@ -331,17 +340,18 @@ struct SwiGluQ4Problem {
     }
 };
 
-// Grouped Q4/Q5 projections: up to four jobs, each a whole number of 128-row blocks of one
-// RowSplit weight view writing bf16 rows at an offset of a token-major output.
+// Grouped Q4/Q5/Q6 projections (Q6 in the A8 kernel only): up to four jobs, each a whole number
+// of 128-row blocks of one RowSplit weight view writing bf16 rows at an offset of a token-major
+// output.
 struct GroupedJob {
     const std::uint8_t* codes; // the view's first row
-    const std::uint8_t* high;  // Q5 only
+    const std::uint8_t* high;  // Q5/Q6 only
     const std::uint8_t* scales;
     __nv_bfloat16* out;
     std::int32_t blocks; // 128-row blocks
     std::int32_t out_ld;
     std::int32_t out_row_offset;
-    bool q5;
+    Codes format;
 };
 
 struct GroupedProblem {
@@ -359,15 +369,16 @@ struct GroupedProblem {
         }
         return j;
     }
-    __device__ bool q5(int row_block) const {
+    __device__ Codes code_format(int row_block) const {
         const int j = job_of(row_block);
-        return jobs[j].q5;
+        return jobs[j].format;
     }
     __device__ RowSource source(int row_block, int row, int half, int groups) const {
         const int j             = job_of(row_block);
         const std::int64_t grow = static_cast<std::int64_t>(row_block) * kRows + row;
+        const int high          = high_bytes_per_group(jobs[j].format);
         return {jobs[j].codes + grow * groups * 32 + half * 16,
-                jobs[j].q5 ? jobs[j].high + grow * groups * 8 + half * 4 : nullptr,
+                high != 0 ? jobs[j].high + grow * groups * high + half * (high / 2) : nullptr,
                 reinterpret_cast<const std::uint16_t*>(jobs[j].scales) + grow * groups};
     }
     template <int MT>
@@ -400,7 +411,7 @@ struct ResidualQ5Problem {
     __nv_bfloat16* out;
     std::int32_t rows;
 
-    __device__ bool q5(int) const { return true; }
+    __device__ Codes code_format(int) const { return Codes::Q5; }
     __device__ RowSource source(int row_block, int row, int half, int groups) const {
         const std::int64_t grow = static_cast<std::int64_t>(row_block) * kRows + row;
         return {codes + grow * groups * 32 + half * 16, high + grow * groups * 8 + half * 4,
@@ -437,33 +448,45 @@ struct ResidualQ5Problem {
     }
 };
 
-// A grouped job over rows [row_begin, row_begin + rows) of a Q4/Q5 RowSplit weight whose K is
+// A grouped job over rows [row_begin, row_begin + rows) of a Q4/Q5/Q6 RowSplit weight whose K is
 // unpadded, writing rows out_row_offset.. of a token-major bf16 output with row stride out_ld.
 inline GroupedJob grouped_job(const Weight& weight, std::int32_t row_begin, std::int32_t rows,
                               __nv_bfloat16* out, std::int32_t out_ld,
                               std::int32_t out_row_offset) {
-    const bool q5 = weight.qtype == QType::Q5_G64_FP16;
-    if ((!q5 && weight.qtype != QType::Q4_G64_FP16) || weight.padded_shape[1] != weight.k ||
+    const Codes format = weight.qtype == QType::Q5_G64_FP16   ? Codes::Q5
+                         : weight.qtype == QType::Q6_G64_FP16 ? Codes::Q6
+                                                              : Codes::Q4;
+    const std::int64_t high = high_bytes_per_group(format);
+    if ((format == Codes::Q4 && weight.qtype != QType::Q4_G64_FP16) ||
+        (high != 0 && weight.qhigh == nullptr) || weight.padded_shape[1] != weight.k ||
         weight.k % kStepK != 0 || row_begin < 0 || rows <= 0 || rows % kRows != 0 ||
         row_begin + rows > weight.n || out_ld % 8 != 0 || out_row_offset % 8 != 0) {
         throw std::invalid_argument("rowsplit pipelined GEMM: grouped job is unsupported");
     }
     const std::int64_t groups = weight.k / kStepK;
     return {static_cast<const std::uint8_t*>(weight.qdata) + row_begin * groups * 32,
-            q5 ? static_cast<const std::uint8_t*>(weight.qhigh) + row_begin * groups * 8 : nullptr,
+            high != 0 ? static_cast<const std::uint8_t*>(weight.qhigh) + row_begin * groups * high
+                      : nullptr,
             static_cast<const std::uint8_t*>(weight.scales) + row_begin * groups * 2,
             out,
             rows / kRows,
             out_ld,
             out_row_offset,
-            q5};
+            format};
 }
 
 // Launches `row_blocks` 128-row blocks by ceil(tokens / Tokens) token tiles, token tile fastest.
-// The problem's weights must have k == padded_k, a multiple of 64.
+// The problem's weights must have k == padded_k, a multiple of 64, and be Q4 or Q5.
 template <int Tokens, class Problem>
 void launch(const Problem& problem, std::int32_t row_blocks, const __nv_bfloat16* x,
             std::int32_t k, std::int32_t tokens, cudaStream_t stream) {
+    if constexpr (requires { problem.jobs; }) {
+        for (const GroupedJob& job : problem.jobs) {
+            if (job.blocks > 0 && job.format == Codes::Q6) {
+                throw std::invalid_argument("rowsplit pipelined GEMM: Q6 needs the A8 kernel");
+            }
+        }
+    }
     constexpr std::size_t kSmem = Config<Tokens>::kSharedBytes;
     static const bool opted_in  = [] {
         CUDA_CHECK(cudaFuncSetAttribute(rowsplit_tall_mma_kernel<Tokens, Problem>,

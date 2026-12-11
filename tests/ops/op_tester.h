@@ -356,7 +356,9 @@ inline int verify_reduction(std::string_view label, std::span<const double> got,
     }
     std::cerr << label << ": reduction criterion failed at index " << stats.maximum_error_index
               << " actual=" << stats.actual_at_maximum
-              << " reference=" << stats.reference_at_maximum << '\n';
+              << " reference=" << stats.reference_at_maximum << " relative_l2=" << stats.relative_l2
+              << " (limit " << criterion.relative_l2 << ") max_abs_error=" << stats.maximum_absolute_error
+              << " (limit " << gross_error_limit(stats, criterion) << ")\n";
     return 1;
 }
 

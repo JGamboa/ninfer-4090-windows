@@ -59,13 +59,18 @@ gdn_input_proj_workspace_capacity_bytes(QType qk_qtype, QType value_z_qtype,
 /**
  * Single-parent GDN projection. Registered parent forms are:
  *
- * - Q8_G32_FP16 RowSplit [12288,2048], with stored row counts [2048,2048,4096,4096];
+ * - Q8_G32_FP16, Q6_G64_FP16 or Q5_G64_FP16 RowSplit [12288,2048], with stored row counts
+ *   [2048,2048,4096,4096];
  * - NVFP4 BlockScaleK16M128x4 [16384,5120], with stored row counts [2048,2048,6144,6144].
  * - FP8_E4M3FN_ROW_BF16 RowScale [16384,5120], with stored row counts
  *   [2048,2048,6144,6144].
  *
  * The first three ranges are written contiguously to qkv and the final range is written to z.
- * Q8 uses A16 under every policy. NVFP4 uses A16 under A16Only/AllowA8; AllowA4 permits
+ * Q8, Q6 and Q5 use A16 under A16Only and below 129 columns; from 129 columns AllowA8/AllowA4
+ * select the documented A8 profile (Q8: A8G32, Q6/Q5: A8 over 64-column groups; op-development.md
+ * sections 6.4-6.5). Q6/Q5 parents stream the planes once and write qkv
+ * and z directly (T<=6 in one launch, wider A16 calls one row segment at a time). NVFP4 uses A16 under
+ * A16Only/AllowA8; AllowA4 permits
  * private activation quantization at every positive T. FP8 accepts all policies; AllowA8/AllowA4
  * selects A16 through T=7 and private activation quantization followed by A8 Tensor Core
  * contraction at every T>=8. Every route writes the two independent final allocations directly.
@@ -94,7 +99,8 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
 
 /**
  * Returns the transient capacity required by the registered two-parent Q4/Q5 or single-parent Q8
- * snapshot profile. `batch_size` is exact and the query covers every W in the inclusive width
+ * snapshot profile (the QType overload also registers Q6/Q5 [12288,2048], composed: one BF16
+ * [8192,B*W] projected plane). `batch_size` is exact and the query covers every W in the inclusive width
  * interval. B=1 preserves the format-specific fused/composed resolver. B=2..8 uses aggregate
  * projection plus one BF16 [C,B*W] projected plane. The query throws for an unregistered row
  * profile or unsupported B/W domain.
@@ -156,8 +162,9 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   cudaStream_t stream);
 
 /**
- * Single-parent form of gdn_input_proj_conv_snapshot. Registered parents are Q8_G32_FP16 RowSplit
- * [12288,2048], NVFP4 BlockScaleK16M128x4 [16384,5120], and FP8_E4M3FN_ROW_BF16 RowScale
+ * Single-parent form of gdn_input_proj_conv_snapshot. Registered parents are Q8_G32_FP16,
+ * Q6_G64_FP16 and Q5_G64_FP16 RowSplit [12288,2048] (Q6/Q5 project into scratch, then run the
+ * shared causal conv), NVFP4 BlockScaleK16M128x4 [16384,5120], and FP8_E4M3FN_ROW_BF16 RowScale
  * [16384,5120], all in q/k/value/z row order. All policies permit Q8 A16. NVFP4 uses A16
  * under A16Only/AllowA8; AllowA4 may use A4. FP8 may use A8 under AllowA8/AllowA4. B=1 accepts
  * every positive W for FP8; the batched domain is B=2..8 and W=1..16. For FP8 B=1, A16 is fused at
@@ -232,7 +239,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * Single-parent record-producing form. Registered parents are Q8_G32_FP16 [12288,2048], NVFP4
+ * Single-parent record-producing form. Registered parents are Q8_G32_FP16, Q6_G64_FP16 and
+ * Q5_G64_FP16 [12288,2048] (Q6/Q5 project into the record, then run the shared conv), NVFP4
  * [16384,5120], and FP8_E4M3FN_ROW_BF16 [16384,5120]. All policies permit Q8 A16; NVFP4
  * uses A16 under A16Only/AllowA8 and may use A4 under AllowA4. FP8 may use A8 under
  * AllowA8/AllowA4. Record and snapshot share arithmetic route selection. Every tensor operand, the

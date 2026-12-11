@@ -44,6 +44,7 @@ constexpr ReductionCriterion tolerance_for(ActivationCompute activation_compute)
     switch (activation_compute) {
     case ActivationCompute::A16:
     case ActivationCompute::A8G32:
+    case ActivationCompute::A8G64:
         return {kBf16UnitRoundoff, kBf16UnitRoundoff, 2.0 * kBf16UnitRoundoff};
     case ActivationCompute::A8:
         return {kA8QuantizationAllowance, kBf16UnitRoundoff, 1.5 * kA8QuantizationAllowance};
@@ -152,11 +153,18 @@ std::vector<float> materialize_activation(const std::vector<std::uint16_t>& bits
 
 // The represented activation of the A8G32 oracle: each token's BF16 values replaced by the
 // dequantized int8 codes. The product q * scale is rounded to FP32 here, 6e-8 relative.
-void apply_a8g32_reference(std::vector<float>& activation, std::int32_t k) {
+// A8G64 replaces them the same way over 64-column groups.
+void apply_a8_reference(std::vector<float>& activation, std::int32_t k,
+                        ActivationCompute activation_compute) {
+    if (activation_compute != ActivationCompute::A8G32 &&
+        activation_compute != ActivationCompute::A8G64) {
+        return;
+    }
     const std::int32_t tokens = static_cast<std::int32_t>(activation.size() / k);
     std::vector<std::uint16_t> bits(activation.size());
     for (std::size_t i = 0; i < bits.size(); ++i) bits[i] = test::f32_to_bf16(activation[i]);
-    const std::vector<double> dequantized = test::a8_g32_dequantized(bits, k, tokens);
+    const std::vector<double> dequantized = test::a8_dequantized(
+        bits, k, tokens, activation_compute == ActivationCompute::A8G32 ? 32 : 64);
     for (std::size_t i = 0; i < activation.size(); ++i) {
         activation[i] = static_cast<float>(dequantized[i]);
     }
@@ -337,9 +345,7 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
         const std::vector<std::int32_t> columns = all_indices(maximum->t);
         std::vector<float> activation =
             materialize_activation(activation_bits, shape.k, columns);
-        if (activation_compute == ActivationCompute::A8G32) {
-            apply_a8g32_reference(activation, shape.k);
-        }
+        apply_a8_reference(activation, shape.k, activation_compute);
         full_reference.resize(checked_elements(shape.n, maximum->t, "full reference"));
         cpu_linear_gemm_fp64(oracle_weight.data(), activation.data(), full_reference.data(),
                              shape.n, shape.k, maximum->t);
@@ -418,9 +424,7 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
                         materialize_activation(activation_bits, shape.k, columns);
                     if (replay == 1)
                         for (float& value : activation) value = -value;
-                    if (activation_compute == ActivationCompute::A8G32) {
-                        apply_a8g32_reference(activation, shape.k);
-                    }
+                    apply_a8_reference(activation, shape.k, activation_compute);
                     std::vector<double> reference(checked_elements(
                         static_cast<std::int32_t>(oracle_rows.size()),
                         static_cast<std::int32_t>(columns.size()), "sampled reference"));

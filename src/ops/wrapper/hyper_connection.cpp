@@ -6,6 +6,7 @@
 
 #include "ops/launcher/hyper_connection.h"
 
+#include "ops/linear/qdense/qdense_project.h"
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -113,7 +114,8 @@ void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& stat
 }
 
 bool hyper_linear_inject_supported(const Tensor& x, const Weight& weight) {
-    return detail::q8_n2048_k4096_hyper_inject_supported(x, weight);
+    return detail::q8_n2048_k4096_hyper_inject_supported(x, weight) ||
+           detail::qdense_decode_linear_supported(x, weight);
 }
 
 void hyper_linear_inject(const Tensor& x, const Weight& weight, const Tensor& inject, Tensor& state,
@@ -127,6 +129,10 @@ void hyper_linear_inject(const Tensor& x, const Weight& weight, const Tensor& in
     require_matrix(state, DType::BF16, 4 * weight.n, 1, op, "state");
     require_disjoint(x, state, op);
     require_disjoint(inject, state, op);
+    if (detail::qdense_is_dense_qtype(weight.qtype)) {
+        detail::qdense_hyper_inject(x, weight, inject, state, stream);
+        return;
+    }
     detail::q8_n2048_k4096_hyper_inject_launch(x, weight, inject, state, stream);
 }
 

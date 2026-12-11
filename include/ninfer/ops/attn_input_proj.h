@@ -58,7 +58,10 @@ attn_input_proj_workspace_capacity_bytes(QType query_key_qtype, QType gate_value
  *
  * Registered parent forms are:
  *
- * - Q8_G32_FP16 RowSplit `[9216,2048]`, with row counts `[4096,512,4096,512]`. `x` is
+ * - Q8_G32_FP16, Q6_G64_FP16 or Q5_G64_FP16 RowSplit `[9216,2048]`, with row counts
+ *   `[4096,512,4096,512]`; Q6/Q5 parents write the four outputs in one launch for T<=6 and one
+ *   row segment at a time above. Under AllowA8/AllowA4 a Q5 or Q6 parent uses the documented A8
+ *   profile (op-development.md section 6.4) from 129 columns on. `x` is
  *   BF16 `[2048,T]`, q/gate are BF16 `[4096,T]`, and k/v are BF16 `[512,T]`.
  * - BF16 Contiguous `[14336,5120]`, with row counts `[6144,1024,6144,1024]`. `x` is
  *   BF16 `[5120,T]`, q/gate are BF16 `[6144,T]`, and k/v are BF16 `[1024,T]`.

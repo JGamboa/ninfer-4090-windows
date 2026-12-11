@@ -128,6 +128,17 @@ are those of `OLD.ninfer`, byte for byte. `CHECKPOINT_DIR` needs `config.json`, 
 `mtp.*`. `--a8` also rewrites the Use records as `qwen4_a8_override.py` does. `python -m tools.artifact.compare A B`
 hashes two artifacts object by object.
 
+**Dense Q5/Q6 projections of a Qwen4 artifact.** `tools/convert/qwen4_densequant.py:rco` is an
+`--override` (after `qwen4_a8_override.py` when that one is used) that stores the text layers' GDN and
+attention input parents and output projections Q5, and nine output projections Q6 (the GSQ-RCO
+allocation; [Qwen4 model](maintainer/qwen4-model.md#dense-q5q6-projections)). `python -m
+tools.convert.qwen4_dense_update --artifact A8.ninfer --model CHECKPOINT_DIR --variant rco --out NEW.ninfer
+[--resource ROLE=PATH ...]` applies the same formats to an existing artifact and copies every other object
+byte for byte; the Q5 and Q6 projections keep the reference's Use records (`AllowA8` on the A8
+artifact). The checkpoint's frontend files are only read to build the model description: point
+`--resource tokenizer.json=...` (and `tokenizer_config.json`, `chat_template.jinja`) at
+`tokenizer-compat/` when the checkpoint root has none.
+
 The configuration directory holds the Qwen3.8 `config.json` and the frontend resource files
 (`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json`,
 `preprocessor_config.json`, `video_preprocessor_config.json`); the recipe replaces the resources by

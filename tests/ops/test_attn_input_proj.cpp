@@ -579,6 +579,118 @@ int run_q8_target() {
     return failures;
 }
 
+// Qwen4 dense Q5/Q6 parent [9216, 2048] (rows query, key, gate, value), reached through the
+// logical-weight preparation like the artifact loader does: T <= 6 is the single-launch split-K
+// route, wider calls project one row segment (4096 / 512 rows) at a time. Under AllowA8 a Q5/Q6
+// parent quantizes its activation as documented (op-development.md section 6.4) from
+// kA8G64MinTokens on, which the oracle applies, so the A16 criterion still holds (Q5 and Q6).
+int run_dense_target_case(DevicePackedWeight& parent, std::int32_t tokens, bool replay,
+                          ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
+    constexpr std::int32_t kHidden = 2048;
+    constexpr std::int32_t kQRows  = 4096;
+    constexpr std::int32_t kKvRows = 512;
+    const QType qtype              = parent.view().qtype;
+    const bool a8 = ops::allows_a8(policy) &&
+                    tokens >= kA8G64MinTokens;
+    auto activation                = make_bf16_activation(kHidden, tokens, 241U + tokens);
+    auto activation_bits           = bf16_bits(activation);
+    DeviceBuffer input             = to_device(activation_bits);
+    GuardedBf16Tensor query(kQRows, tokens), gate(kQRows, tokens), key(kKvRows, tokens),
+        value(kKvRows, tokens);
+    Tensor x(input.p, DType::BF16, {kHidden, tokens}), q = query.tensor(), g = gate.tensor(),
+                                                       k = key.tensor(), v = value.tensor();
+    const auto capacity = ops::attn_input_proj_workspace_capacity_bytes(
+        qtype, 9216, kHidden, policy, tokens, tokens);
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+    DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
+    DeviceContext device;
+    const auto physical = physical_parent(parent.view());
+    const auto prepared = ops::prepare_attn_input_proj_weights(
+        {rows(physical, 0, kQRows), policy}, {rows(physical, kQRows, kKvRows), policy},
+        {rows(physical, kQRows + kKvRows, kQRows), policy},
+        {rows(physical, 2 * kQRows + kKvRows, kKvRows), policy});
+    int failures       = 0;
+    const auto& single = std::get<ops::SingleProjectionWeight>(prepared);
+    if (single.policy != policy) {
+        std::cerr << "attn dense target: prepared policy differs from the uses\n";
+        ++failures;
+    }
+    const auto launch = [&] {
+        ops::attn_input_proj(x, single.weight, q, g, k, v, single.policy, workspace, device.stream);
+    };
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
+    cuda_synchronize();
+    if (replay) {
+        definition.capture(device.stream, launch);
+        graph.instantiate(definition);
+    }
+    for (int phase = 0; phase < (replay ? 2 : 1); ++phase) {
+        if (phase) {
+            for (auto& value_ : activation) value_ = -value_;
+            activation_bits = bf16_bits(activation);
+            input.copy_from_host(activation_bits.data(), input.bytes);
+        }
+        scratch.fill(phase ? 0xa5 : 0x5a);
+        cuda_synchronize();
+        for (Tensor* out : {&q, &g, &k, &v})
+            CUDA_CHECK(cudaMemsetAsync(out->data, 0xff, std::size_t(out->ne[0]) * tokens * 2,
+                                       device.stream));
+        if (replay)
+            graph.launch(device.stream);
+        else
+            launch();
+        cuda_synchronize(device.stream);
+        const std::string suffix = std::string(qtype == QType::Q5_G64_FP16 ? " Q5" : " Q6") +
+                                   (a8 ? " target A8 T=" : " target A16 T=") +
+                                   std::to_string(tokens) +
+                                   (policy == ops::LinearPolicy::A16Only ? "" : " AllowA8") +
+                                   (replay ? " graph phase=" + std::to_string(phase) : "");
+        const std::vector<double> oracle_input =
+            a8 ? a8_g64_dequantized(activation_bits, kHidden, tokens)
+               : std::vector<double>(activation.begin(), activation.end());
+        const int samples = a8 ? 31 : 7;
+        failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, oracle_input,
+                                  kHidden, tokens, kAttnInputProjA16Tolerance, samples);
+        failures += verify_output("attn k" + suffix, key, parent.host, kQRows, kKvRows,
+                                  oracle_input, kHidden, tokens, kAttnInputProjA16Tolerance,
+                                  samples);
+        failures += verify_output("attn gate" + suffix, gate, parent.host, kQRows + kKvRows, kQRows,
+                                  oracle_input, kHidden, tokens, kAttnInputProjA16Tolerance,
+                                  samples);
+        failures += verify_output("attn value" + suffix, value, parent.host, 2 * kQRows + kKvRows,
+                                  kKvRows, oracle_input, kHidden, tokens,
+                                  kAttnInputProjA16Tolerance, samples);
+        failures += verify_preserved("attn x" + suffix, input, activation_bits);
+        failures += scratch.verify_guards(suffix);
+    }
+    failures += parent.verify_preserved("attn parent weight");
+    return failures;
+}
+
+int run_dense_target() {
+    constexpr std::int32_t kHidden = 2048;
+    int failures                   = 0;
+    for (const QType qtype : {QType::Q6_G64_FP16, QType::Q5_G64_FP16}) {
+        DevicePackedWeight parent(quantized_weight::make_patterned_weight(
+            qtype, 9216, kHidden, qtype == QType::Q6_G64_FP16 ? 221U : 227U));
+        for (const std::int32_t tokens :
+             {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 16, 17, 33, 64, 65, 97, 129}) {
+            failures += run_dense_target_case(parent, tokens, false);
+        }
+        for (const std::int32_t tokens : {1, 3, 6, 9, 65}) {
+            failures += run_dense_target_case(parent, tokens, true);
+        }
+        // AllowA8: A16 below kA8G64MinTokens (decode, verify), the Q5/Q6 A8 route from it on (one and
+        // several 128-token tiles, a partial last tile, a prefill chunk).
+        for (const std::int32_t tokens : {1, 6, 128, 129, 130, 257, 1024}) {
+            failures += run_dense_target_case(parent, tokens, false, ops::LinearPolicy::AllowA8);
+        }
+        failures += run_dense_target_case(parent, 193, true, ops::LinearPolicy::AllowA8);
+    }
+    return failures;
+}
+
 int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char* profile,
                     std::int32_t tokens, bool graph_replay = false, int sample_rows = 7) {
     constexpr int kQRows = 4096, kKvRows = 1024;
@@ -713,6 +825,7 @@ int main(int argc, char** argv) {
         failures += run_nvfp4_target();
         failures += run_fp8_target();
         failures += run_q8_target();
+        failures += run_dense_target();
         failures += run_q8_companion();
     }
     failures += run_q8_dflash2();

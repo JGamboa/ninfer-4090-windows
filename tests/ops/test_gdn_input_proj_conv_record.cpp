@@ -298,23 +298,35 @@ int run_q4_q5() {
     return failures;
 }
 
-int run_q8() {
+// One H=2048 single parent [12288, 2048] (rows query, key, value, z). Q8 sizes its workspace from
+// the shape; the Q5/Q6 parents are composed (projection into scratch, then the shared conv) and are
+// sized from their format.
+int run_single_parent(QType qtype, const char* name, const std::vector<std::int32_t>& widths,
+                      std::uint32_t seed_base) {
     constexpr std::int32_t kHidden    = 2048;
     constexpr std::int32_t kValueRows = 4096;
     constexpr std::int32_t kZRows     = 4096;
     DevicePackedWeight parent(
-        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 12288, kHidden, 1501U));
+        quantized_weight::make_patterned_weight(qtype, 12288, kHidden, seed_base));
+    const bool q8 = qtype == QType::Q8_G32_FP16;
 
     int failures   = 0;
     const auto run = [&](std::int32_t width, std::int32_t batch, std::vector<std::int32_t> valid,
                          std::uint32_t seed) {
+        constexpr auto kPolicy           = ops::LinearPolicy::A16Only;
         const std::size_t snapshot_bytes =
-            ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                kQueryRows, kKeyRows, kValueRows, batch, width, width);
-        const std::size_t record_bytes = ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-            kQueryRows, kKeyRows, kValueRows, batch, width, width);
+            q8 ? ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                     kQueryRows, kKeyRows, kValueRows, batch, width, width)
+               : ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                     qtype, 12288, kHidden, kPolicy, batch, width, width);
+        const std::size_t record_bytes =
+            q8 ? ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                     kQueryRows, kKeyRows, kValueRows, batch, width, width)
+               : ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                     qtype, 12288, kHidden, kPolicy, batch, width, width);
         return run_case(
-            "Q8 B=" + std::to_string(batch) + " T=" + std::to_string(width), kHidden, kValueRows,
+            std::string(name) + " B=" + std::to_string(batch) + " T=" + std::to_string(width),
+            kHidden, kValueRows,
             kZRows, width, batch, std::move(valid), snapshot_bytes, record_bytes,
             [&](const Tensor& x, const Tensor& conv, Tensor& state, const Tensor& valid_columns,
                 const Tensor& initial, const Tensor& snapshot_base, Tensor& q, Tensor& k, Tensor& v,
@@ -331,10 +343,22 @@ int run_q8() {
             },
             seed);
     };
-    failures += run(2, 1, {1}, 1511U);
-    failures += run(16, 1, {}, 1521U);
-    failures += run(16, 8, {16, 13, 9, 7, 5, 3, 2, 1}, 1531U);
-    failures += parent.verify_preserved("Q8 record parent weight");
+    std::uint32_t seed = seed_base + 10U;
+    for (const std::int32_t width : widths) { failures += run(width, 1, {}, seed += 10U); }
+    failures += run(2, 1, {1}, seed += 10U);
+    failures += run(16, 8, {16, 13, 9, 7, 5, 3, 2, 1}, seed += 10U);
+    failures += parent.verify_preserved(std::string(name) + " record parent weight");
+    return failures;
+}
+
+int run_q8() { return run_single_parent(QType::Q8_G32_FP16, "Q8", {16}, 1501U); }
+
+// Widths 2..6 use the single-launch split-K projection, 7 and above the per-segment routes (the
+// ReplaySSM record domain is T=2..16).
+int run_dense() {
+    int failures = 0;
+    failures += run_single_parent(QType::Q6_G64_FP16, "Q6", {2, 3, 6, 7, 9, 16}, 1601U);
+    failures += run_single_parent(QType::Q5_G64_FP16, "Q5", {2, 3, 6, 7, 9, 16}, 1701U);
     return failures;
 }
 
@@ -446,6 +470,7 @@ int main() {
     int failures = 0;
     failures += run_q4_q5();
     failures += run_q8();
+    failures += run_dense();
     failures += run_nvfp4();
     failures += run_fp8();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_record\n";

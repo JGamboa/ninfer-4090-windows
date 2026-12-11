@@ -16,6 +16,8 @@ enum class ActivationCompute : std::uint8_t {
     // Q8 A8G32: the oracle applies the documented per-token, per-32-column quantization to the
     // activation (op-development.md section 6.5), so the A16 criterion applies.
     A8G32,
+    // Q4/Q5/Q6 A8 over 64-column groups (op-development.md section 6.4), the same rule as A8G32.
+    A8G64,
     A4,
 };
 

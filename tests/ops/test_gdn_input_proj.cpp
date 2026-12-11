@@ -351,6 +351,97 @@ int run_q8() {
     return failures;
 }
 
+// Qwen4 dense Q5/Q6 parent [12288, 2048] (rows query, key, value, z): every projection is checked
+// against the independent decode of the stored planes, including both outputs of the single-launch
+// split-K route (T <= 6) and of the per-segment routes above it. Under AllowA8 a Q5/Q6 parent
+// quantizes its activation as documented (op-development.md section 6.4) from kA8G64MinTokens on,
+// which the oracle applies, so the A16 criterion still holds (Q5 and Q6 alike).
+int run_dense_case(DevicePackedWeight& parent, QType qtype, std::int32_t tokens, bool replay,
+                   ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
+    constexpr std::int32_t kHidden      = 2048;
+    constexpr std::int32_t kQkvRows     = 8192;
+    constexpr std::int32_t kZRows       = 4096;
+    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 521U + tokens);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    DeviceBuffer device_activation                   = to_device(activation_bits);
+    GuardedBf16Tensor qkv(kQkvRows, tokens);
+    GuardedBf16Tensor z(kZRows, tokens);
+    Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
+    Tensor qkv_output = qkv.tensor();
+    Tensor z_output   = z.tensor();
+    const bool a8 = ops::allows_a8(policy) &&
+                    tokens >= kA8G64MinTokens;
+    const std::vector<double> oracle_input =
+        a8 ? a8_g64_dequantized(activation_bits, kHidden, tokens)
+           : std::vector<double>(activation.begin(), activation.end());
+    const std::size_t capacity = ops::gdn_input_proj_workspace_capacity_bytes(
+        qtype, 12288, kHidden, policy, tokens, tokens);
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+    DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
+    DeviceContext device;
+    const auto launch = [&] {
+        ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, policy, workspace,
+                            device.stream);
+    };
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
+    cuda_synchronize();
+    if (replay) {
+        definition.capture(device.stream, launch);
+        graph.instantiate(definition);
+    }
+    qkv.repaint(device.stream);
+    z.repaint(device.stream);
+    if (replay) {
+        graph.launch(device.stream);
+    } else {
+        launch();
+    }
+    cuda_synchronize(device.stream);
+
+    const std::string suffix = std::string(qtype == QType::Q5_G64_FP16 ? " Q5" : " Q6") +
+                               (replay ? " graph" : "") + (a8 ? " A8 T=" : " A16 T=") +
+                               std::to_string(tokens) +
+                               (policy == ops::LinearPolicy::A16Only ? "" : " AllowA8");
+    int failures = qkv.verify_guards("gdn qkv" + suffix);
+    failures += z.verify_guards("gdn z" + suffix);
+    failures += qkv.verify_fully_written("gdn qkv" + suffix);
+    failures += z.verify_fully_written("gdn z" + suffix);
+    failures += verify_output_range("gdn qkv" + suffix, qkv, kQkvRows, 0, kQkvRows, parent.host, 0,
+                                    oracle_input, kHidden, tokens);
+    failures += verify_output_range("gdn z" + suffix, z, kZRows, 0, kZRows, parent.host, kQkvRows,
+                                    oracle_input, kHidden, tokens);
+    failures += verify_preserved("gdn x" + suffix, device_activation, activation_bits);
+    failures += parent.verify_preserved("gdn parent weight" + suffix);
+    failures += scratch.verify_guards(suffix);
+    return failures;
+}
+
+int run_dense() {
+    constexpr std::int32_t kHidden = 2048;
+    int failures                   = 0;
+    for (const QType qtype : {QType::Q6_G64_FP16, QType::Q5_G64_FP16}) {
+        DevicePackedWeight parent(quantized_weight::make_patterned_weight(
+            qtype, 12288, kHidden, qtype == QType::Q6_G64_FP16 ? 513U : 523U));
+        // T <= 6 is the single-launch split-K route; 7 and above project one row segment at a time
+        // (8192 + 4096 rows), through the split-K / tensor-core crossovers of each row count.
+        for (const std::int32_t tokens :
+             {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 17, 33, 64, 65, 97, 128, 129, 193}) {
+            failures += run_dense_case(parent, qtype, tokens, false);
+        }
+        for (const std::int32_t tokens : {1, 3, 6, 9, 65}) {
+            failures += run_dense_case(parent, qtype, tokens, true);
+        }
+        // AllowA8: A16 below kA8G64MinTokens, the Q5/Q6 A8 route from it on (one and several
+        // 128-token tiles, a partial last tile, a prefill chunk).
+        for (const std::int32_t tokens : {1, 6, 128, 129, 130, 257, 1024}) {
+            failures += run_dense_case(parent, qtype, tokens, false, ops::LinearPolicy::AllowA8);
+        }
+        failures += run_dense_case(parent, qtype, 193, true, ops::LinearPolicy::AllowA8);
+    }
+    return failures;
+}
+
 int verify_output_range_sampled(std::string_view label, const GuardedBf16Tensor& output,
                                 std::int32_t full_rows, std::int32_t output_row_offset,
                                 std::int32_t output_rows,
@@ -567,6 +658,7 @@ int main() {
     int failures = 0;
     failures += run_q4_q5();
     failures += run_q8();
+    failures += run_dense();
     failures += run_nvfp4();
     failures += run_fp8();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj\n";

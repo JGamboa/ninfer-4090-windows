@@ -581,8 +581,8 @@ measured). 262144 tokens does not fit (about 3.5 GiB of KV alone against 1.6-1.8
 Supported ways to spend less, from the Op dispatch tables:
 
 - The routed MoE routes accept gate-up/down Q4/Q4, Q4/Q5, Q4/Q6 and Q8/Q8 (decode, small-T and
-  prefill, A16 and A8), and the dense H=2048 projections only Q8 and BF16: lower dense formats
-  need new kernels.
+  prefill, A16 and A8), and the dense H=2048 projections Q8, Q6, Q5 and BF16 (Q5/Q6: "Dense Q5/Q6
+  projections" below).
 - `tools/convert/qwen4_expertdq4_override.py` (`--override`): routed expert down Q4 in every text
   layer except the three the official recipe keeps at Q6 (34, 38, 39), about -1.16 GiB of device
   memory (37 layers x 32 MiB = 1184 MiB; the estimate is computed from the formats, not measured);
@@ -1326,6 +1326,64 @@ token's rows in one CTA (more L2 traffic than they save), eight or sixteen slabs
 over the activation each), three A16 stages (over the 48 KB of static shared memory), the read-ahead for A16
 from T = 1024 (272 against 262 us).
 
+### Dense Q5/Q6 projections
+
+The text layers' dense H=2048 projections (GDN Q/K/V/Z input parent `[12288, 2048]`, attention Q/gate/K/V
+parent `[9216, 2048]`, GDN and attention outputs `[2048, 4096]`) can be stored `Q5_G64_FP16` or `Q6_G64_FP16`
+instead of Q8. `tools/convert/qwen4_densequant.py:rco` (override) and `tools/convert/qwen4_dense_update.py
+--variant rco` (rewrite of an existing artifact) use the GSQ-RCO allocation: Q6 for the GDN outputs of layers
+0, 6, 9, 12, 24, 25 and 36 and the attention outputs of layers 15 and 19, Q5 for the other 191 projections
+(80 stored objects). The shared expert, the hyper-connection mixers, the MTP layer and the embedding keep the
+reference's formats.
+
+Kernels and activation routes:
+
+- One column (decode step): `qdense_decode_kernel`, one warp per output row, for Q5 and Q6, with the same
+  epilogues as the Q8 route (GDN conv store, segmented attention store, fused hyper-connection inject). The
+  fused inject is bitwise equal to the Linear plus `hyper_connection_inject` pair
+  (`ninfer_qwen4_hyper_connection_test`).
+- 2 to 6 columns (speculative verification): the existing Q5/Q6 split-K SIMT kernels.
+- Prefill from 129 columns: Q5 and Q6 under `AllowA8` or `AllowA4` take the A8 G64 profile
+  ([Op development](op-development.md) section 6.4) through `rowsplit_tall_a8`, which decodes the Q6 codes
+  (four low bits plus two high-plane bits, `[-32, 31]`) exactly into int8 MMA operands as it does the Q5 ones.
+  The Linear A8 route needs a workspace (the prepared envelope accounts for it). Narrower calls (T < 129)
+  project one row segment at a time with the Q5/Q6 A16 tensor-core tiles.
+
+Measured on the RTX 4090 against the `36b374c9` binary with `qwen4_35b_a3b_mtp1207_a8.ninfer`; the candidate
+is the patched binary with `qwen4_35b_a3b_mtp1207_a8_rcoQ56.ninfer` (Q5 and Q6 `AllowA8`). `--greedy
+--no-thinking --kv-dtype fp8`, alternated runs, median (10 runs for prefill and decode rows, 5 for MTP), 256
+generated tokens for decode rows, 400 for MTP rows, 16 for prefill rows (max context 40960).
+
+| Workload | Q8 (A8) | Q5/Q6 RCO | Change |
+|---|---:|---:|---:|
+| decode, chat (44-token prompt) | 273.5 tok/s | 297.4 tok/s | +8.7 % |
+| decode after a 10K prompt | 253.3 tok/s | 271.6 tok/s | +7.2 % |
+| MTP 3 + chain, chat long | 304.2 tok/s (2.43 tok/round) | 303.2 tok/s (2.24) | -0.3 % |
+| MTP 3 + chain, 8K code edit | 640.5 tok/s (6.76 tok/round) | 641.9 tok/s (6.65) | +0.2 % |
+| prefill 10K, chunk 1024 | 13.65K tok/s | 13.5K tok/s | -1.1 % (fast runs: 13.8K both) |
+| prefill 10K, chunk 4096 | 15.05K tok/s | 15.5K tok/s | +3.0 % |
+| prefill 32K edit, chunk 1024 | 14.2K tok/s | 14.8K tok/s | +4.2 % |
+| prefill 32K edit, chunk 4096 | 15.75K tok/s | 16.6K tok/s | +5.4 % |
+
+Prefill wall clock on this Windows/WDDM machine is multimodal per process, whatever the binary or artifact:
+in 30 to 40 % of the runs the same binary on the same artifact is 10 to 30 % slower, and nsys shows every
+kernel slower, the activation-streaming ones (hyper-connection mix/inject, grouped RMSNorm, GDN) up to 2x,
+sometimes with idle gaps of up to 1 s inside the prefill (10K prompt, chunk 4096: 630 ms of kernel time in
+the fast state, 840 ms in the slow one, for the base binary). Compare kernel time in the fast state, or many
+alternated runs. In the fast state (nsys, chunk 4096) the dense projections take 120.0 ms on Q8 A8 against
+92.2 ms on Q5/Q6 A8 and the whole prefill 630 against 600 ms; per launch at 4096 columns the Q5 A8 GEMM is
+24 to 28 % faster than the Q8 A8 one (GDN input 0.64 against 0.85 ms, attention input 0.48 against 0.63 ms,
+output 0.20 against 0.28 ms); the Q6 output projections took 0.53 ms a launch on the A16 route before they
+had the A8 profile. At chunk 1024 the dense projections save about 30 ms of 750. Prompts shorter than 129
+tokens still take the A16 route: the 44-token chat prompt prefills in about 50 ms against 45 ms with eager
+module loading, and the first request of a process pays the lazy loading of the Q5/Q6 kernels (median 107
+against 53 ms).
+
+Quick perplexity (4096/2048, 261,217 tokens): 5.341478 -> 5.383442 (+0.79 %); Chinese 6.2257 -> 6.2637,
+English long form 10.2081 -> 10.3917, English reference 6.7726 -> 6.8122, code 1.8746 -> 1.8774 (Q6
+`A16Only` gave 5.381672). Greedy text departs from the Q8 artifact within the first words of most prompts and
+stays coherent; the 8K code edit is identical. The MTP rows follow the acceptance of the changed text.
+Weights on the GPU: 19.0 GiB against 19.5 GiB.
 ## Not yet qualified
 
 DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051

@@ -3,6 +3,7 @@
 #include <array>
 #include <exception>
 #include <iostream>
+#include <vector>
 
 namespace {
 
@@ -159,6 +160,33 @@ int q5_a16_conformance() {
     };
     failures += run_shape("Q5_A16", ActivationCompute::A16, make_q5_g64_fp16_weight,
                           {1152, 4304, 181U, Comparison::Sampled, false, kN1152K4304});
+
+    // Qwen4 H=2048 dense projections (GDN input parent and its row segments, attention input
+    // parent and its segments, output): every column count of the speculative verify range
+    // (1..64) plus the route boundaries of select_q5_dense and a prefill chunk.
+    std::vector<Invocation> dense;
+    for (std::int32_t t = 1; t <= 64; ++t) dense.push_back(a16(t));
+    for (const std::int32_t t : {65, 111, 112, 113, 127, 128, 129, 192, 193, 1024}) {
+        dense.push_back(a16(t));
+    }
+    dense.push_back(graph(1));
+    dense.push_back(graph(3));
+    dense.push_back(graph(16));
+    dense.push_back(graph(64));
+    struct DenseShape {
+        std::int32_t n, k;
+        std::uint32_t seed;
+        Comparison comparison;
+    };
+    for (const DenseShape shape : {DenseShape{12288, 2048, 311U, Comparison::Sampled},
+                                   DenseShape{9216, 2048, 313U, Comparison::Sampled},
+                                   DenseShape{8192, 2048, 317U, Comparison::Sampled},
+                                   DenseShape{4096, 2048, 331U, Comparison::Full},
+                                   DenseShape{512, 2048, 337U, Comparison::Full},
+                                   DenseShape{2048, 4096, 347U, Comparison::Full}}) {
+        failures += run_shape("Q5_A16", ActivationCompute::A16, make_q5_g64_fp16_weight,
+                              {shape.n, shape.k, shape.seed, shape.comparison, false, dense});
+    }
 
     return failures;
 }

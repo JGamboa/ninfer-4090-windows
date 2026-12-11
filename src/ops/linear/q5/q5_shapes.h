@@ -13,5 +13,13 @@ namespace ninfer::ops::detail {
 [[nodiscard]] Q5Launch select_q5_n5120_k17408(std::int32_t tokens);
 [[nodiscard]] Q5Launch select_q5_n1152_k1152(std::int32_t tokens);
 [[nodiscard]] Q5Launch select_q5_n1152_k4304(std::int32_t tokens);
+// Qwen4 H=2048 dense projections: the GDN/attention input parents and their row segments,
+// and the output projection. Each row count has its own split-K / tensor-core crossover.
+[[nodiscard]] Q5Launch select_q5_dense_n12288_k2048(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_dense_n8192_k2048(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_dense_n9216_k2048(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_dense_n4096_k2048(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_dense_n512_k2048(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_dense_n2048_k4096(std::int32_t tokens);
 
 } // namespace ninfer::ops::detail

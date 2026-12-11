@@ -73,7 +73,8 @@ void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& stat
 
 /**
  * Whether `hyper_linear_inject` implements this projection: one column, a 16-byte aligned `x` and a
- * Q8_G32_FP16 RowSplit weight [2048,4096] on a target that builds the one-column Q8 route.
+ * Q8_G32_FP16 RowSplit weight [2048,4096] on a target that builds the one-column Q8 route, or a
+ * Q5_G64_FP16 / Q6_G64_FP16 RowSplit weight [2048,4096] (the one-column dense decode kernel).
  */
 bool hyper_linear_inject_supported(const Tensor& x, const Weight& weight);
 

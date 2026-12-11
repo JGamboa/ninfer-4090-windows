@@ -5,6 +5,7 @@
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/q4/q4_dispatch.h"
+#include "ops/linear/qdense/qdense_project.h"
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/q8/q8_dispatch.h"
@@ -77,6 +78,16 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream) {
+    // The Qwen4 Q5/Q6 mixer output projection [2048,4096] at prefill widths under AllowA8: the
+    // documented A8 profile (op-development.md section 6.4).
+    if (w.n == 2048 && w.k == 4096 && detail::qdense_a8_admits(w.qtype, x.ne[1], policy)) {
+        if (workspace == nullptr) {
+            throw std::invalid_argument("linear: the Q5/Q6 A8 route requires a workspace");
+        }
+        Tensor* outputs[] = {&out};
+        detail::qdense_project_a8(x, w, outputs, 1, *workspace, stream);
+        return;
+    }
     switch (w.qtype) {
     case QType::Q4_G64_FP16:
         detail::q4_dispatch(x, w, out, policy, stream);
@@ -129,11 +140,15 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::Q5_G64_FP16:
         (void)detail::select_q5_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_q5_launch(output_rows, input_rows, max_tokens, policy);
-        return 0;
+        return output_rows == 2048 && input_rows == 4096
+                   ? detail::qdense_a8_workspace_bytes(qtype, input_rows, max_tokens, policy)
+                   : 0;
     case QType::Q6_G64_FP16:
         (void)detail::select_q6_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_q6_launch(output_rows, input_rows, max_tokens, policy);
-        return 0;
+        return output_rows == 2048 && input_rows == 4096
+                   ? detail::qdense_a8_workspace_bytes(qtype, input_rows, max_tokens, policy)
+                   : 0;
     case QType::Q8_G32_FP16:
         (void)detail::select_q8_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_q8_launch(output_rows, input_rows, max_tokens, policy);

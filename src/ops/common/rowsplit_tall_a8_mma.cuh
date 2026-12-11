@@ -1,11 +1,11 @@
 #pragma once
 
-// Pipelined Q4/Q5 RowSplit x int8 activation GEMM (A8) for prefill widths (one CTA per SM).
+// Pipelined Q4/Q5/Q6 RowSplit x int8 activation GEMM (A8) for prefill widths (one CTA per SM).
 //
 // Semantics. The activation arrives quantized by rowsplit_a8_quantize (per token and 64-column
 // group g: scale s = amax / 127, q = rint(x / s) in [-127, 127]), aligned with the weight's
-// 64-value quant groups. A weight code c (Q4 [-8, 7], Q5 [-16, 15]) is an exact int8 MMA
-// operand. For every output, each group's integer dot product d_g = sum c q is exact in int32,
+// 64-value quant groups. A weight code c (Q4 [-8, 7], Q5 [-16, 15], Q6 [-32, 31]) is an exact
+// int8 MMA operand. For every output, each group's integer dot product d_g = sum c q is exact in int32,
 // and the output is sum_g (w_scale_g * s_g) * d_g in FP32 with one FP32 product per group and
 // one fused multiply-add per group in K order, before the Problem's epilogue rounding.
 //
@@ -14,7 +14,7 @@
 // columns) per step with m16n8k32 s8 MMAs, so a barrier and the pipeline bookkeeping serve two
 // groups. The decoded code tile and the activation tile are double-buffered and their row and
 // token scales triple-buffered, so a step needs one barrier. Every thread decodes one group (32
-// code bytes, plus 8 high-bit bytes for Q5) of one weight row per step into int8 codes, from
+// code bytes, plus 8 high-bit bytes for Q5 or 16 for Q6) of one weight row per step into int8 codes, from
 // registers loaded a step earlier. Each group's int32 sums start at kFloatMagic, so d_g is one
 // exact FADD away from the sum's bits; a warp keeps one set of sums and multiplies and applies
 // the step's two groups in K order. Warps 0-3 multiply the first group, decode, apply it, then
@@ -37,6 +37,7 @@
 
 namespace ninfer::ops::detail::rowsplit_tall_a8 {
 
+using rowsplit_tall::Codes;
 using rowsplit_tall::kRows;
 using rowsplit_tall::kThreads;
 using rowsplit_tall::RowSource;
@@ -46,7 +47,7 @@ constexpr int kStepGroups = 2;  // groups per pipeline step
 constexpr int kStepK      = kStepGroups * kGroupK;
 
 // 1.5 * 2^23 as FP32 bits: kFloatMagic + d reinterpreted as a float is 12582912 + d exactly for
-// |d| < 2^22 (a group's |d| <= 64 * 16 * 127).
+// |d| < 2^22 (a group's |d| <= 64 * 32 * 127).
 constexpr int kFloatMagic        = 0x4B400000;
 constexpr float kFloatMagicValue = 12582912.0f;
 
@@ -112,6 +113,15 @@ __device__ __forceinline__ unsigned with_q5_high(unsigned bytes, unsigned high) 
     return bytes | ((((high & 0xfu) * 0x00204081u) & 0x01010101u) * 0xF0u);
 }
 
+// Four int8 lanes of Q6 codes: low nibbles n in the bytes, two high bits h per value in the low
+// byte of `high` (element order); v = n | h << 4 in [0, 63] and q = v - 64 for v >= 32, i.e.
+// ((v ^ 32) + 96) ^ 128 per byte, with no carry between bytes.
+__device__ __forceinline__ unsigned with_q6_high(unsigned bytes, unsigned high) {
+    const unsigned spread = ((high & 0x03u) << 4) | ((high & 0x0cu) << 10) |
+                            ((high & 0x30u) << 16) | ((high & 0xc0u) << 22);
+    return (((bytes | spread) ^ 0x20202020u) + 0x60606060u) ^ 0x80808080u;
+}
+
 // A problem whose epilogue quantizes its BF16 outputs (see SwiGluQ4QuantizedProblem).
 template <class Problem>
 concept QuantizingProblem = requires { Problem::kQuantizesOutput; };
@@ -146,7 +156,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     // The CTA's current tile; set_tile() points the decode and staging state at it.
     int tile = static_cast<int>(blockIdx.x);
     int row_block = 0, token0 = 0, live = 0;
-    bool q5       = false;
+    Codes codes   = Codes::Q4;
     RowSource src{};
 
     // Decode item: weight row tid / 2 of the tile, group tid % 2 of each step (its 32 code bytes
@@ -154,32 +164,40 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int my_row      = tid >> 1;
     const int my_group    = tid & 1;
     uint4 raw[2]          = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
-    uint2 raw_high        = make_uint2(0, 0);
+    uint4 raw_high        = make_uint4(0, 0, 0, 0); // Q5: .x, .y (8 bytes); Q6: all 16 bytes
     std::uint16_t raw_scale = 0;
     const auto load = [&](int step) {
         const std::int64_t group = 2 * static_cast<std::int64_t>(step) + my_group;
-        const std::uint8_t* codes = src.codes + group * 32;
+        const std::uint8_t* code_bytes = src.codes + group * 32;
         asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
                      : "=r"(raw[0].x), "=r"(raw[0].y), "=r"(raw[0].z), "=r"(raw[0].w)
-                     : "l"(codes));
+                     : "l"(code_bytes));
         asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
                      : "=r"(raw[1].x), "=r"(raw[1].y), "=r"(raw[1].z), "=r"(raw[1].w)
-                     : "l"(codes + 16));
-        if (q5) {
+                     : "l"(code_bytes + 16));
+        if (codes == Codes::Q5) {
             asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];\n"
                          : "=r"(raw_high.x), "=r"(raw_high.y)
                          : "l"(src.high + group * 8));
+        } else if (codes == Codes::Q6) {
+            asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(raw_high.x), "=r"(raw_high.y), "=r"(raw_high.z), "=r"(raw_high.w)
+                         : "l"(src.high + group * 16));
         }
         raw_scale = __ldg(src.scales + group);
     };
     // Code byte j of a half-group word holds values 2 j (low nibble) and 2 j + 1 (high nibble);
-    // half h of the group (values 32 h .. 32 h + 31) becomes chunks 4 my_group + 2 h, + 1.
-    const auto decode_as = [&](Stage& s, Scales& sc, auto q5_tag) {
-        constexpr bool kQ5 = decltype(q5_tag)::value;
+    // half h of the group (values 32 h .. 32 h + 31) becomes chunks 4 my_group + 2 h, + 1. Q5
+    // holds one high bit per value (byte b of the 8 high bytes: values 8 b .. 8 b + 7), Q6 two
+    // (byte b of the 16: values 4 b .. 4 b + 3, two bits each in element order).
+    const auto decode_as = [&](Stage& s, Scales& sc, auto codes_tag) {
+        constexpr Codes kCodes = decltype(codes_tag)::value;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const unsigned w[4]  = {raw[h].x, raw[h].y, raw[h].z, raw[h].w};
             const unsigned high  = h == 0 ? raw_high.x : raw_high.y;
+            const unsigned high6[2] = {h == 0 ? raw_high.x : raw_high.z,
+                                       h == 0 ? raw_high.y : raw_high.w};
             unsigned out[8];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -187,7 +205,13 @@ __global__ void __launch_bounds__(kThreads, 1)
                 const unsigned hi = (w[j] >> 4) & 0x0f0f0f0fu;
                 unsigned e0       = __byte_perm(lo, hi, 0x5140);
                 unsigned e1       = __byte_perm(lo, hi, 0x7362);
-                if constexpr (kQ5) {
+                if constexpr (kCodes == Codes::Q6) {
+                    // Values 8 j .. 8 j + 3 (e0) and 8 j + 4 .. 8 j + 7 (e1) of the half: high
+                    // bytes 2 j and 2 j + 1 of its eight.
+                    const unsigned word = high6[j >> 1] >> (16 * (j & 1));
+                    e0 = with_q6_high(e0, word);
+                    e1 = with_q6_high(e1, word >> 8);
+                } else if constexpr (kCodes == Codes::Q5) {
                     e0 = with_q5_high(e0, high >> (8 * j));
                     e1 = with_q5_high(e1, high >> (8 * j + 4));
                 } else {
@@ -205,10 +229,12 @@ __global__ void __launch_bounds__(kThreads, 1)
         sc.row[my_group][my_row] = __half2float(__ushort_as_half(raw_scale));
     };
     const auto decode = [&](Stage& s, Scales& sc) {
-        if (q5) {
-            decode_as(s, sc, std::true_type{});
+        if (codes == Codes::Q5) {
+            decode_as(s, sc, std::integral_constant<Codes, Codes::Q5>{});
+        } else if (codes == Codes::Q6) {
+            decode_as(s, sc, std::integral_constant<Codes, Codes::Q6>{});
         } else {
-            decode_as(s, sc, std::false_type{});
+            decode_as(s, sc, std::integral_constant<Codes, Codes::Q4>{});
         }
     };
 
@@ -227,7 +253,7 @@ __global__ void __launch_bounds__(kThreads, 1)
         row_block = t / token_tiles;
         token0    = t % token_tiles * Tokens;
         live      = min(Tokens, tokens - token0);
-        q5        = problem.q5(row_block);
+        codes     = problem.code_format(row_block);
         src       = problem.source(row_block, my_row, 0, groups);
 #pragma unroll
         for (int i = 0; i < kXChunks; ++i) {
@@ -465,7 +491,7 @@ struct SwiGluQ4QuantizedProblem {
     float* scale;
     std::int32_t tokens;
 
-    __device__ bool q5(int row_block) const { return folded.q5(row_block); }
+    __device__ Codes code_format(int row_block) const { return folded.code_format(row_block); }
     __device__ RowSource source(int row_block, int row, int half, int groups) const {
         return folded.source(row_block, row, half, groups);
     }

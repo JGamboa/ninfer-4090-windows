@@ -12,6 +12,7 @@
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/linear/qdense/qdense_project.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +59,21 @@ void require_q8_rowsplit(const Weight& weight, std::int32_t rows, std::int32_t h
         weight.padded_shape[1] != hidden || weight.qhigh != nullptr ||
         weight.high_plane_bytes != 0 || !aligned_to(weight.qdata, 16) ||
         !aligned_to(weight.scales, 16)) {
+        throw std::invalid_argument(std::string("attn_input_proj: invalid ") + label);
+    }
+}
+
+// Q5/Q6 RowSplit G64 parent of the H=2048 attention input projection (rows: query, key, gate,
+// value).
+void require_dense_rowsplit(const Weight& weight, std::int32_t rows, std::int32_t hidden,
+                            const char* label) {
+    if (!detail::qdense_is_dense_qtype(weight.qtype) || weight.layout != QuantLayout::RowSplit ||
+        weight.scale_dtype != DType::FP16 || weight.group_size != 64 || weight.group != 64 ||
+        weight.ndim != 2 || weight.n != rows || weight.k != hidden || weight.shape[0] != rows ||
+        weight.shape[1] != hidden || weight.padded_shape[0] != rows ||
+        weight.padded_shape[1] != hidden || weight.qhigh == nullptr ||
+        weight.high_plane_bytes == 0 || !aligned_to(weight.qdata, 16) ||
+        !aligned_to(weight.qhigh, 16) || !aligned_to(weight.scales, 4)) {
         throw std::invalid_argument(std::string("attn_input_proj: invalid ") + label);
     }
 }
@@ -184,6 +200,17 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
     require_matrix(gate, kQRows, cols, "gate");
     require_matrix(k, kKvRows, cols, "k");
     require_matrix(v, kKvRows, cols, "v");
+    if (detail::qdense_is_dense_qtype(weight.qtype)) {
+        require_dense_rowsplit(weight, kRows, kHidden, "query/key/gate/value weight");
+        // Parent rows are query, key, gate, value.
+        Tensor* outputs[] = {&q, &k, &gate, &v};
+        if (workspace != nullptr && detail::qdense_a8_admits(weight.qtype, cols, policy)) {
+            detail::qdense_project_a8(x, weight, outputs, 4, *workspace, stream);
+            return;
+        }
+        detail::qdense_project(x, weight, outputs, 4, stream);
+        return;
+    }
     require_q8_rowsplit(weight, kRows, kHidden, "query/key/gate/value weight");
     if (allows_a8(policy) && cols >= detail::kQ8A8MinTokens) {
         if (workspace == nullptr) {
@@ -261,9 +288,17 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
             throw std::invalid_argument("attn_input_proj workspace: unsupported t5 profile");
         }
         return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
-    case QType::Q4_G64_FP16:
     case QType::Q5_G64_FP16:
     case QType::Q6_G64_FP16:
+        if (parent_rows != 9216 || input_rows != 2048) {
+            throw std::invalid_argument("attn_input_proj workspace: unsupported Q5/Q6 profile");
+        }
+        for (const std::int32_t rows : {4096, 512}) {
+            (void)linear_workspace_capacity_bytes(parent_qtype, rows, input_rows, policy,
+                                                  min_tokens, max_tokens);
+        }
+        return detail::qdense_a8_workspace_bytes(parent_qtype, input_rows, max_tokens, policy);
+    case QType::Q4_G64_FP16:
     case QType::FP32:
     case QType::INT32:
         break;

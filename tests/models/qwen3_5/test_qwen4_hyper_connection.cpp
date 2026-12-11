@@ -320,17 +320,21 @@ int gated_residual_q8_case(std::int32_t t, bool with_inject, std::uint32_t seed)
     return failures;
 }
 
-// The one-column output projection that injects its rows into the streams (Q8 [2048,4096], the
-// attention and GDN output projections) must leave the streams bit-equal to the projection
-// followed by hyper_connection_inject, and both are checked against the FP64 evaluation.
-int linear_inject_case(std::uint32_t seed) {
-    const std::string label = "hyper_linear_inject q8 [2048,4096]";
+// The one-column output projection that injects its rows into the streams (the attention and
+// GDN output projections [2048,4096]: Q8, or Q5/Q6 in the dense Q5/Q6 mix) must leave the
+// streams bit-equal to the projection followed by hyper_connection_inject, and both are checked
+// against the FP64 evaluation over the independently decoded codes and scales.
+int linear_inject_case(QType qtype, std::uint32_t seed) {
+    const char* format = qtype == QType::Q8_G32_FP16   ? "q8"
+                         : qtype == QType::Q6_G64_FP16 ? "q6"
+                                                       : "q5";
+    const std::string label = std::string("hyper_linear_inject ") + format + " [2048,4096]";
     constexpr std::int32_t kInput = 4096;
     const auto x_host     = random_bf16(kInput, seed, -3.0F, 3.0F);
     const auto state_host = random_bf16(kWidth, seed + 1, -8.0F, 8.0F);
     std::vector<float> source(static_cast<std::size_t>(kHidden) * kInput);
     fill_uniform(source, seed + 2, -0.05F, 0.05F);
-    const auto packed = quantized_weight::pack_q8_g32_row_split(source, kHidden, kInput);
+    const auto packed = quantized_weight::pack_row_split_lowbit(source, kHidden, kInput, qtype);
     DeviceBuffer weight_device(packed.payload.size());
     weight_device.copy_from_host(packed.payload.data(), packed.payload.size());
     const Weight weight = packed.device_weight(weight_device.p);
@@ -350,7 +354,7 @@ int linear_inject_case(std::uint32_t seed) {
 
     int failures = 0;
     if (!ops::hyper_linear_inject_supported(x, weight)) {
-        std::cerr << label << ": the one-column Q8 projection is not supported\n";
+        std::cerr << label << ": the one-column projection is not supported\n";
         return 1;
     }
     Tensor two_columns = bf16_tensor(dx, {kInput / 2, 2});
@@ -570,7 +574,9 @@ int main() {
         }
         failures += gated_residual_q8_case(1, false, 450);
         failures += gated_residual_q8_case(6, false, 451);
-        failures += linear_inject_case(470);
+        failures += linear_inject_case(QType::Q8_G32_FP16, 470);
+        failures += linear_inject_case(QType::Q5_G64_FP16, 480);
+        failures += linear_inject_case(QType::Q6_G64_FP16, 490);
         // Splits well inside the 9-column window, exactly on it, and past it.
         for (const auto format : {ops::PleTable::Fp8E4M3, ops::PleTable::Iq4Nl}) {
             failures += ple_case(4, 6, 500, format);

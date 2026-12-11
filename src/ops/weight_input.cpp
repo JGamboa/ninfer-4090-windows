@@ -133,7 +133,8 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
         auto result       = single(inputs);
         const auto format = result.weight.qtype;
         const bool supported =
-            (moe && format == QType::Q8_G32_FP16) ||
+            (moe && (format == QType::Q8_G32_FP16 || format == QType::Q6_G64_FP16 ||
+                     format == QType::Q5_G64_FP16)) ||
             (dense && (format == QType::NVFP4 || format == QType::FP8_E4M3FN_ROW_BF16 ||
                        format == QType::T5_G128_FP16 || (attention && format == QType::BF16)));
         require(supported, "input projection: unsupported single-parent format");

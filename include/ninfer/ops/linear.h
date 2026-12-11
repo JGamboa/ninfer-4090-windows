@@ -75,7 +75,11 @@ enum class LinearPolicy : std::uint8_t {
  * weight problems and selects its kernel internally; a valid encoding and alignment do not imply
  * arbitrary N/K support. FP8 currently registers `[N,K]` in `{[14336,5120], [16384,5120],
  * [34816,5120], [248320,5120], [5120,6144], [5120,17408]}` at every positive T. The current NVFP4
- * problems register the five non-vocabulary FP8 geometries and accept every positive T. Q8 also
+ * problems register the five non-vocabulary FP8 geometries and accept every positive T. Q6 and Q5
+ * also register the Qwen4 dense H=2048 geometries `[12288,2048]`, `[9216,2048]`, `[8192,2048]`,
+ * `[4096,2048]`, `[512,2048]` and `[2048,4096]` at every positive T; Q5/Q6 `[2048,4096]` under
+ * AllowA8/AllowA4 uses the documented A8 profile (op-development.md section 6.4) from 129 columns
+ * on and requires the workspace of linear_workspace_capacity_bytes(). Q8 also
  * registers `[5120,25600]` at every positive T. BF16 registers `[14336,5120]`,
  * `[5120,6144]`, `[256,5120]`, `[256,8192]`, `[8192,256]`, `[4,8192]`, `[8192,2048]`,
  * `[2048,2048]`, `[512,2048]`, and `[128,2048]` at every positive T. Text and MTP packed-weight

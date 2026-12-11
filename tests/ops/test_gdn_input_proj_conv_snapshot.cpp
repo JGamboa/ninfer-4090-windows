@@ -22,6 +22,12 @@ namespace {
 
 // This criterion belongs to the complete A16 fused projection/conv/snapshot Op.
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.15e-3, 4.0e-3, 3.2e-3};
+// The composed Q5/Q6 route rounds the projection to BF16 before the shared conv, one more rounding
+// than the fused routes. The projection's rounding (2^-9 of its magnitude, scaled by the last conv
+// tap) adds to the output's own rounding and can exceed the output's magnitude when the taps
+// cancel: measured relative L2 on the 96-value T=1 samples reaches 3.3e-3, so the bound is 4.5e-3
+// (about sqrt(2) times the fused bound); the gross bounds are unchanged.
+constexpr ReductionCriterion kGdnInputProjConvSnapshotComposedTolerance{4.5e-3, 4.0e-3, 3.2e-3};
 constexpr ReductionCriterion kGdnInputProjConvSnapshotA4Tolerance{0.16, 4.0e-3, 0.16};
 constexpr ReductionCriterion kFp8GdnInputProjConvSnapshotA16Tolerance{1.0 / 256.0, 1.0 / 256.0,
                                                                       2.0 / 256.0};
@@ -644,6 +650,29 @@ int run_q4_q5() {
     return failures;
 }
 
+// Q8 sizes its workspace from the shape; the Q5/Q6 parents are composed and sized from the format.
+std::size_t single_parent_snapshot_bytes(QType qtype, std::int32_t batch, std::int32_t min_width,
+                                         std::int32_t max_width) {
+    if (qtype == QType::Q8_G32_FP16) {
+        return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            kQueryRows, kKeyRows, 4096, batch, min_width, max_width);
+    }
+    return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+        qtype, 12288, 2048, ops::LinearPolicy::A16Only, batch, min_width, max_width);
+}
+
+// Q5/Q6 fuse projection and conv for one request up to six columns; wider or batched calls compose.
+const ReductionCriterion& single_parent_criterion(QType qtype, std::int32_t batch,
+                                                  std::int32_t tokens) {
+    const bool fused = qtype == QType::Q8_G32_FP16 || (batch == 1 && tokens <= 6);
+    return fused ? kGdnInputProjConvSnapshotA16Tolerance
+                 : kGdnInputProjConvSnapshotComposedTolerance;
+}
+
+const char* single_parent_name(QType qtype) {
+    return qtype == QType::Q8_G32_FP16 ? "Q8" : qtype == QType::Q6_G64_FP16 ? "Q6" : "Q5";
+}
+
 int run_q8_case(DevicePackedWeight& parent, std::int32_t tokens, std::int32_t initial_slot) {
     constexpr std::int32_t kHidden           = 2048;
     constexpr std::int32_t kValueRows        = 4096;
@@ -679,8 +708,8 @@ int run_q8_case(DevicePackedWeight& parent, std::int32_t tokens, std::int32_t in
     Tensor k                          = key.tensor();
     Tensor v                          = value.tensor();
     Tensor z_output                   = z.tensor();
-    const std::size_t workspace_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        kQueryRows, kKeyRows, kValueRows, 1, tokens, tokens);
+    const std::size_t workspace_bytes =
+        single_parent_snapshot_bytes(parent.view().qtype, 1, tokens, tokens);
     WorkspaceArena workspace(std::max<std::size_t>(1, workspace_bytes));
 
     ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, conv_state, Tensor{}, initial,
@@ -697,13 +726,15 @@ int run_q8_case(DevicePackedWeight& parent, std::int32_t tokens, std::int32_t in
                 kHidden);
         });
     const std::vector<std::uint16_t> state_after = state.bits();
-    const std::string suffix                     = " Q8 A16 T=" + std::to_string(tokens) +
+    const std::string suffix                     = std::string(" ") +
+                               single_parent_name(parent.view().qtype) + " A16 T=" + std::to_string(tokens) +
                                " initial=" + std::to_string(initial_slot) +
                                " base=" + std::to_string(kSnapshotBaseSlot);
-    int failures = verify_snapshot_outputs(suffix, query, key, value, kValueRows, tokens, oracle);
+    int failures = verify_snapshot_outputs(suffix, query, key, value, kValueRows, tokens, oracle,
+                                              single_parent_criterion(parent.view().qtype, 1, tokens));
     failures += compare("snapshot state" + suffix,
                         gather_state(state_after, kChannels, kValueRows, tokens, kSnapshotBaseSlot),
-                        oracle.state, kGdnInputProjConvSnapshotA16Tolerance);
+                        oracle.state, single_parent_criterion(parent.view().qtype, 1, tokens));
     failures += state.verify_guards("snapshot state" + suffix);
     failures += verify_state_effects("snapshot state" + suffix, state_before, state_after,
                                      kChannels, tokens, slots, kSnapshotBaseSlot);
@@ -712,7 +743,7 @@ int run_q8_case(DevicePackedWeight& parent, std::int32_t tokens, std::int32_t in
     failures +=
         compare("snapshot z" + suffix, gather_rows(z.values(), kZRows, 0, kZRows, tokens),
                 projection_oracle(parent.host, kChannels, kZRows, activation, kHidden, tokens),
-                kGdnInputProjConvSnapshotA16Tolerance);
+                single_parent_criterion(parent.view().qtype, 1, tokens));
     failures += verify_preserved("snapshot x" + suffix, device_activation, activation_bits);
     failures +=
         verify_preserved("snapshot conv weight" + suffix, device_conv_weight, conv_weight_bits);
@@ -727,13 +758,13 @@ int run_q8_case(DevicePackedWeight& parent, std::int32_t tokens, std::int32_t in
     return failures;
 }
 
-int run_q8() {
+int run_single_parent(QType qtype, const std::vector<std::int32_t>& widths, std::uint32_t seed) {
     constexpr std::int32_t kHidden = 2048;
-    DevicePackedWeight parent(
-        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 12288, kHidden, 727U));
-    int failures = 0;
+    DevicePackedWeight parent(quantized_weight::make_patterned_weight(qtype, 12288, kHidden, seed));
+    const std::string name = single_parent_name(qtype);
+    int failures           = 0;
     // Representative registered T values around every current execution boundary.
-    for (const std::int32_t tokens : {1, 2, 17}) {
+    for (const std::int32_t tokens : widths) {
         const std::int32_t initial_slot = tokens == 2 ? 0 : tokens + 1;
         failures += run_q8_case(parent, tokens, initial_slot);
     }
@@ -744,11 +775,10 @@ int run_q8() {
     constexpr std::int32_t kBatch     = 2;
     const std::vector<std::int32_t> valid_columns{16, 7};
     const std::vector<float> conv_weight = make_conv_weight(kChannels, 733U);
-    const std::size_t workspace_bytes = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        kQueryRows, kKeyRows, kValueRows, kBatch, kWidth, kWidth);
+    const std::size_t workspace_bytes = single_parent_snapshot_bytes(qtype, kBatch, kWidth, kWidth);
     failures += run_batched_case(
-        "Q8 A16 B=2 W=16 masked", kHidden, kValueRows, kZRows, kWidth, kBatch, valid_columns,
-        conv_weight, workspace_bytes, kGdnInputProjConvSnapshotA16Tolerance,
+        name + " A16 B=2 W=16 masked", kHidden, kValueRows, kZRows, kWidth, kBatch, valid_columns,
+        conv_weight, workspace_bytes, single_parent_criterion(qtype, kBatch, kWidth),
         [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
             return quantized_weight::dot_fp64(
                 parent.host, row,
@@ -765,7 +795,17 @@ int run_q8() {
             ops::gdn_input_proj_conv_snapshot(x, parent.view(), conv, state, valid, initial,
                                               snapshot_base, q, k, v, z, workspace, nullptr);
         });
-    failures += parent.verify_preserved("batched Q8 parent weight");
+    failures += parent.verify_preserved("batched " + name + " parent weight");
+    return failures;
+}
+
+int run_q8() { return run_single_parent(QType::Q8_G32_FP16, {1, 2, 17}, 727U); }
+
+// Widths 1..6 use the single-launch split-K projection, 7 and above the per-segment routes.
+int run_dense() {
+    int failures = 0;
+    failures += run_single_parent(QType::Q6_G64_FP16, {1, 2, 3, 6, 7, 9, 17, 33}, 827U);
+    failures += run_single_parent(QType::Q5_G64_FP16, {1, 2, 3, 6, 7, 9, 17, 33}, 927U);
     return failures;
 }
 
@@ -1135,6 +1175,7 @@ int main() {
     }
     failures += run_q4_q5();
     failures += run_q8();
+    failures += run_dense();
     failures += run_nvfp4();
     failures += run_fp8();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_snapshot\n";

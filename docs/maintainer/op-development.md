@@ -443,17 +443,20 @@ Different production routes use different criteria only when their arithmetic or
 profiles differ materially. Widening a criterion requires a numerical reason and requalification
 of its complete affected domain; one failing implementation is not sufficient justification.
 
-### 6.4 Documented activation quantization: Q4/Q5 A8
+### 6.4 Documented activation quantization: Q4/Q5/Q6 A8
 
 The Q4/Q5 RowSplit prefill GEMMs (`linear_swiglu` Q4, `linear_add` Q5, the paired Q4/Q5
-`gdn_input_proj` and `attn_input_proj`) have an A8 profile whose activation quantization is part of
+`gdn_input_proj` and `attn_input_proj`, and the Qwen4 dense Q5/Q6 projections: `Linear` out-proj
+[2048,4096] and the single-parent Q5/Q6 `gdn_input_proj` [12288,2048] and `attn_input_proj`
+[9216,2048]) have an A8 profile whose activation quantization is part of
 the Op contract rather than a private choice. When every use of the weight grants `AllowA8` and the
 width is at least 129 columns, the Op computes, for each token and 64-column group of `x` (aligned
 with the weights' 64-value groups):
 
 - `amax = max |x|`, `scale = amax / 127`, `q = rint(x * (127 / amax))` clamped to `[-127, 127]`,
   in IEEE FP32 with round-to-nearest-even; an all-zero group has scale 0 and codes 0;
-- the output from `sum_g (w_scale_g * scale_g) * sum(c * q)`, the weight codes `c` taken exactly.
+- the output from `sum_g (w_scale_g * scale_g) * sum(c * q)`, the weight codes `c` (Q4 `[-8, 7]`,
+  Q5 `[-16, 15]`, Q6 `[-32, 31]`) taken exactly.
 
 Narrower widths (decode, MTP and DFlash2 verification, batched decode) keep the A16 routes, and
 `A16Only` weights never quantize. The oracle of this profile applies exactly that quantization to
