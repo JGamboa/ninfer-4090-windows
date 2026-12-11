@@ -1192,8 +1192,8 @@ With the stream fixed the old decoded-tile kernel was bound by its barriers (two
 memory, then MMA). `sparse_moe_prefill_q4_gate_up_direct_kernel` replaces it for every A16 slice: a warp owns one
 m16 tile (8 gate rows and their 8 up rows) by 32 columns, builds its A fragments in registers from the staged
 codes, and the CTA has one barrier a k tile. Same MMAs per (row, column) in the same order, so the output is
-bitwise the old one. The A8 gate/up keeps its kernel and gains the read-ahead. The routed down does not: its
-tile is 64 rows of 256 bytes per plane and the read-ahead measured no gain (Op 885 against 873 us at T = 1024).
+bitwise the old one. The A8 gate/up keeps its kernel and gains the read-ahead. The routed down has its own
+kernels, see "Routed down in prefill" below.
 
 Measured, Qwen4-35B-A3B (`qwen4_35b_a3b_mtp1207`), RTX 4090, greedy, `--kv-dtype fp8`, base `cca6660b`:
 
@@ -1261,6 +1261,70 @@ DRAM-bound).
 
 Summed GPU kernel time of the prefill (nsys, A8 artifact, 10K prompt): 881 -> 718 ms at chunk 1024 and
 815 -> 649 ms at chunk 4096; sparse attention 90.6 -> 43.3 ms and 105.5 -> 47.3 ms.
+
+### Routed down in prefill: per-warp weight pipeline and row slabs (sm_89)
+
+The routed down is K = 512 (eight 64-wide groups) by 2048 rows per expert, 176 MB of Q5 a layer (codes 256
+bytes a row, high plane 64, scales 16), and writes a BF16 `[8 T, 2048]` grouped output that a second kernel
+reduces per token in rank order. Profiled in the model before this change (ncu, `qwen4_35b_a3b_mtp1207`,
+RTX 4090, per layer): A8 chunk 1024 down 215 us reading 122 MB and writing back 47 MB of dirty lines, 83 % of
+the 940 GB/s DRAM rate when the write-back is counted (61 % by reads alone), int8 tensor pipe 13 %, barrier the
+largest stall (3.4 warps an issue slot); A16 chunk 1024 251 us, 74 %, tensor 22 %; chunk 4096 down 549 (A8) and
+674 us (A16) at 59 % and 50 % of DRAM, plus a reduce of 201 us that reads the 134 MB grouped output back from
+DRAM at 97 % of the rate. So the down is bound by DRAM once the grouped output is counted, and at chunk 4096 a
+quarter of the pair is the reduce.
+
+`sparse_moe_prefill_down_direct.cuh` replaces both decoded-tile kernels. A CTA is 128 rows (8 warps of one m16
+tile) by one 32- or 64-column token tile. The whole token tile (all eight k groups) is staged once; each warp
+then streams the codes, high bits and scales of its own 16 rows through a private `cp.async` pipeline and builds
+the A fragments in registers, so the k loop has no CTA barrier (two per work item against three per k tile).
+With the line read-ahead (`prefill_line_read_ahead`'s finding) a warp asks for both 128-byte lines of its rows
+from adjacent lanes ahead of the staging. A8: int8 m16n8k32, integer partials, one FMA per group in K order,
+bitwise the old kernel. A16: the BF16 MMA runs on the integer codes (exact in BF16) and the group scale is
+applied to the FP32 partial with one FMA per group, instead of multiplying BF16-rounded `q * scale` weights; not
+bitwise the old kernel and closer to the FP64 oracle (relative RMS 1.66e-3 against 2.36e-3 at T = 1024).
+Static shared memory (48 KB, two CTAs an SM) fixes the shapes: A8 Q4/Q5 64 columns with two weight stages or 32
+columns with four; A8 Q6 and A16 32 columns (a wide job is two tiles), A16 with two stages.
+
+The launch walks the hidden rows in 1, 2 or 4 slabs (`sparse_moe_prefill_down_slabs`), each reduced by
+`sparse_moe_prefill_reduce_slab_kernel` before the next; with more than one slab the FP32 sums live in the upper
+half of the grouped buffer, because the routed activation the next slab reads shares its storage with
+`routed_sum`. Same adds in the same order, so the slabs do not change the result.
+
+Measured, RTX 4090, base `95668879`:
+
+| | base | now |
+|---|---|---|
+| down + reduce in the model, A8, chunk 1024 (ncu, us a layer, same 12 layers) | 215 + 19 | 203 + 19 |
+| DRAM read + write-back as a share of 940 GB/s, same kernels | 83 % | 89 % |
+| stalls per issue slot, same: barrier / long scoreboard | 3.4 / 1.2 | 0.85 / 3.5 |
+| down + reduce in the model, A16, chunk 1024 (one slab when profiled) | 251 + 19 | 233 + 19 |
+| Op, q4+q5 A16, trace-like, cold, T = 47 / 129 / 300 / 768 / 1024 / 2048 / 4096 (us) | 414 / 582 / 675 / 819 / 894 / 1388 / 2608 | 402 / 568 / 658 / 810 / 865 / 1371 / 2506 |
+| Op, q4+q5 A8, same T | 409 / 573 / 671 / 794 / 843 / 1211 / 2281 | 402 / 562 / 654 / 786 / 831 / 1158 / 2073 |
+| Op, q4+q6 A16 / A8, T = 300 / 1024 / 4096 | 733 / 948 / 2620, 733 / 897 / 2302 | 688 / 931 / 2534, 694 / 879 / 2251 |
+| Op, q4+q4 A16 / A8, T = 300 / 1024 / 4096 | 631 / 849 / 2561, 623 / 798 / 2196 | 615 / 834 / 2428, 610 / 792 / 2025 |
+| prefill, A8 artifact, p10k chunk 1024 (median of 6 alternated, ms) | 834 | 822 |
+| prefill, A8 artifact, edit_32k chunk 1024 (tok/s) | 12.6k | 12.6-12.7k |
+| prefill, A8 artifact, p10k chunk 4096 (ms) | 749 | 734 |
+| prefill, A16 artifact, p10k chunk 1024 (ms) | 957 (best 928) | 920 (best 915) |
+| prefill, A16 artifact, edit_32k chunk 1024 (tok/s) | 11.2k | 11.3k |
+| prefill, A16 artifact, p10k chunk 4096 (ms) | 870 (best 856) | 862 (best 848) |
+
+Greedy text (16 tokens, md5): identical on both artifacts for edit_32k and for p10k at chunk 4096; p10k at
+chunk 1024 on the A8 artifact differs because its last slice has 63 tokens, below the A8 threshold, and takes
+the A16 route; p10k at chunk 1024 on the A16 artifact differs for the same reason (the A16 arithmetic above).
+`ninfer_sparse_moe_test` passes (q4+q5, q4+q6, q4+q4, q8+q8, A16 and A8).
+
+Where it stands: at chunk 1024 the A8 down moves 89 % of what DRAM sustains, most of the rest being the int8
+tensor pipe (15 %); the A16 down is at 77 % with the FP32-accumulate tensor pipe at 25 %. At chunk 4096 ncu
+replays each launch and does not keep the L2 contents the slabs rely on, so its per-launch times there are not
+comparable (A8 4 x (115 + 53) us, A16 4 x (175 + 53) us with the reduce reading its slab back from DRAM); the Op
+bench and the end-to-end runs above are the measure. What bounds the pair there is the grouped output: 134 MB
+written and read once per layer beside 176 MB of weights. Tried and rejected: accumulating into the FP32 sums
+from the down CTAs (atomics, and an order of adds that depends on scheduling), row-lane partitions that keep one
+token's rows in one CTA (more L2 traffic than they save), eight or sixteen slabs (launch cost and one more pass
+over the activation each), three A16 stages (over the 48 KB of static shared memory), the read-ahead for A16
+from T = 1024 (272 against 262 us).
 
 ## Not yet qualified
 

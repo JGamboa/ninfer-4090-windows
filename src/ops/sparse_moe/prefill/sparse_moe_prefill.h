@@ -82,6 +82,8 @@ struct SparseMoePrefillWorkspace {
     //   gathered X BF16    <-> routed down output BF16 <-> adaptive FP32 activations
     //     (a Q4 routed gate/up stages from x and gathers nothing, so it only ever writes here)
     //   routed SwiGLU BF16 <-> routed FP32 token reduction
+    //     (a routed down walked in row slabs reduces while it still reads the SwiGLU output; it
+    //     keeps the reduction in the half of the grouped buffer its slabs leave unused)
     Tensor score_storage;
     Tensor shared_activation;
     Tensor grouped_io;
