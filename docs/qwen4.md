@@ -23,7 +23,7 @@ hf download jgamboa/Qwen4-35B-A3B-NInfer-4090 --local-dir E:\models\qwen4 `
   --include "qwen4_35b_a3b.ninfer*"
 ```
 
-Replace the pattern with `qwen4_35b_a3b_a8.ninfer*`, `qwen4_35b_a3b_a8_rco.ninfer*` (once uploaded), `qwen4_35b_a3b_longctx.ninfer*` or `qwen4_35b_a3b_lowram.ninfer*` for the other variants.
+Replace the pattern with `qwen4_35b_a3b_a8.ninfer*`, `qwen4_35b_a3b_a8_rco.ninfer*`, `qwen4_35b_a3b_longctx.ninfer*` or `qwen4_35b_a3b_lowram.ninfer*` for the other variants.
 
 ### Artifact options
 
@@ -37,7 +37,7 @@ conversion recipe, and each is a separate file pair (the converter writes them w
 | `qwen4_35b_a3b_a8.ninfer` (A8 prefill) | published, same Hugging Face repo | same stored weights; the converter grants the int8-activation route (A8) to the Q8 attention/GDN projections and the routed experts | prefill +9 to +17 % (10K to 70K, device or `--kv-host`, any chunk); decode and memory unchanged; perplexity 5.3423 against 5.3381 (+0.08 %); greedy text can differ after a few tokens on near-ties |
 | `qwen4_35b_a3b_lowram.ninfer` (IQ4_NL n-gram table; `tools/convert/qwen4_ple_iq4_override.py`) | published, same Hugging Face repo | the n-gram table is stored in 4-bit blocks instead of FP8; the file goes from 42.9 to 34 GB, with the same drop in host RAM (20.5 to 11.5 GiB) | quick-corpus perplexity 5.3403 against 5.3386 (+0.03 %); decode 292 tok/s chat and 639 tok/s 8K code edit (MTP 3 + chain); 64K needle answered correctly; saves host RAM, not VRAM |
 | `qwen4_35b_a3b_longctx.ninfer` (expert down in Q4; `tools/convert/qwen4_expertdq4_override.py`) | published, same Hugging Face repo | the routed experts' down banks in Q4 instead of Q5/Q6, except layers 34, 38 and 39 (-1.16 GiB on the GPU); `qwen4_expertdq4_all_override.py` converts every layer (-1.34 GiB, not published) | largest context on the GPU (MTP 3 + chain, FP8 KV) 106,496 -> 184,320 tokens (MTP 2, no chain: 140,288 -> 203,776, and 231,424 for all layers); perplexity 5.3587 against 5.3386 (+0.38 %; +0.58 % all layers); decode and prefill equal; greedy text differs from the default on near-ties; needle prompt of 159,825 tokens answered correctly |
-| `qwen4_35b_a3b_a8_rco.ninfer` (dense Q5/Q6 RCO; `tools/convert/qwen4_densequant.py:rco` or `qwen4_dense_update --variant rco` on the A8 artifact) | to be published in the same Hugging Face repo (not uploaded yet) | the text layers' dense projections in Q5 (191) and Q6 (9) instead of Q8 (19.0 instead of 19.5 GiB of weights on the GPU) | decode +7 to +9 %; MTP 3 + chain -0.3 to +0.2 %; prefill 10K/32K at chunk 1024 and 4096 -1 to +5 % (equal or faster in kernel time); prompts under 129 tokens prefill a few ms slower; perplexity +0.79 % ([details](maintainer/qwen4-model.md#dense-q5q6-projections)) |
+| `qwen4_35b_a3b_a8_rco.ninfer` (dense Q5/Q6 RCO; `tools/convert/qwen4_densequant.py:rco` or `qwen4_dense_update --variant rco` on the A8 artifact) | published, same Hugging Face repo | the text layers' dense projections in Q5 (191) and Q6 (9) instead of Q8 (19.0 instead of 19.5 GiB of weights on the GPU) | decode +7 to +9 %; MTP 3 + chain -0.3 to +0.2 %; prefill 10K/32K at chunk 1024 and 4096 -1 to +5 % (equal or faster in kernel time); prompts under 129 tokens prefill a few ms slower; perplexity +0.79 % ([details](maintainer/qwen4-model.md#dense-q5q6-projections)) |
 
 **MTP weights of 2026-12-07.** Qwen republished the `mtp.*` weights of Qwen/Qwen4-35B-A3B (commit `e45bb95`,
 "Update MTP weights (1207)"); nothing else in the checkpoint changed. All four published pairs carry the
