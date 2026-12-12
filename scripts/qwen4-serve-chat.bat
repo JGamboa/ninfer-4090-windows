@@ -5,7 +5,7 @@
 :: OpenAI and Anthropic APIs on http://localhost:8080/v1.
 :: Set MODEL to the artifact (the .part-0001 file must sit next to it). With MTP 2 any MTP weights work.
 :: Device KV starts up to --max-context 130048 with MTP 2 and the chain (docs\qwen4.md).
-if "%MODEL%"=="" set MODEL=E:\LLM\qwen4_35b_a3b_mtp1207_a8.ninfer
+if "%MODEL%"=="" set MODEL=E:\LLM\qwen4_35b_a3b_mtp1207_a8_rcoQ56.ninfer
 set ROOT=%~dp0..
 set BIN=%ROOT%\build\apps
 set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4
