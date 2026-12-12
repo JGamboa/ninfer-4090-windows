@@ -1350,7 +1350,7 @@ Kernels and activation routes:
   project one row segment at a time with the Q5/Q6 A16 tensor-core tiles.
 
 Measured on the RTX 4090 against the `36b374c9` binary with `qwen4_35b_a3b_mtp1207_a8.ninfer`; the candidate
-is the patched binary with `qwen4_35b_a3b_mtp1207_a8_rcoQ56.ninfer` (Q5 and Q6 `AllowA8`). `--greedy
+is the patched binary with `qwen4_35b_a3b_a8_rco.ninfer` (Q5 and Q6 `AllowA8`). `--greedy
 --no-thinking --kv-dtype fp8`, alternated runs, median (10 runs for prefill and decode rows, 5 for MTP), 256
 generated tokens for decode rows, 400 for MTP rows, 16 for prefill rows (max context 40960).
 
