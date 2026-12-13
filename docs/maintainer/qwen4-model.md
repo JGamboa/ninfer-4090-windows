@@ -1384,6 +1384,30 @@ English long form 10.2081 -> 10.3917, English reference 6.7726 -> 6.8122, code 1
 `A16Only` gave 5.381672). Greedy text departs from the Q8 artifact within the first words of most prompts and
 stays coherent; the 8K code edit is identical. The MTP rows follow the acceptance of the changed text.
 Weights on the GPU: 19.0 GiB against 19.5 GiB.
+
+### MTP rounds with the dense projections (tensor-core small-T kernel, not integrated)
+
+The dense artifact does not speed up MTP: chat 303.7 -> 303.8 tok/s, 8K code edit 641.6 -> 642.0 (same text),
+because the one-column decode kernel serves only T = 1 and an MTP round (draft 3) verifies T = 2..4 columns
+through the split-K SIMT kernels. Dense Q5/Q6 projections are about 1.6 ms of a ~7.4 ms round.
+
+Measured on the 4090 (nsys with CUDA graph nodes, ncu with a cold L2): at T = 2..4 the SIMT kernels with a
+plain store already read the weights at 92-100 % of a 16-byte streaming read of the same bytes (~870 GB/s,
+86 % of peak), so one FMA stream per column is not the limit. The cost is the fused GDN conv epilogue
+(`QDenseGdnConvStore`): its single epilogue thread issues the conv-state and conv-weight loads only after the
+reduction, which sits at the end of every one of the 12,288 CTAs (Q5 T = 4: 24.9 us against 19.9 us for the
+bare projection). The nsys mean of 32 us for that launch was inflated by ~120 start-up launches near 280 us;
+the median is 24.0 us.
+
+A kernel that fixes it (one m16 tensor-core tile per CTA, K split over 16 warps, exact bf16 decode of Q5 and
+Q6 codes, the epilogue operands read while the weights stream) takes the GDN input projection from 24.0 to
+20.8 us in a round (30 launches, ~95 us). End to end it does not pay: MTP round time -0.8 % on a chat prompt
+and -0.1 % on the 8K edit, below the 2 % bar. The tok/s differences (+4.8 % chat, +1.8 % edit) come from the
+changed greedy text and acceptance (three kernel variants gave 310-325 tok/s on the same chat prompt; the edit
+text is identical and finished one round earlier). Plain decode and prefill did not move. The tensor-core
+variants of the output projections and the attention input were even or slower in situ. The rest of an MTP
+round is the routed-expert kernels (~37 % of kernel time) and the hyper-connection kernels (~12 %).
+
 ## Not yet qualified
 
 DFlash/DFlash2 (rejected for this architecture), video input, multimodal QSA exactness beyond 2,051
