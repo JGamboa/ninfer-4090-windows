@@ -55,7 +55,10 @@ int run_case(int v, int k, const std::vector<std::int32_t>& accepted) {
             std::min({k, budget_extent, context_extent});
         for (int s = 0; s < steps; ++s) {
             const std::size_t offset   = static_cast<std::size_t>(s * batch + b);
-            expected_positions[offset] = frontiers[static_cast<std::size_t>(b)] + s;
+            // Invalid steps (and rows already past the end of the context) must still address a
+            // position inside the KV cache: attention reads up to it even when the step is discarded.
+            expected_positions[offset] =
+                std::min(frontiers[static_cast<std::size_t>(b)] + s, max_context - 1);
             expected_rope_positions[offset] =
                 expected_positions[offset] + rope_deltas[static_cast<std::size_t>(b)];
             expected_valid[offset] = s + 1 < expected_extents[static_cast<std::size_t>(b)] ? 1 : 0;
