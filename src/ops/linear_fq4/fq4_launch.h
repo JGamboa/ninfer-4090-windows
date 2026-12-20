@@ -13,14 +13,20 @@ enum class Fq4Route : std::uint8_t {
     Decode2, // T <= 16
     Decode4, // T <= 32
     Decode8, // T <= 64 and N*K < 2^26: too few 128-row tiles to fill the SMs
-    Prefill, // otherwise
+    Mid,     // T below the tiled threshold: 128 rows x 64 tokens straight from global memory
+    Prefill, // otherwise: shared-memory pipelined 128 x 128 tile
 };
+
+// Smallest T served by the 128-token shared-memory tile; below it the token padding of that tile
+// costs more than the staging saves.
+constexpr std::int32_t kFq4TiledMinTokens = 256;
 
 constexpr Fq4Route select_fq4_route(std::int32_t rows, std::int32_t k, std::int32_t tokens) {
     if (tokens <= 8) { return Fq4Route::Decode1; }
     if (tokens <= 16) { return Fq4Route::Decode2; }
     if (tokens <= 32) { return Fq4Route::Decode4; }
     if (tokens <= 64 && static_cast<std::int64_t>(rows) * k < (std::int64_t{1} << 26)) { return Fq4Route::Decode8; }
+    if (tokens < kFq4TiledMinTokens) { return Fq4Route::Mid; }
     return Fq4Route::Prefill;
 }
 

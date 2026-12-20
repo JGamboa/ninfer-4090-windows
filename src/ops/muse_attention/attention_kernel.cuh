@@ -34,9 +34,12 @@ constexpr int kMuseLd      = 136; // bf16 elements per shared row (128 + 8 pad: 
 
 template <int QT>
 struct MuseMmaShape {
-    static constexpr int kKeyTile = 16; // keys per pipeline stage
+    // QT = 8 (prefill): one m-tile per warp over 8 warps, so the softmax of one warp overlaps the
+    // MMAs of the other warp on the same scheduler, and 32 keys per stage amortize the online
+    // softmax rescale and the barrier.
+    static constexpr int kKeyTile = QT == 8 ? 32 : 16; // keys per pipeline stage
     static constexpr int kRows    = 16 * QT;
-    static constexpr int kWarps   = QT == 1 ? 1 : (QT <= 4 ? 2 : 4);
+    static constexpr int kWarps   = QT == 1 ? 1 : (QT <= 4 ? 2 : 8);
     static constexpr int kMTiles  = QT / kWarps; // m-tiles (columns) per warp
     static constexpr int kThreads = 32 * kWarps;
     static constexpr std::size_t kQBytes     = static_cast<std::size_t>(kRows) * kMuseLd * 2;

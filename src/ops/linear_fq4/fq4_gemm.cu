@@ -256,6 +256,296 @@ __global__ void __launch_bounds__(32 * WM * WN * WK)
     }
 }
 
+// Prefill GEMM: the CTA stages a (16*MT*WM) x 128-weight tile of A and a (8*NT*WN) x 128-element
+// tile of B in shared memory through a cp.async pipeline of STAGES chunks, so every operand byte is
+// fetched from L2 once per CTA instead of once per warp. A fragments are read straight from the
+// staged 64-byte row segments (quad member tq reads its own 16-byte vector, conflict free); B rows
+// are 128 bytes with the 16-byte unit index XOR-ed with the row parity so the two token rows of a
+// quarter-warp land in complementary bank groups. Group scale folding is identical to the decode
+// kernel above (per 256-weight group: f += scale * (acc + offset * group_sum)).
+template <int MT, int NT, int WM, int WN, int STAGES>
+__global__ void __launch_bounds__(32 * WM * WN, 1)
+    fq4_gemm_tiled_kernel(Fq4GemmArgs args) {
+    constexpr int kThreads    = 32 * WM * WN;
+    constexpr int kRowsPerCta = 16 * MT * WM;
+    constexpr int kTokPerCta  = 8 * NT * WN;
+    // A stage is one 256-weight group: 128 bytes of A per row and 256 bytes of B per token.
+    constexpr int kAStage     = kRowsPerCta * 128;
+    constexpr int kBStage     = kTokPerCta * 256;
+    constexpr int kStageBytes  = kAStage + kBStage;
+    constexpr int kSgWords     = kRowsPerCta + kTokPerCta;
+    constexpr int kSgSlotBytes = 4 * kSgWords; // scale/offset words of the rows, then group sums
+    constexpr int kSgSlots     = 2;
+    constexpr int kSgCopies    = (kSgWords + kThreads - 1) / kThreads;
+    constexpr int kACopies     = (kRowsPerCta * 8 + kThreads - 1) / kThreads;
+    constexpr int kBCopies     = (kTokPerCta * 16 + kThreads - 1) / kThreads;
+    static_assert(STAGES == 2, "the group pipeline is a double buffer");
+
+    extern __shared__ __align__(16) std::uint8_t smem_raw[];
+    const unsigned smem_base = smem_addr(smem_raw);
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wn   = warp % WN;
+    const int wm   = warp / WN;
+    const int gq   = lane >> 2;
+    const int tq   = lane & 3;
+
+    const int n      = args.n;
+    const int k      = args.k;
+    const int tokens = args.tokens;
+    const int groups = k >> 8;
+    const int chunks = k >> 7;
+
+    const int row_block = blockIdx.y * kRowsPerCta;
+    const int tok_block = blockIdx.x * kTokPerCta;
+
+    // cp.async sources (rows/tokens past the extent re-read the last valid one; their results are
+    // never stored).
+    // A rows: 8 16-byte units; the unit index is XOR-ed with 4 on odd rows so the two rows of a
+    // quarter-warp read complementary halves of the bank space. B tokens: 16 units XOR-ed with 1
+    // on odd rows.
+    const std::uint8_t* a_src[kACopies];
+    unsigned a_dst[kACopies];
+#pragma unroll
+    for (int i = 0; i < kACopies; ++i) {
+        const int idx = tid + i * kThreads;
+        const int row = idx >> 3;
+        const int u   = idx & 7;
+        const int g   = min(row_block + row, n - 1);
+        a_src[i]      = args.codes + static_cast<std::size_t>(g) * (k >> 1) + 16 * u;
+        a_dst[i]      = static_cast<unsigned>(row * 128 + 16 * (u ^ ((row & 1) << 2)));
+    }
+    const std::int8_t* b_src[kBCopies];
+    unsigned b_dst[kBCopies];
+#pragma unroll
+    for (int i = 0; i < kBCopies; ++i) {
+        const int idx  = tid + i * kThreads;
+        const int trow = idx >> 4;
+        const int u    = idx & 15;
+        const int t    = min(tok_block + trow, tokens - 1);
+        b_src[i]       = args.xq + static_cast<std::size_t>(t) * k + 16 * u;
+        b_dst[i]       = static_cast<unsigned>(kAStage + trow * 256 + 16 * (u ^ (trow & 1)));
+    }
+
+    // Scale/offset words (rows) and group sums (tokens) of one 256-weight group are staged with
+    // the first chunk of the group and read by the group fold.
+    const unsigned sg_base = smem_base + static_cast<unsigned>(STAGES * kStageBytes);
+    const std::int32_t* sg_src[kSgCopies];
+    unsigned sg_dst[kSgCopies];
+#pragma unroll
+    for (int i = 0; i < kSgCopies; ++i) {
+        const int idx = tid + i * kThreads;
+        if (idx < kRowsPerCta) {
+            const int row = min(row_block + idx, n - 1);
+            sg_src[i] = reinterpret_cast<const std::int32_t*>(args.scale_offset) +
+                        static_cast<std::size_t>(row) * groups;
+        } else {
+            const int t = min(tok_block + idx - kRowsPerCta, tokens - 1);
+            sg_src[i]   = args.group_sum + static_cast<std::size_t>(t) * groups;
+        }
+        sg_dst[i] = static_cast<unsigned>(4 * idx);
+    }
+
+    auto issue_group = [&](int grp, int slot) {
+        const unsigned base = smem_base + static_cast<unsigned>(slot * kStageBytes);
+        const unsigned sg   = sg_base + static_cast<unsigned>(slot * kSgSlotBytes);
+#pragma unroll
+        for (int i = 0; i < kSgCopies; ++i) {
+            if (kSgWords % kThreads == 0 || tid + i * kThreads < kSgWords) {
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
+                             :
+                             : "r"(sg + sg_dst[i]), "l"(sg_src[i] + grp));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < kACopies; ++i) {
+            if (kRowsPerCta * 8 % kThreads == 0 || tid + i * kThreads < kRowsPerCta * 8) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                             :
+                             : "r"(base + a_dst[i]), "l"(a_src[i] + static_cast<std::size_t>(grp) * 128));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < kBCopies; ++i) {
+            if (kTokPerCta * 16 % kThreads == 0 || tid + i * kThreads < kTokPerCta * 16) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                             :
+                             : "r"(base + b_dst[i]), "l"(b_src[i] + static_cast<std::size_t>(grp) * 256));
+            }
+        }
+    };
+
+    // Per-thread fragment addressing inside a stage (chunk 0; chunk 1 is a_frag ^ 64 / b_frag + 128).
+    unsigned a_frag[MT][2];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+            a_frag[mt][r] = static_cast<unsigned>(((wm * MT + mt) * 16 + gq + 8 * r) * 128 +
+                                                  16 * (tq ^ ((gq & 1) << 2)));
+    unsigned b_frag[NT][2];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int trow = (wn * NT + nt) * 8 + gq; // trow & 1 == gq & 1
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            b_frag[nt][h] = static_cast<unsigned>(kAStage + trow * 256 + 16 * ((2 * tq + h) ^ (gq & 1)));
+    }
+
+    int tok_c[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) { tok_c[nt] = tok_block + (wn * NT + nt) * 8 + 2 * tq; }
+
+    float f[MT][NT][4];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) f[mt][nt][e] = 0.0F;
+
+    issue_group(0, 0);
+    cp_commit();
+
+    for (int g = 0; g < groups; ++g) {
+        cp_wait<0>();
+        __syncthreads();
+        if (g + 1 < groups) { issue_group(g + 1, (g + 1) & 1); }
+        cp_commit();
+        const unsigned base = smem_base + static_cast<unsigned>((g & 1) * kStageBytes);
+
+        // The group sum is bounded by 256 * 15 * 127 < 2^22, so seeding the integer accumulators with
+        // the bit pattern of 1.5 * 2^23 makes each of them the exact float 1.5 * 2^23 + sum: the
+        // fold needs no int->float conversion (a quarter-rate instruction) and only one FADD.
+        constexpr int kMagicBits = 0x4B400000;
+        constexpr float kMagic   = 12582912.0F;
+        int acc[MT][NT][4];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) acc[mt][nt][e] = kMagicBits;
+
+#pragma unroll 1
+        for (int c = 0; c < 2; ++c) {
+            uint4 av[MT][2];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(av[mt][r].x), "=r"(av[mt][r].y), "=r"(av[mt][r].z), "=r"(av[mt][r].w)
+                                 : "r"(base + (a_frag[mt][r] ^ (c * 64))));
+                }
+#pragma unroll
+            for (int jp = 0; jp < 2; ++jp) {
+                uint4 bv[NT];
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(bv[nt].x), "=r"(bv[nt].y), "=r"(bv[nt].z), "=r"(bv[nt].w)
+                                 : "r"(base + b_frag[nt][jp] + c * 128));
+                }
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj) {
+                    const int j = 2 * jp + jj;
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt) {
+                        const unsigned w0 = reinterpret_cast<const unsigned*>(&av[mt][0])[j];
+                        const unsigned w1 = reinterpret_cast<const unsigned*>(&av[mt][1])[j];
+                        const unsigned a0 = lo_nibbles(w0);
+                        const unsigned a1 = lo_nibbles(w1);
+                        const unsigned a2 = hi_nibbles(w0);
+                        const unsigned a3 = hi_nibbles(w1);
+#pragma unroll
+                        for (int nt = 0; nt < NT; ++nt) {
+                            const unsigned* bw = reinterpret_cast<const unsigned*>(&bv[nt]);
+                            mma_s8(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3], a0,
+                                   a1, a2, a3, bw[jj * 2], bw[jj * 2 + 1]);
+                        }
+                    }
+                }
+            }
+        }
+
+        const std::uint8_t* sgs = smem_raw + STAGES * kStageBytes + (g & 1) * kSgSlotBytes;
+        float gf[NT][2];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const int2 gsv = *reinterpret_cast<const int2*>(
+                sgs + 4 * kRowsPerCta + 4 * ((wn * NT + nt) * 8 + 2 * tq));
+            gf[nt][0] = static_cast<float>(gsv.x);
+            gf[nt][1] = static_cast<float>(gsv.y);
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const std::uint32_t so0 =
+                *reinterpret_cast<const std::uint32_t*>(sgs + 4 * ((wm * MT + mt) * 16 + gq));
+            const std::uint32_t so1 =
+                *reinterpret_cast<const std::uint32_t*>(sgs + 4 * ((wm * MT + mt) * 16 + gq + 8));
+            const float s0 = __half2float(__ushort_as_half(static_cast<unsigned short>(so0 & 0xffffu)));
+            const float o0 = __half2float(__ushort_as_half(static_cast<unsigned short>(so0 >> 16)));
+            const float s1 = __half2float(__ushort_as_half(static_cast<unsigned short>(so1 & 0xffffu)));
+            const float o1 = __half2float(__ushort_as_half(static_cast<unsigned short>(so1 >> 16)));
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const float g0 = gf[nt][0];
+                const float g1 = gf[nt][1];
+                f[mt][nt][0] += s0 * (__int_as_float(acc[mt][nt][0]) - kMagic + o0 * g0);
+                f[mt][nt][1] += s0 * (__int_as_float(acc[mt][nt][1]) - kMagic + o0 * g1);
+                f[mt][nt][2] += s1 * (__int_as_float(acc[mt][nt][2]) - kMagic + o1 * g0);
+                f[mt][nt][3] += s1 * (__int_as_float(acc[mt][nt][3]) - kMagic + o1 * g1);
+            }
+        }
+    }
+    cp_wait<0>();
+
+    __nv_bfloat16* out = static_cast<__nv_bfloat16*>(args.out);
+    const __half* xs   = static_cast<const __half*>(args.x_scale);
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int tok = tok_c[nt] + c;
+            if (tok >= tokens) { continue; }
+            const float sa = __half2float(xs[tok]);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int row = row_block + (wm * MT + mt) * 16 + gq + 8 * r;
+                    if (row >= n) { continue; }
+                    out[static_cast<std::size_t>(tok) * n + row] =
+                        __float2bfloat16_rn(f[mt][nt][2 * r + c] * sa);
+                }
+            }
+        }
+    }
+}
+
+template <int MT, int NT, int WM, int WN, int STAGES>
+void launch_tiled(const Fq4GemmArgs& args, cudaStream_t stream) {
+    constexpr int kRows    = 16 * MT * WM;
+    constexpr int kTok     = 8 * NT * WN;
+    constexpr int kThreads = 32 * WM * WN;
+    constexpr std::size_t kSmem = static_cast<std::size_t>(STAGES) * (kRows * 128 + kTok * 256) +
+                                  2 * 4 * (kRows + kTok);
+    static bool configured = false;
+    if (!configured) {
+        CUDA_CHECK(cudaFuncSetAttribute(fq4_gemm_tiled_kernel<MT, NT, WM, WN, STAGES>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(kSmem)));
+        configured = true;
+    }
+    const dim3 grid(static_cast<unsigned>((args.tokens + kTok - 1) / kTok),
+                    static_cast<unsigned>((args.n + kRows - 1) / kRows));
+    fq4_gemm_tiled_kernel<MT, NT, WM, WN, STAGES><<<grid, kThreads, kSmem, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <int MT, int NT, int WM, int WN, int WK, bool PREFETCH = true>
 void launch(const Fq4GemmArgs& args, cudaStream_t stream) {
     constexpr int kRows    = 16 * MT * WM;
@@ -282,7 +572,8 @@ void launch_fq4_gemm(Fq4Route route, const Fq4GemmArgs& args, cudaStream_t strea
     case Fq4Route::Decode2: launch<1, 2, 1, 1, 8>(args, stream); return;
     case Fq4Route::Decode4: launch<1, 4, 1, 1, 4>(args, stream); return;
     case Fq4Route::Decode8: launch<1, 8, 1, 1, 4, false>(args, stream); return;
-    case Fq4Route::Prefill: launch<2, 4, 4, 2, 1, false>(args, stream); return;
+    case Fq4Route::Mid: launch<2, 4, 4, 2, 1, false>(args, stream); return;
+    case Fq4Route::Prefill: launch_tiled<4, 4, 2, 4, 2>(args, stream); return;
     }
 }
 

@@ -57,14 +57,26 @@ to `sum_k W[n,k] x[k,t]`.
   independent). Thread `(g,t)` of a quad loads one 16-byte vector (32 weights) of rows `g` and
   `g+8` per 128-weight chunk straight from global memory (`ld.global.nc.L1::no_allocate`), splits
   the nibbles with two AND/shift ops (`lo` -> a0/a1, `hi` -> a2/a3) and feeds four MMAs; the
-  matching activation words come from the permuted INT8 layout. No shared memory staging, no
-  dequantization to FP16. Per group the INT32 accumulator is zeroed and folded into FP32 as above.
-  Group fragments are double buffered in registers on the decode routes.
+  matching activation words come from the permuted INT8 layout. No dequantization to FP16. Per
+  group the INT32 accumulator is zeroed and folded into FP32 as above. The decode routes read
+  their fragments straight from global memory (no shared memory staging) and double buffer the
+  group fragments in registers.
 * Routes (private, by `T` and problem size): `T<=8`, `<=16`, `<=32` use 16 rows x 8*NT tokens per
   CTA with 8, 8, 4 warps splitting K (reduced through shared memory); `33<=T<=64` with
-  `N*K < 2^26` uses NT=8; everything else uses a 128-row x 64-token tile with 8 warps (each
-  warp 32 rows x 32 tokens, full K). Token tiles of one row tile are adjacent in the grid so
-  each weight tile is read from DRAM once and re-read from L2 by the other token tiles.
+  `N*K < 2^26` uses NT=8. The decode routes (and `T<=64` on large `N*K`) keep the register-only
+  design above (128 rows x 64 tokens, 8 warps of 32 x 32).
+* Prefill route (`fq4_gemm_tiled_kernel`, large `T`): 128 rows x 128 tokens per CTA, 8 warps
+  (2 x 4, each 64 rows x 32 tokens), full K per CTA. A double-buffered cp.async pipeline stages one
+  256-weight group per stage in shared memory: 128 bytes of A per row and 256 bytes of B per token
+  (A unit index XOR 4 on odd rows, B unit index XOR 1 on odd rows, so the LDS.128 fragment reads
+  are bank-conflict free), plus the group's scale/offset words and group sums (4-byte cp.async,
+  read by the fold). The INT32 group accumulators are seeded with the bit pattern of 1.5*2^23
+  (`0x4B400000`); the group sum is bounded by 256*15*127 < 2^22, so the accumulator reinterpreted
+  as FP32 is exactly `1.5*2^23 + sum` and the fold needs no INT->FP conversion (same arithmetic as
+  before: one FADD removes the constant, then `f += scale * (acc + offset * group_sum)`).
+  255 registers, 99 KB shared memory, one CTA per SM. Token tiles of one row tile are adjacent in
+  the grid so each weight tile is read from DRAM once and re-read from L2 by the other token
+  tiles.
 
 ## Qualification (`tests/ops/test_linear_fq4.cpp`, ctest `ninfer_linear_fq4_test`)
 
@@ -118,10 +130,15 @@ development; the table is from an idle-GPU run (8% utilization at start).
   15.4 ms (65 tok/s) bound at 910 GB/s for 14 GB. Most of the gap is per-launch ramp on 14-66 MB
   matrices; concatenating q/k/v/gate and gate/up along `N` in the converter and overlapping
   adjacent launches (PDL / graphs) are the levers, not this kernel.
-* Prefill (`T>=128`): 250-343 TOPS INT8-equivalent (2*N*K*T / time). Not tuned beyond one
-  candidate sweep (10 tile/warp geometries, chosen on noisy shared-GPU data; 128x64 CTA with
-  8 warps selected). No smem staging or ldmatrix; weights and activations come from L1/L2.
-  `T` 65..127 loses efficiency to the 64-token tile.
+* Prefill (`T>=256`, shared-memory tiled route), T=1024: q_proj 436, o_proj 347, gate/up 468,
+  down 375 TOPS INT8-equivalent (2*N*K*T / time), against 298 / 296 / 329 / 328 for the previous
+  register-only 128x64 tile; the pure-MMA ceiling measured on this card is about 680 TOPS. A
+  diagnostic build without the group fold, without the cp.async issue, and without the CTA
+  barrier gave +0%, +4% and +8% on gate/up, so the remaining gap is mostly pipeline structure
+  (one barrier per group, one CTA per SM). Wave quantization costs the 6656-row shapes at
+  `T=1024` (416 CTAs on 128 SMs); `--prefill-chunk 2048` removes most of it. For `65<=T<256` the
+  register-only 128x64 tile is faster than the 128-token tile (measured crossover about 200), so
+  the shared-memory route starts at `T=256`.
 * Quantization kernel: BF16 `[K,T]` -> INT8 costs about 3..7 us per call at decode and about 12 us at T=512
   (the `e2e_us` column of the benchmark minus the GEMM time).
 
