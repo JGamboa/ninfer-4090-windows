@@ -157,6 +157,17 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes         = mul(n, out.code_bytes_per_row);
         out.bytes              = out.code_bytes;
         return out;
+    } else if (layout == QuantLayout::Fq4RowK256) {
+        // Muse fractional Q4: codes uint8 [N,K/2] (low nibble = even column), then, at the next
+        // 256-byte boundary, uint32 [N,K/256] words scale_fp16 | offset_fp16 << 16. No padding.
+        if (format != QType::FQ4_G256_FP16 || k % 256) {
+            throw std::invalid_argument("Fq4RowK256 requires FQ4_G256_FP16 and K%256=0");
+        }
+        out.group_size          = 256;
+        out.code_bytes_per_row  = k / 2;
+        out.scale_bytes_per_row = k / 256 * 4;
+        out.code_bytes          = mul(n, out.code_bytes_per_row);
+        out.scale_offset        = aligned(out.code_bytes, 256);
     } else if (layout == QuantLayout::TernaryRowK128) {
         // Ternary code rows (code c means c - 1) of 13-byte scaled base-3 units of 64 columns
         // (T5_G128_FP16), then FP16 scales per 128 columns.
@@ -221,7 +232,8 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
         return geometry.scale_offset + (row / 128 * (geometry.shape[1] / 64) + group / 4) * 512 +
                inner % 32 * 16 + inner / 32 * 4 + group % 4;
     }
-    return geometry.scale_offset + row * geometry.scale_bytes_per_row + group * 2;
+    const std::uint64_t scale_word_bytes = geometry.layout == QuantLayout::Fq4RowK256 ? 4 : 2;
+    return geometry.scale_offset + row * geometry.scale_bytes_per_row + group * scale_word_bytes;
 }
 
 WeightRowPlanes weight_row_planes(const WeightRegion& region) {
@@ -309,6 +321,14 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         out.scale_ne[0] = dimension(g.padded_columns / g.group_size);
         out.scale_ne[1] = out.n;
         out.scale_nb[0] = 2;
+        out.scale_nb[1] = static_cast<std::int64_t>(g.scale_bytes_per_row);
+        out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
+    } else if (g.layout == QuantLayout::Fq4RowK256) {
+        // One uint32 word per (row, group): FP16 scale in bits 15:0, FP16 offset in bits 31:16.
+        out.scale_dtype = DType::I32;
+        out.scale_ne[0] = dimension(g.padded_columns / g.group_size);
+        out.scale_ne[1] = out.n;
+        out.scale_nb[0] = 4;
         out.scale_nb[1] = static_cast<std::int64_t>(g.scale_bytes_per_row);
         out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
     } else if (g.layout == QuantLayout::RowScale) {

@@ -1,0 +1,138 @@
+# Fractional-Q4 x INT8 linear (Muse Glimmer INT4)
+
+Authority for the Op contract is `include/ninfer/ops/linear_fq4.h`. This note records the stored
+weight layout (the contract a converter must produce), the algorithm, and the qualification and
+performance evidence for the sm_89 implementation in `src/ops/linear_fq4/`.
+
+## Format
+
+Meta's `fractional_q4` weights: `W[N,K]`, group size 256 along K,
+`W[n,k] = (q[n,k] + offset[n,g]) * scale[n,g]`, `q` in 0..15, `g = k / 256`, FP16 `scale` and
+FP16 fractional `offset`. Activations are dynamic per-token symmetric INT8
+(`scale = fp16(max(amax/127, 2^-24))`, `q = clamp(rtne(x/scale), -127, 127)`). Output is BF16.
+
+Requirements: `K % 256 == 0`, `N % 16 == 0` (all Muse shapes satisfy this).
+
+### Stored planes (`ops::Fq4Weight`)
+
+| plane | dtype / shape | content |
+|---|---|---|
+| `codes` | uint8 `[N, K/2]`, row-major | byte `j` of row `n`: low nibble = `q[n,2j]`, high nibble = `q[n,2j+1]` |
+| `scale_offset` | uint32 `[N, K/256]`, row-major | bits 15:0 = binary16 bits of `scale[n,g]`, bits 31:16 = binary16 bits of `offset[n,g]` |
+
+`codes` is byte-identical to the checkpoint `weight_packed`. `scale_offset` is the only
+conversion: for every `(n,g)` pack `weight_scale[n,g]` and `weight_offset[n,g]` as
+`uint32(scale_bits) | uint32(offset_bits) << 16`. Both planes are dense, unpadded and must be
+16-byte aligned; no runtime repacking happens. Row order is whatever the model chooses (the
+checkpoint's half-split q/k row order is a model concern). Concatenating several projections along
+`N` (for example gate and up, or q/k/v/gate) is allowed and amortizes launch and ramp overhead;
+the Op only sees `N`.
+
+### INT8 activation (`ops::Int8Activation`)
+
+Produced by `quantize_activation_int8` and consumed by `linear_fq4`: `q` I8 `[K,T]`, `scale` FP16
+`[T]`, `group_sum` I32 `[K/256,T]` (exact integer sum of each token's 256 quantized values). Inside
+each aligned run of 8 consecutive elements `e0..e7` the bytes are stored `e0,e2,e4,e6,e1,e3,e5,e7`
+so that the two 32-bit words of a unit are the B operand registers of the INT8 MMA. The permuted
+layout is part of this struct's contract; callers that need the logical order must undo it.
+
+## Math and exactness
+
+Per output element, per 256-group, with `acc = sum_k q_w * a` (exact INT32, at most
+15*127*256 < 2^20) and `S = sum_k a` (exact, `group_sum`):
+
+    out[n,t] = bf16( scale_a[t] * sum_g scale_w[n,g] * (acc_g + offset_w[n,g] * S_g) )
+
+The fractional zero point is folded through the activation group sum, so the integer MMA only
+sees the unsigned codes 0..15. The group combination is FP32; the output is rounded to BF16 once.
+The INT8 quantization of the activation is the model recipe and is the only approximation relative
+to `sum_k W[n,k] x[k,t]`.
+
+## Kernels
+
+* `fq4_quantize.cu`: one CTA per token; one warp owns one 256-group (lane = 8-element unit), so the
+  group sum is one warp reduction. Bit exact with the contract formula (IEEE `x/scale`, `rintf`).
+* `fq4_gemm.cu`: one templated kernel on `mma.sync.m16n8k32.s8` (sm_89). Weight rows are the MMA M
+  axis, tokens the N axis, K order is permuted identically in A and B (dot products are order
+  independent). Thread `(g,t)` of a quad loads one 16-byte vector (32 weights) of rows `g` and
+  `g+8` per 128-weight chunk straight from global memory (`ld.global.nc.L1::no_allocate`), splits
+  the nibbles with two AND/shift ops (`lo` -> a0/a1, `hi` -> a2/a3) and feeds four MMAs; the
+  matching activation words come from the permuted INT8 layout. No shared memory staging, no
+  dequantization to FP16. Per group the INT32 accumulator is zeroed and folded into FP32 as above.
+  Group fragments are double buffered in registers on the decode routes.
+* Routes (private, by `T` and problem size): `T<=8`, `<=16`, `<=32` use 16 rows x 8*NT tokens per
+  CTA with 8, 8, 4 warps splitting K (reduced through shared memory); `33<=T<=64` with
+  `N*K < 2^26` uses NT=8; everything else uses a 128-row x 64-token tile with 8 warps (each
+  warp 32 rows x 32 tokens, full K). Token tiles of one row tile are adjacent in the grid so
+  each weight tile is read from DRAM once and re-read from L2 by the other token tiles.
+
+## Qualification (`tests/ops/test_linear_fq4.cpp`, ctest `ninfer_linear_fq4_test`)
+
+Test-owned fixtures generate random packed planes (including all-0 and all-15 rows, positive
+offsets, scale at the FP16 floor 2^-24), decode them independently into FP64, and compare:
+
+* quantizer: exact (scale bits, every INT8 value in logical order, every group sum), K in
+  {256, 6656, 19968}.
+* `linear_fq4(Int8Activation)` against the FP64 dot of the decoded weight with the dequantized
+  INT8 activation: pointwise `2^-8*1.01*|ref| + 2e-4*max|ref|` and normwise rel-L2 <= 2.5e-3 (BF16
+  output rounding only); measured max rel-L2 2.1e-3, max pointwise criterion ratio 0.87.
+* `linear_fq4(BF16 x)` (quantize + GEMM) against the FP64 dot with the BF16 input: the activation
+  quantization error is modelled (std `scale_t * sqrt(sum_k W^2 / 12)` per element); pointwise
+  within 6 sigma + BF16 half-ulp, aggregate rms error <= 1.3x expected; measured 0.24..1.15
+  (token mixes include outlier channels, an all-zero token and a one-hot token), worst pointwise
+  0.86 of the cap. The two-step and convenience routes agree bit for bit.
+* the whole output is checked for unwritten (NaN-prefilled) elements and for writes past the end.
+
+Shapes (N x K): 4096x6656 (q_proj / attention gate), 256x6656 (k_proj / v_proj), 6656x4096
+(o_proj), 19968x6656 (mlp gate / up), 6656x19968 (mlp down), 202048x6656 (lm_head, partial last
+row tile). `T` in {1,2,3,4,8,17,64,200}, plus 9, 16, 32, 33, 65 (route boundaries) on the q, k/v and
+gate/up shapes. Rows compared: all rows for N=256, otherwise 16 first, 16 last and 64 random
+(sampled, with the full output checked for finiteness). 68 cases, all pass. Not covered: CUDA
+graph capture of the public entries (the benchmark replays them as graphs), `T` > 200 in the test.
+
+## Performance (RTX 4090, CUDA 13.4, cold L2 (256 MB flush), CUDA Graph replay, median of 40)
+
+Streaming-read control on a 1 GiB buffer: 910 GB/s ("achievable"). `ctrl_us` is a plain streaming
+read of the same bytes. GB/s counts both weight planes. The GPU was shared with other jobs during
+development; the table is from an idle-GPU run (8% utilization at start).
+
+| shape | T=1 us (GB/s) | T=8 us | T=32 us | T=64 us | T=512 us (TOPS) | T=2048 us (TOPS) |
+|---|---|---|---|---|---|---|
+| q_proj 4096x6656 | 25.7 (548) | 26.6 | 27.7 | 38.1 | 94 (296) | 359 (311) |
+| k_proj 256x6656 | 7.2 (123) | 7.2 | 10.2 | 16.4 | 44 (40) | 53 (131) |
+| o_proj 6656x4096 | 25.6 (549) | 25.8 | 28.7 | 37.9 | 108 (260) | 349 (320) |
+| mlp gate/up 19968x6656 | 92 (744) | 93 | 96 | 125 | 418 (326) | 1616 (337) |
+| mlp down 6656x19968 | 93 (735) | 94 | 99 | 141 | 458 (297) | 1592 (342) |
+| lm_head 202048x6656 | 745 (930) | 758 | 781 | 840 | 4011 (343) | 16309 (338) |
+
+* Decode (`T<=32`): all shapes run at 99..113% of the same-payload streaming control; lm_head
+  reaches 930 GB/s (>= the 1 GiB streaming control, i.e. at the achievable bandwidth). The 66 MB
+  MLP matrices take 92-99 us (about 735 GB/s, 80% of 910): 14-20 us of ramp/tail overhead
+  independent of the kernel configuration (nine CTA/prefetch variants tested on `T=1` all gave
+  the same time within 2%). The 14 MB attention matrices run at 26 us (about 530 GB/s), again at
+  the control. Latency curve is flat inside each route; the seams are 32->33 (+17..30%, route
+  change to the wider token tile) and 64->65 on the small shapes (q_proj 38 -> 49 us, k_proj
+  16 -> 42 us because 128-row tiles leave 2..32 CTAs).
+* Estimated weight-read time per decoded token from these op times (52 layers of q, k, v, gate,
+  o, gate+up as two launches, down, plus lm_head): about 19.9 ms (50 tok/s) at T=1 versus the
+  15.4 ms (65 tok/s) bound at 910 GB/s for 14 GB. Most of the gap is per-launch ramp on 14-66 MB
+  matrices; concatenating q/k/v/gate and gate/up along `N` in the converter and overlapping
+  adjacent launches (PDL / graphs) are the levers, not this kernel.
+* Prefill (`T>=128`): 250-343 TOPS INT8-equivalent (2*N*K*T / time). Not tuned beyond one
+  candidate sweep (10 tile/warp geometries, chosen on noisy shared-GPU data; 128x64 CTA with
+  8 warps selected). No smem staging or ldmatrix; weights and activations come from L1/L2.
+  `T` 65..127 loses efficiency to the 64-token tile.
+* Quantization kernel: BF16 `[K,T]` -> INT8 costs about 3..7 us per call at decode and about 12 us at T=512
+  (the `e2e_us` column of the benchmark minus the GEMM time).
+
+Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N]`.
+
+## Not done
+
+* The stored format is registered (`QType::FQ4_G256_FP16`, `QuantLayout::Fq4RowK256`,
+  `fq4_g256_fp16` / `fq4_row_k256_v1`; [Muse Glimmer model](muse-glimmer-model.md)): `ops::fq4_weight`
+  adapts a bound `Weight` to `Fq4Weight`, `ops::linear()` dispatches the qtype (A8 policies only) and
+  `ops::embedding()` gathers fq4 rows. The Op itself still takes `Fq4Weight` planes directly.
+* No fused SwiGLU-input variant, no fused norm + quantize, no concatenated-N API.
+* `T`-adaptive row-tile for small `N` at large `T` (k_proj/v_proj prefill at 40-55 us).
+* Only sm_89 was built or run; the kernel uses plain `mma.sync` and is valid on sm_80+.

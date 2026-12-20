@@ -174,3 +174,7 @@ add_test(NAME ninfer_test_e8_codec COMMAND ninfer_test_e8_codec)
 set_tests_properties(ninfer_test_e8_codec PROPERTIES SKIP_RETURN_CODE 77)
 
 include("${CMAKE_CURRENT_LIST_DIR}/qsa_tests.cmake")
+
+include("${CMAKE_CURRENT_LIST_DIR}/muse_tests.cmake")
+
+include("${CMAKE_CURRENT_LIST_DIR}/dflash2_tests.cmake")

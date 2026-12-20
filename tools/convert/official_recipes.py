@@ -14,6 +14,7 @@ from .sources.ninfer_artifact import NInferArtifactStore
 from .sources.mmproj import MmprojCheckpoint
 from .sources.prism_checkpoint import PrismCheckpoint
 from .sources.prism_gguf import text_layer_count
+from .muse_glimmer import muse_glimmer_1_5_int4
 from .qwen4 import RUNTIME_ARCHITECTURE, quantize_ple_tables
 
 Q4 = "q4_g64_fp16"
@@ -598,6 +599,7 @@ RECIPES = {
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "qwen4_35b_a3b": qwen4_35b_a3b,
+    "muse_glimmer_1_5_int4": muse_glimmer_1_5_int4,
     "bonsai2_27b": bonsai2_27b,
     **{f"bonsai2_27b_mtp_{layer}": _bonsai2_27b_mtp(layer) for layer in BONSAI_MTP_LAYER_FORMATS},
 }

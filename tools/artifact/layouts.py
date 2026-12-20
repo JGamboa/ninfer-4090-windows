@@ -17,6 +17,7 @@ from typing import Sequence
 from .formats import (
     DirectFormat,
     Fp8RowFormat,
+    Fq4Format,
     Iq4NlFormat,
     Nvfp4Format,
     NumericFormat,
@@ -101,6 +102,19 @@ class Iq4NlGeometry:
     payload_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class Fq4Geometry:
+    n: int
+    k: int
+    groups_per_row: int
+    code_row_bytes: int
+    scale_row_bytes: int
+    code_plane_bytes: int
+    scale_plane_offset: int
+    scale_plane_bytes: int
+    payload_bytes: int
+
+
 CONTIGUOUS_LE_V1 = Layout(
     "contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32", "fp8_e4m3fn"))
 )
@@ -131,6 +145,12 @@ IQ4_NL_ROW_V1 = Layout(
     frozenset(("iq4_nl_g32_fp16",)),
 )
 
+FQ4_ROW_K256_V1 = Layout(
+    "fq4_row_k256_v1",
+    256,
+    frozenset(("fq4_g256_fp16",)),
+)
+
 LAYOUTS = MappingProxyType(
     {
         layout.name: layout
@@ -141,6 +161,7 @@ LAYOUTS = MappingProxyType(
             ROW_SCALE_V1,
             TERNARY_ROW_K128_V1,
             IQ4_NL_ROW_V1,
+            FQ4_ROW_K256_V1,
         )
     }
 )
@@ -336,6 +357,35 @@ def iq4_nl_geometry(format: str | Iq4NlFormat, shape: Sequence[int]) -> Iq4NlGeo
     )
 
 
+def fq4_geometry(format: str | Fq4Format, shape: Sequence[int]) -> Fq4Geometry:
+    """Row-major packed-nibble code plane, then a 256-aligned row-major uint32 group-word plane."""
+    spec = _format(format)
+    if not isinstance(spec, Fq4Format):
+        raise ValueError("fq4_row_k256_v1 requires an fq4 format")
+    n, k = _shape(shape, rank=2)
+    if k % spec.group_size:
+        raise ValueError(
+            f"fq4_row_k256_v1 requires K divisible by {spec.group_size}, got {k}"
+        )
+    groups_per_row = k // spec.group_size
+    code_row_bytes = k // 2
+    scale_row_bytes = groups_per_row * 4
+    code_plane_bytes = n * code_row_bytes
+    scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
+    scale_plane_bytes = n * scale_row_bytes
+    return Fq4Geometry(
+        n=n,
+        k=k,
+        groups_per_row=groups_per_row,
+        code_row_bytes=code_row_bytes,
+        scale_row_bytes=scale_row_bytes,
+        code_plane_bytes=code_plane_bytes,
+        scale_plane_offset=scale_plane_offset,
+        scale_plane_bytes=scale_plane_bytes,
+        payload_bytes=scale_plane_offset + scale_plane_bytes,
+    )
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -374,4 +424,8 @@ def encoded_size(
         if not isinstance(numeric_spec, Iq4NlFormat):
             raise ValueError("iq4_nl_row_v1 requires an IQ4_NL format")
         return iq4_nl_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is FQ4_ROW_K256_V1:
+        if not isinstance(numeric_spec, Fq4Format):
+            raise ValueError("fq4_row_k256_v1 requires an fq4 format")
+        return fq4_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

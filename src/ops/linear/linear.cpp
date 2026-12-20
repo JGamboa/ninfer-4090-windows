@@ -1,5 +1,6 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_fq4.h"
 
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
@@ -115,8 +116,20 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::t5_project(x, w, outputs, /*accumulate=*/false, policy, workspace, stream);
         return;
     }
+    case QType::FQ4_G256_FP16:
+        // The INT8 per-token activation is the format's recipe: no A16 route exists.
+        if (!allows_a8(policy)) {
+            throw std::invalid_argument("linear: fq4_g256_fp16 requires a policy allowing A8");
+        }
+        if (workspace == nullptr) {
+            throw std::invalid_argument("linear: the fq4 route requires a workspace");
+        }
+        linear_fq4(x, fq4_weight(w), out, *workspace, stream);
+        return;
     case QType::FP32:
     case QType::INT32:
+    case QType::FP8_E4M3FN:
+    case QType::IQ4_NL_G32_FP16:
         break;
     }
     throw std::invalid_argument("linear: unsupported weight qtype");
@@ -166,8 +179,16 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::T5_G128_FP16:
         if (output_rows <= 0) { throw std::invalid_argument("linear workspace: t5 rows"); }
         return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
+    case QType::FQ4_G256_FP16:
+        if (!allows_a8(policy)) {
+            throw std::invalid_argument("linear workspace: fq4_g256_fp16 requires A8");
+        }
+        if (output_rows <= 0) { throw std::invalid_argument("linear workspace: fq4 rows"); }
+        return linear_fq4_workspace_capacity_bytes(input_rows, max_tokens);
     case QType::FP32:
     case QType::INT32:
+    case QType::FP8_E4M3FN:
+    case QType::IQ4_NL_G32_FP16:
         break;
     }
     throw std::invalid_argument("linear workspace: unsupported weight qtype");

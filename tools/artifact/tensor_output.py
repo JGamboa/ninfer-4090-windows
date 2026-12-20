@@ -9,6 +9,7 @@ from __future__ import annotations
 import torch
 
 from .codecs.direct import encode_direct
+from .codecs.fq4 import encode_fq4
 from .codecs.fp8_row import encode_fp8_row_scaled
 from .codecs.iq4_nl import encode_iq4_nl
 from .codecs.nvfp4 import encode_nvfp4
@@ -17,6 +18,7 @@ from .codecs.ternary import encode_ternary
 from .formats import (
     DirectFormat,
     Fp8RowFormat,
+    Fq4Format,
     Iq4NlFormat,
     Nvfp4Format,
     QuantFormat,
@@ -25,6 +27,7 @@ from .formats import (
 )
 from .layouts import (
     block_scale_geometry,
+    fq4_geometry,
     iq4_nl_geometry,
     row_scale_geometry,
     row_split_geometry,
@@ -76,6 +79,9 @@ class TensorOutput:
         elif isinstance(self.format, TernaryFormat):
             g = ternary_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
+        elif isinstance(self.format, Fq4Format):
+            g = fq4_geometry(self.format, obj.shape)
+            gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         else:
             gaps = ()
         for begin, end in gaps:
@@ -118,6 +124,18 @@ class TensorOutput:
             g = ternary_geometry(self.format, obj.shape)
             local = ternary_geometry(self.format, (rows, k))
             block = memoryview(encode_ternary(codes, scales, (rows, k), self.format))
+            self.write_bytes(
+                row_begin * g.code_row_bytes, block[: local.code_plane_bytes]
+            )
+            self.write_bytes(
+                g.scale_plane_offset + row_begin * g.scale_row_bytes,
+                block[local.scale_plane_offset :],
+            )
+        elif isinstance(self.format, Fq4Format):
+            # codes: packed bytes uint8 [rows, K/2]; scales: int32 group words [rows, K/256].
+            g = fq4_geometry(self.format, obj.shape)
+            local = fq4_geometry(self.format, (rows, k))
+            block = memoryview(encode_fq4(codes, scales, (rows, k), self.format))
             self.write_bytes(
                 row_begin * g.code_row_bytes, block[: local.code_plane_bytes]
             )

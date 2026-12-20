@@ -84,8 +84,29 @@ class Iq4NlFormat:
         return k // self.group_size * 18
 
 
+@dataclass(frozen=True, slots=True)
+class Fq4Format:
+    """Muse fractional Q4: unsigned 4-bit codes with an FP16 scale and FP16 offset per K group.
+
+    ``W[n,k] = (q[n,k] + offset[n,g]) * scale[n,g]`` with ``g = k // group_size``, ``q`` in
+    ``[0, 15]``. The code plane stores ``q[n,2j]`` in the low and ``q[n,2j+1]`` in the high
+    nibble of byte ``j`` of row ``n`` (the checkpoint's ``weight_packed``). The group word is the
+    uint32 ``fp16_bits(scale) | fp16_bits(offset) << 16``. The format requires INT8 per-token
+    dynamic activations, so every Use of a parameter in this format grants at least ``AllowA8``.
+    """
+
+    name: str
+    group_size: int
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | TernaryFormat | Iq4NlFormat
+    DirectFormat
+    | QuantFormat
+    | Nvfp4Format
+    | Fp8RowFormat
+    | TernaryFormat
+    | Iq4NlFormat
+    | Fq4Format
 )
 
 
@@ -103,6 +124,7 @@ NVFP4 = Nvfp4Format("nvfp4", 16)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16")
 T5_G128_FP16 = TernaryFormat("t5_g128_fp16", 128)
 IQ4_NL_G32_FP16 = Iq4NlFormat("iq4_nl_g32_fp16", 32)
+FQ4_G256_FP16 = Fq4Format("fq4_g256_fp16", 256)
 
 
 DIRECT_FORMATS = MappingProxyType(
@@ -117,6 +139,7 @@ TERNARY_FORMATS = MappingProxyType(
     {item.name: item for item in (T5_G128_FP16,)}
 )
 IQ4_NL_FORMATS = MappingProxyType({IQ4_NL_G32_FP16.name: IQ4_NL_G32_FP16})
+FQ4_FORMATS = MappingProxyType({FQ4_G256_FP16.name: FQ4_G256_FP16})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -125,6 +148,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **FP8_ROW_FORMATS,
         **TERNARY_FORMATS,
         **IQ4_NL_FORMATS,
+        **FQ4_FORMATS,
     }
 )
 
@@ -210,6 +234,7 @@ __all__ = [
     "FP8_E4M3FN_ROW_BF16",
     "T5_G128_FP16",
     "IQ4_NL_G32_FP16",
+    "FQ4_G256_FP16",
     "IQ4_NL_LEVELS",
     "DIRECT_FORMATS",
     "QUANT_FORMATS",
@@ -217,6 +242,7 @@ __all__ = [
     "FP8_ROW_FORMATS",
     "TERNARY_FORMATS",
     "IQ4_NL_FORMATS",
+    "FQ4_FORMATS",
     "NUMERIC_FORMATS",
     "DirectFormat",
     "QuantFormat",
@@ -224,6 +250,7 @@ __all__ = [
     "Fp8RowFormat",
     "TernaryFormat",
     "Iq4NlFormat",
+    "Fq4Format",
     "NumericFormat",
     "get_format",
     "decode_e2m1_word",

@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
-from . import qwen4
+from . import muse_glimmer, qwen4
 from .qwen3_5 import build_model
 from .recipe import Recipe
 from .sources.ninfer_artifact import NInferArtifactStore
@@ -159,12 +159,19 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
-        base = stack.enter_context(SafetensorsSource(args.model))
+        base = stack.enter_context(
+            muse_glimmer.MuseSource(args.model)
+            if muse_glimmer.is_muse(args.model)
+            else SafetensorsSource(args.model)
+        )
         sources = SourceInputs(base, paths, stack)
         companions = {
             key: sources[key] for key in ("dflash", "dflash2") if key in components
         }
-        build = qwen4.build_model if qwen4.is_qwen4(base) else build_model
+        if muse_glimmer.is_muse(args.model):
+            build = muse_glimmer.build_model
+        else:
+            build = qwen4.build_model if qwen4.is_qwen4(base) else build_model
         model = build(
             base,
             components=components,

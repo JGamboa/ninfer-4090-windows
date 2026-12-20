@@ -36,3 +36,10 @@ if(NOT WIN32)
     ninfer_artifact_materialization_test
     PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+# Muse artifact contract against a converted artifact and its source shards (arguments or the
+# NINFER_MUSE_ARTIFACT / NINFER_MUSE_SOURCE environment variables); skips otherwise.
+ninfer_add_test(ninfer_muse_artifact_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_muse_artifact.cpp"
+  LIBRARIES ninfer_muse_binding)
+set_tests_properties(ninfer_muse_artifact_test PROPERTIES SKIP_RETURN_CODE 77)

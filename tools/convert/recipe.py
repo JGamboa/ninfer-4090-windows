@@ -12,6 +12,7 @@ from tools.artifact.layouts import encoded_size
 from tools.artifact.formats import (
     DirectFormat,
     Fp8RowFormat,
+    Fq4Format,
     Iq4NlFormat,
     Nvfp4Format,
     TernaryFormat,
@@ -74,6 +75,8 @@ def default_layout(format: str) -> str:
         return "ternary_row_k128_v1"
     if isinstance(kind, Iq4NlFormat):
         return "iq4_nl_row_v1"
+    if isinstance(kind, Fq4Format):
+        return "fq4_row_k256_v1"
     return "row_split_k128_v1"
 
 
@@ -469,6 +472,13 @@ class Recipe:
                 and key not in auxiliary_values
             ):
                 raise ValueError(f"{name}: provide its independent activation divisor")
+            if policy == "A16Only" and any(
+                s.format == "fq4_g256_fp16" for s in self.selections[target]
+            ):
+                raise ValueError(
+                    f"{name}@{input_name}: fq4_g256_fp16 requires INT8 activations; "
+                    "grant AllowA8"
+                )
             use = {"parameter": name, "input": input_name, "activation_policy": policy}
             referenced = {}
             for (parameter, source_input, role), value in auxiliary_values.items():

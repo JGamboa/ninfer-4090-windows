@@ -74,8 +74,11 @@ std::int64_t layer_stride_bytes(const std::vector<Tensor>& tensors, const char* 
 
 LinearAttentionStatePoolLayout
 plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec) {
+    validate_positive(spec.slot_count, "LinearAttentionStatePool slot_count must be positive");
     if (spec.layers == 0) {
-        throw std::invalid_argument("LinearAttentionStatePool layers must be nonzero");
+        // A model without Linear Attention layers (Muse Glimmer) keeps the slot geometry so the
+        // common StateImage slot space stays defined, and owns no conv/recurrent planes.
+        return LinearAttentionStatePoolLayout{.spec = spec};
     }
     if (spec.layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::overflow_error("LinearAttentionStatePool layer count exceeds int32");
@@ -114,12 +117,13 @@ plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionSt
 LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
                                                    const LinearAttentionStatePoolLayout& layout)
     : spec_(layout.spec) {
-    if (layout.conv.empty() || layout.recurrent.size() != layout.conv.size() ||
+    if (spec_.slot_count <= 0 || layout.recurrent.size() != layout.conv.size() ||
         layout.conv.size() != spec_.layers) {
         throw std::invalid_argument(
             "LinearAttentionStatePool layout layer counts are inconsistent");
     }
 
+    if (spec_.layers == 0) { return; } // no planes to bind (see plan_linear_attention_state_pool)
     const Tensor conv_shape(nullptr, spec_.conv_dtype,
                             {spec_.conv_channels, spec_.conv_width, spec_.slot_count});
     const Tensor recurrent_shape(
@@ -143,7 +147,7 @@ LinearAttentionStatePool::LinearAttentionStatePool(DeviceSpan backing,
     }
 
     // Validate the transfer geometry once while binding the immutable inventory.
-    (void)all_layers_view();
+    if (!conv_.empty()) { (void)all_layers_view(); }
 }
 
 std::uint32_t LinearAttentionStatePool::layer_count() const noexcept {
@@ -160,6 +164,12 @@ LinearAttentionStateLayerView LinearAttentionStatePool::layer_view(std::uint32_t
 }
 
 LinearAttentionStateSlotView LinearAttentionStatePool::slot_view(std::int32_t slot) const {
+    if (conv_.empty()) {
+        if (slot < 0 || slot >= slot_count()) {
+            throw std::out_of_range("LinearAttentionStatePool slot_view slot out of range");
+        }
+        return {};
+    }
     validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool slot_view");
     const auto all   = all_layers_view();
     Tensor conv      = conv_slot(0, slot);
@@ -209,8 +219,9 @@ Tensor LinearAttentionStatePool::recurrent_slot(std::uint32_t layer, std::int32_
 }
 
 void LinearAttentionStatePool::copy_slot(std::int32_t src, std::int32_t dst, cudaStream_t stream) {
-    validate_layer_slot(*this, 0, src, "LinearAttentionStatePool copy_slot source");
-    validate_layer_slot(*this, 0, dst, "LinearAttentionStatePool copy_slot destination");
+    if (src < 0 || src >= slot_count() || dst < 0 || dst >= slot_count()) {
+        throw std::out_of_range("LinearAttentionStatePool copy_slot slot out of range");
+    }
     if (src == dst) { return; }
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
         const Tensor source      = conv_slot(layer, src);
@@ -227,7 +238,9 @@ void LinearAttentionStatePool::copy_slot(std::int32_t src, std::int32_t dst, cud
 }
 
 void LinearAttentionStatePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
-    validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool zero_slot");
+    if (slot < 0 || slot >= slot_count()) {
+        throw std::out_of_range("LinearAttentionStatePool zero_slot slot out of range");
+    }
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
         const Tensor state = conv_slot(layer, slot);
         CUDA_CHECK(cudaMemsetAsync(state.data, 0, state.bytes(), stream));

@@ -1,0 +1,409 @@
+// Qualification of the fractional-Q4 x INT8 linear (ninfer/ops/linear_fq4.h).
+//
+// Oracles (all test-owned, independent of the production codec):
+//  * quantize_activation_int8: exact integer/bit comparison against the formula in the contract.
+//  * linear_fq4(Int8Activation): FP64 dot of the independently decoded weight with the dequantized
+//    activation that the quantizer produced; criterion kGemmCriterion (BF16 output rounding plus
+//    FP32 group accumulation).
+//  * linear_fq4(BF16 x): FP64 dot of the decoded weight with the BF16 input; criterion
+//    kEndToEndCriterion covers the INT8 activation quantization of the recipe.
+
+#include "ninfer/ops/linear_fq4.h"
+#include "ops/op_tester.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <vector>
+
+using namespace ninfer;
+using namespace ninfer::test;
+
+namespace {
+
+// A BF16 output has 8 significant bits: round-to-nearest-even error is at most 2^-8 of the value
+// (rms about 1.6e-3 for random mantissas). FP32 group accumulation adds a few 1e-5 of the output
+// scale. Pointwise cap plus a normwise bound.
+constexpr double kGemmRelativeBf16        = 0.00394; // 2^-8 * 1.01
+constexpr double kGemmAbsFractionOfMaxRef = 2.0e-4;
+constexpr double kGemmRelativeL2          = 2.5e-3;
+
+// End to end: the INT8 activation quantization error of element k is uniform in +-scale/2, so
+// the error of out[n,t] has standard deviation sd = scale_t * sqrt(sum_k W[n,k]^2 / 12), plus the
+// BF16 output rounding (relative rms 1.6e-3). Pointwise: |err| <= 6 sd + 2^-8 |ref|; aggregate:
+// the rms error may not exceed 1.3x the rms of the expected total standard deviation.
+constexpr double kE2eSigmaCap         = 6.0;
+constexpr double kE2eAggregateFactor  = 1.3;
+constexpr double kBf16RoundingRelRms  = 1.6e-3;
+
+// ---- test-owned binary16 helpers ------------------------------------------------------------
+std::uint16_t f32_to_f16_bits(float f) {
+    std::uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const std::uint32_t sign = (u >> 16) & 0x8000u;
+    const int exp            = static_cast<int>((u >> 23) & 0xff) - 127;
+    std::uint32_t mant       = u & 0x7fffffu;
+    if (exp > 15) { return static_cast<std::uint16_t>(sign | 0x7c00u); }
+    if (exp >= -14) {
+        std::uint32_t half = (static_cast<std::uint32_t>(exp + 15) << 10) | (mant >> 13);
+        const std::uint32_t rem = mant & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) { ++half; }
+        return static_cast<std::uint16_t>(sign | half);
+    }
+    if (exp < -25) { return static_cast<std::uint16_t>(sign); }
+    mant |= 0x800000u;
+    const int shift         = -exp - 14 + 13; // total right shift
+    std::uint32_t half      = mant >> shift;
+    const std::uint32_t rem = mant & ((1u << shift) - 1u);
+    const std::uint32_t mid = 1u << (shift - 1);
+    if (rem > mid || (rem == mid && (half & 1u))) { ++half; }
+    return static_cast<std::uint16_t>(sign | half);
+}
+
+double f16_bits_to_double(std::uint16_t h) {
+    const int sign = (h >> 15) & 1;
+    const int exp  = (h >> 10) & 0x1f;
+    const int mant = h & 0x3ff;
+    double v;
+    if (exp == 0) {
+        v = std::ldexp(static_cast<double>(mant), -24);
+    } else if (exp == 31) {
+        v = mant ? std::nan("") : INFINITY;
+    } else {
+        v = std::ldexp(static_cast<double>(mant | 0x400), exp - 25);
+    }
+    return sign ? -v : v;
+}
+
+// ---- weight fixture ---------------------------------------------------------------------------
+struct HostWeight {
+    std::int32_t n = 0;
+    std::int32_t k = 0;
+    std::vector<std::uint8_t> codes;       // [N, K/2]
+    std::vector<std::uint32_t> scale_off;  // [N, K/256]
+};
+
+HostWeight make_weight(std::int32_t n, std::int32_t k, std::uint32_t seed) {
+    HostWeight w;
+    w.n = n;
+    w.k = k;
+    const std::size_t row_bytes = static_cast<std::size_t>(k) / 2;
+    const std::int32_t groups   = k / 256;
+    w.codes.resize(static_cast<std::size_t>(n) * row_bytes);
+    w.scale_off.resize(static_cast<std::size_t>(n) * groups);
+    std::mt19937_64 rng(seed);
+    for (std::size_t i = 0; i + 8 <= w.codes.size(); i += 8) {
+        const std::uint64_t v = rng();
+        std::memcpy(&w.codes[i], &v, 8);
+    }
+    for (std::size_t i = w.codes.size() & ~std::size_t(7); i < w.codes.size(); ++i) {
+        w.codes[i] = static_cast<std::uint8_t>(rng());
+    }
+    // Extreme code rows exercise q = 0 and q = 15 everywhere.
+    if (n > 2) {
+        std::fill_n(w.codes.begin() + row_bytes, row_bytes, std::uint8_t{0xff});
+        std::fill_n(w.codes.begin() + 2 * row_bytes, row_bytes, std::uint8_t{0x00});
+    }
+    std::uniform_real_distribution<float> u01(0.0F, 1.0F);
+    for (std::size_t i = 0; i < w.scale_off.size(); ++i) {
+        float scale  = std::exp(std::log(1.0e-3F) + u01(rng) * (std::log(5.0e-2F) - std::log(1.0e-3F)));
+        float offset = -9.0F + 3.0F * u01(rng); // fractional zero point near the group minimum
+        const float pick = u01(rng);
+        if (pick < 0.06F) { offset = -0.5F + 12.5F * u01(rng); }       // positive offsets too
+        if (pick > 0.995F) { scale = 5.9604644775390625e-08F; }          // 2^-24, the floor
+        w.scale_off[i] = static_cast<std::uint32_t>(f32_to_f16_bits(scale)) |
+                         (static_cast<std::uint32_t>(f32_to_f16_bits(offset)) << 16);
+    }
+    return w;
+}
+
+// Independent decode of one logical row to FP64 (unpacks nibbles itself).
+void decode_row(const HostWeight& w, std::int32_t row, double* dst) {
+    const std::int32_t groups = w.k / 256;
+    const std::uint8_t* codes = &w.codes[static_cast<std::size_t>(row) * (w.k / 2)];
+    for (std::int32_t g = 0; g < groups; ++g) {
+        const std::uint32_t so = w.scale_off[static_cast<std::size_t>(row) * groups + g];
+        const double scale     = f16_bits_to_double(static_cast<std::uint16_t>(so & 0xffffu));
+        const double offset    = f16_bits_to_double(static_cast<std::uint16_t>(so >> 16));
+        for (int i = 0; i < 256; i += 2) {
+            const std::uint8_t b = codes[g * 128 + i / 2];
+            dst[g * 256 + i]     = (static_cast<double>(b & 0x0f) + offset) * scale;
+            dst[g * 256 + i + 1] = (static_cast<double>(b >> 4) + offset) * scale;
+        }
+    }
+}
+
+std::vector<std::int32_t> select_rows(std::int32_t n, std::uint32_t seed) {
+    std::vector<std::int32_t> rows;
+    if (n <= 512) {
+        for (std::int32_t r = 0; r < n; ++r) rows.push_back(r);
+        return rows;
+    }
+    for (std::int32_t r = 0; r < 16; ++r) rows.push_back(r);
+    for (std::int32_t r = n - 16; r < n; ++r) rows.push_back(r);
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<std::int32_t> pick(0, n - 1);
+    for (int i = 0; i < 64; ++i) rows.push_back(pick(rng));
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    return rows;
+}
+
+// ---- activation fixture -----------------------------------------------------------------------
+std::vector<float> make_activation(std::int32_t k, std::int32_t t, std::uint32_t seed) {
+    std::vector<float> x(static_cast<std::size_t>(k) * t);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    for (std::int32_t tok = 0; tok < t; ++tok) {
+        const float magnitude = 0.05F * std::exp(4.0F * static_cast<float>(tok % 7) / 6.0F);
+        for (std::int32_t i = 0; i < k; ++i) {
+            float v = magnitude * normal(rng);
+            if ((i * 2654435761u + tok * 40503u) % 997u == 0) { v *= 25.0F; } // outlier channels
+            x[static_cast<std::size_t>(tok) * k + i] = v;
+        }
+    }
+    if (t > 1) { // an all-zero token (scale floor path) and a one-hot token
+        std::fill_n(x.begin() + static_cast<std::size_t>(k), k, 0.0F);
+        if (t > 2) {
+            std::fill_n(x.begin() + static_cast<std::size_t>(k) * 2, k, 0.0F);
+            x[static_cast<std::size_t>(k) * 2 + 5] = -3.0F;
+        }
+    }
+    round_to_bf16(x);
+    return x;
+}
+
+int stored_position(int e) { return (e & 1) * 4 + (e >> 1); }
+
+struct QuantOracle {
+    std::vector<std::int8_t> q;           // logical order [t][k]
+    std::vector<std::uint16_t> scale;     // fp16 bits
+    std::vector<std::int32_t> group_sum;  // [t][g]
+};
+
+QuantOracle quantize_oracle(const std::vector<float>& x, std::int32_t k, std::int32_t t) {
+    QuantOracle o;
+    o.q.resize(x.size());
+    o.scale.resize(t);
+    o.group_sum.resize(static_cast<std::size_t>(k / 256) * t);
+    for (std::int32_t tok = 0; tok < t; ++tok) {
+        const float* xt = &x[static_cast<std::size_t>(tok) * k];
+        float amax      = 0.0F;
+        for (std::int32_t i = 0; i < k; ++i) amax = std::max(amax, std::fabs(xt[i]));
+        const float s   = std::max(amax / 127.0F, 5.9604644775390625e-08F);
+        const std::uint16_t bits = f32_to_f16_bits(s);
+        o.scale[tok]    = bits;
+        const float sf  = static_cast<float>(f16_bits_to_double(bits));
+        for (std::int32_t g = 0; g < k / 256; ++g) {
+            std::int32_t sum = 0;
+            for (int i = 0; i < 256; ++i) {
+                const float r = std::nearbyint(xt[g * 256 + i] / sf);
+                const int v   = static_cast<int>(std::min(127.0F, std::max(-127.0F, r)));
+                o.q[static_cast<std::size_t>(tok) * k + g * 256 + i] = static_cast<std::int8_t>(v);
+                sum += v;
+            }
+            o.group_sum[static_cast<std::size_t>(tok) * (k / 256) + g] = sum;
+        }
+    }
+    return o;
+}
+
+struct DeviceWeight {
+    DeviceBuffer codes;
+    DeviceBuffer scale_off;
+    ops::Fq4Weight view;
+};
+
+DeviceWeight upload(const HostWeight& w) {
+    DeviceWeight d{to_device(w.codes), to_device(w.scale_off), {}};
+    d.view = {d.codes.p, d.scale_off.p, w.n, w.k};
+    return d;
+}
+
+bool is_finite_bf16(std::uint16_t b) { return (b & 0x7f80u) != 0x7f80u; }
+
+// ---- cases ------------------------------------------------------------------------------------
+int run_quantizer_case(std::int32_t k, std::int32_t t, std::uint32_t seed) {
+    const auto x = make_activation(k, t, seed);
+    const auto o = quantize_oracle(x, k, t);
+    DeviceBuffer dx = to_device_bf16(x);
+    DeviceBuffer arena_buf(ops::int8_activation_bytes(k, t));
+    DeviceArena arena(DeviceSpan{arena_buf.p, arena_buf.bytes});
+    const auto act = ops::int8_activation_alloc(arena, k, t);
+    Tensor xt(dx.p, DType::BF16, {k, t});
+    ops::quantize_activation_int8(xt, act, nullptr);
+    cuda_synchronize();
+
+    const auto q  = from_device<std::int8_t>(act.q.data, static_cast<std::size_t>(k) * t);
+    const auto sc = from_device<std::uint16_t>(act.scale.data, t);
+    const auto gs = from_device<std::int32_t>(act.group_sum.data, static_cast<std::size_t>(k / 256) * t);
+    std::int64_t bad = 0;
+    for (std::int32_t tok = 0; tok < t; ++tok) {
+        if (sc[tok] != o.scale[tok]) ++bad;
+        for (std::int32_t i = 0; i < k; ++i) {
+            const int unit_base = i & ~7;
+            const int e         = i & 7;
+            const std::int8_t got =
+                q[static_cast<std::size_t>(tok) * k + unit_base + stored_position(e)];
+            if (got != o.q[static_cast<std::size_t>(tok) * k + i]) ++bad;
+        }
+        for (std::int32_t g = 0; g < k / 256; ++g) {
+            if (gs[static_cast<std::size_t>(tok) * (k / 256) + g] !=
+                o.group_sum[static_cast<std::size_t>(tok) * (k / 256) + g]) {
+                ++bad;
+            }
+        }
+    }
+    std::cout << (bad ? "FAIL" : "ok  ") << " quantize K=" << k << " T=" << t << " mismatches=" << bad
+              << "\n";
+    return bad ? 1 : 0;
+}
+
+struct Case {
+    std::int32_t n, k;
+    std::uint32_t seed;
+};
+
+int run_gemm_case(const Case& c, const std::vector<std::int32_t>& token_list) {
+    int failures = 0;
+    const HostWeight hw = make_weight(c.n, c.k, c.seed);
+    const DeviceWeight dw = upload(hw);
+    const auto rows = select_rows(c.n, c.seed + 1);
+    std::vector<double> wdec(rows.size() * static_cast<std::size_t>(c.k));
+    std::vector<double> wsq(rows.size(), 0.0);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        decode_row(hw, rows[r], &wdec[r * c.k]);
+        for (std::int32_t i = 0; i < c.k; ++i) wsq[r] += wdec[r * c.k + i] * wdec[r * c.k + i];
+    }
+
+    for (const std::int32_t t : token_list) {
+        const auto x = make_activation(c.k, t, c.seed * 7u + static_cast<std::uint32_t>(t));
+        DeviceBuffer dx = to_device_bf16(x);
+        Tensor xt(dx.p, DType::BF16, {c.k, t});
+
+        const std::size_t out_count = static_cast<std::size_t>(c.n) * t;
+        constexpr std::size_t kGuard = 256;
+        std::vector<std::uint16_t> sentinel(out_count + kGuard, 0xffffu);
+        DeviceBuffer dout_a = to_device(sentinel);
+        DeviceBuffer dout_b = to_device(sentinel);
+        Tensor out_a(dout_a.p, DType::BF16, {c.n, t});
+        Tensor out_b(dout_b.p, DType::BF16, {c.n, t});
+
+        DeviceBuffer ws(ops::linear_fq4_workspace_capacity_bytes(c.k, t));
+        DeviceArena arena(DeviceSpan{ws.p, ws.bytes});
+        // Two-step route.
+        DeviceBuffer act_buf(ops::int8_activation_bytes(c.k, t));
+        DeviceArena act_arena(DeviceSpan{act_buf.p, act_buf.bytes});
+        const auto act = ops::int8_activation_alloc(act_arena, c.k, t);
+        ops::quantize_activation_int8(xt, act, nullptr);
+        ops::linear_fq4(act, dw.view, out_a, nullptr);
+        // Convenience route.
+        ops::linear_fq4(xt, dw.view, out_b, arena, nullptr);
+        cuda_synchronize();
+
+        const auto qs = from_device<std::int8_t>(act.q.data, static_cast<std::size_t>(c.k) * t);
+        const auto sc = from_device<std::uint16_t>(act.scale.data, t);
+        const auto got_a = from_device<std::uint16_t>(dout_a, out_count + kGuard);
+        const auto got_b = from_device<std::uint16_t>(dout_b, out_count + kGuard);
+
+        // Guard + finiteness over the entire output (including unsampled rows).
+        std::int64_t unwritten = 0, guard_bad = 0, route_diff = 0;
+        for (std::size_t i = 0; i < out_count; ++i) {
+            if (!is_finite_bf16(got_a[i])) ++unwritten;
+            if (got_a[i] != got_b[i]) ++route_diff;
+        }
+        for (std::size_t i = out_count; i < out_count + kGuard; ++i) {
+            if (got_a[i] != 0xffffu || got_b[i] != 0xffffu) ++guard_bad;
+        }
+
+        std::vector<double> ref_gemm(rows.size() * t), ref_ideal(rows.size() * t),
+            act_gemm(rows.size() * t), act_ideal(rows.size() * t), sd(rows.size() * t);
+        std::vector<double> xdq(static_cast<std::size_t>(c.k));
+        std::vector<double> xin(static_cast<std::size_t>(c.k));
+        for (std::int32_t tok = 0; tok < t; ++tok) {
+            const double sa = f16_bits_to_double(sc[tok]);
+            for (std::int32_t i = 0; i < c.k; ++i) {
+                const int unit_base = i & ~7;
+                const int e         = i & 7;
+                const double q =
+                    qs[static_cast<std::size_t>(tok) * c.k + unit_base + stored_position(e)];
+                xdq[i] = q * sa;
+                xin[i] = x[static_cast<std::size_t>(tok) * c.k + i];
+            }
+            for (std::size_t r = 0; r < rows.size(); ++r) {
+                const double* wr = &wdec[r * c.k];
+                double d1 = 0.0, d2 = 0.0;
+                for (std::int32_t i = 0; i < c.k; ++i) {
+                    d1 += wr[i] * xdq[i];
+                    d2 += wr[i] * xin[i];
+                }
+                ref_gemm[r * t + tok]  = d1;
+                ref_ideal[r * t + tok] = d2;
+                sd[r * t + tok]        = sa * std::sqrt(wsq[r] / 12.0);
+                act_gemm[r * t + tok]  = bf16_to_f32(got_a[static_cast<std::size_t>(tok) * c.n + rows[r]]);
+                act_ideal[r * t + tok] = bf16_to_f32(got_b[static_cast<std::size_t>(tok) * c.n + rows[r]]);
+            }
+        }
+
+        const auto s_gemm = compute_reduction_stats(act_gemm.data(), ref_gemm.data(), ref_gemm.size());
+        const auto s_e2e  = compute_reduction_stats(act_ideal.data(), ref_ideal.data(), ref_ideal.size());
+        const auto pw = compute_pointwise_stats(
+            act_gemm.data(), ref_gemm.data(), static_cast<std::int64_t>(ref_gemm.size()),
+            PointwiseCriterion{kGemmAbsFractionOfMaxRef * s_gemm.maximum_absolute_reference,
+                               kGemmRelativeBf16});
+        const bool gemm_ok = pointwise_passes(pw, static_cast<std::int64_t>(ref_gemm.size())) &&
+                             s_gemm.relative_l2 <= kGemmRelativeL2;
+        double sum_err2 = 0.0, sum_exp2 = 0.0, worst_sigma = 0.0;
+        bool e2e_ok = s_e2e.first_non_finite < 0;
+        for (std::size_t i = 0; i < ref_ideal.size(); ++i) {
+            const double err = act_ideal[i] - ref_ideal[i];
+            const double bf  = kBf16RoundingRelRms * std::abs(ref_ideal[i]);
+            sum_err2 += err * err;
+            sum_exp2 += sd[i] * sd[i] + bf * bf;
+            const double limit = kE2eSigmaCap * sd[i] + 0.00394 * std::abs(ref_ideal[i]) + 1e-30;
+            worst_sigma = std::max(worst_sigma, std::abs(err) / limit);
+            if (std::abs(err) > limit) e2e_ok = false;
+        }
+        const double agg = std::sqrt(sum_err2 / std::max(sum_exp2, 1e-300));
+        if (agg > kE2eAggregateFactor) e2e_ok = false;
+        const bool ok = gemm_ok && e2e_ok && unwritten == 0 && guard_bad == 0 && route_diff == 0;
+        failures += ok ? 0 : 1;
+        std::cout << (ok ? "ok  " : "FAIL") << " fq4 N=" << c.n << " K=" << c.k << " T=" << t
+                  << " gemm_l2=" << s_gemm.relative_l2 << " gemm_ratio=" << pw.maximum_criterion_ratio
+                  << " e2e_l2=" << s_e2e.relative_l2 << " e2e_rms/expected=" << agg
+                  << " e2e_worst_over_cap=" << worst_sigma
+                  << " unwritten=" << unwritten << " guard=" << guard_bad << " route_diff=" << route_diff
+                  << "\n";
+    }
+    return failures;
+}
+
+} // namespace
+
+int main() {
+    if (cuda_unavailable()) {
+        std::cout << "SKIP: no usable CUDA device\n";
+        return 77;
+    }
+    int failures = 0;
+    for (const std::int32_t t : {1, 5, 200}) { failures += run_quantizer_case(6656, t, 11u + t); }
+    failures += run_quantizer_case(19968, 9, 21u);
+    failures += run_quantizer_case(256, 3, 31u);
+
+    const std::vector<std::int32_t> core{1, 2, 3, 4, 8, 17, 64, 200};
+    std::vector<std::int32_t> with_boundaries = core;
+    for (const std::int32_t t : {9, 16, 32, 33, 65}) with_boundaries.push_back(t);
+    std::sort(with_boundaries.begin(), with_boundaries.end());
+
+    failures += run_gemm_case({4096, 6656, 101u}, with_boundaries); // q_proj / attention gate
+    failures += run_gemm_case({256, 6656, 103u}, with_boundaries);  // k_proj / v_proj
+    failures += run_gemm_case({6656, 4096, 107u}, core);            // o_proj
+    failures += run_gemm_case({19968, 6656, 109u}, with_boundaries); // mlp gate / up
+    failures += run_gemm_case({6656, 19968, 113u}, core);           // mlp down
+    failures += run_gemm_case({202048, 6656, 127u}, core);          // lm_head
+    std::cout << (failures ? "FAIL" : "OK") << " linear_fq4\n";
+    return failures ? 1 : 0;
+}

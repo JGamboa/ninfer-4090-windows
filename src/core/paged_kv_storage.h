@@ -87,6 +87,18 @@ struct PagedKVStorageLayout {
                     {DType::U8, 128, DType::U8, 16}};
         }
         break;
+    case KvCacheStorage::MuseBFloat16:
+        if (head_dim == 128) {
+            return {storage,
+                    head_dim,
+                    {DType::BF16, head_dim, DType::U8, 0},
+                    {DType::BF16, head_dim, DType::U8, 0}};
+        }
+        break;
+    case KvCacheStorage::Int4Group32:
+        // 64 code bytes (two 4-bit codes each) and 4 (scale, offset) FP16 pairs per K or V vector.
+        if (head_dim == 128) { return symmetric({DType::U8, 64, DType::FP16, 8}); }
+        break;
     // Fork-local (rtx4090-port) int8-family modes: group-64 FP16 scales on both planes, keys
     // rotated and packed to 4 bits (U8 pairs) or to 2-bit E8-root codes (U8 quads), values
     // rotated and packed to 4 bits. See docs/udp-fork-comparison.md.
