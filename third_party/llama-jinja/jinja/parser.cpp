@@ -409,6 +409,29 @@ private:
         return left;
     }
 
+    // True when the next token starts the unparenthesized argument of a test. Operators and the
+    // keywords that continue an expression (`and`, `or`, `if`, `else`, ...) never do.
+    bool is_test_argument_start() const {
+        switch (peek().t) {
+        case token::numeric_literal:
+        case token::string_literal:
+        case token::open_square_bracket:
+        case token::open_curly_bracket:
+            return true;
+        case token::identifier: {
+            static const char* const keywords[] = {"and", "or",  "if",    "else",     "elif",
+                                                   "in",  "not", "is",    "for",      "endif",
+                                                   "endfor", "endfilter", "endmacro", "endcall"};
+            for (const char* keyword : keywords) {
+                if (peek().value == keyword) return false;
+            }
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
     statement_ptr parse_test_expression() {
         auto operand = parse_filter_expression();
         while (is_identifier("is")) {
@@ -421,7 +444,17 @@ private:
             }
             auto test_id = parse_primary_expression();
             // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (is_test_argument_start()) {
+                // `x is sameas false`: a test may take one argument without parentheses. As in
+                // Jinja2 the argument is a primary expression with postfix operators.
+                auto argument = parse_call_member_expression();
+                statements arguments;
+                arguments.push_back(std::move(argument));
+                test_id = mk_stmt<call_expression>(start_pos, std::move(test_id),
+                                                   std::move(arguments));
+            }
             operand =
                 mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }

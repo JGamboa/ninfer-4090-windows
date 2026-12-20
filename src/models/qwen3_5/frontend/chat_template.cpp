@@ -47,7 +47,28 @@ void merge_option(Json& context, std::string_view key, const Json& value) {
     context[name] = value;
 }
 
-Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens) {
+// Muse's template reads one effort string (low, medium, high or xhigh) and has no thinking
+// switch: every request is a thinking request whose depth is a numeric "Reasoning strength"
+// line. Engine-level controls map onto it as documented in muse-glimmer-model.md (Frontend):
+// minimal -> low, max -> xhigh, and an explicit disable (none or enable_thinking=false) -> low,
+// the shallowest strength the model was trained with. The template defines neither
+// enable_thinking nor preserve_thinking.
+void apply_muse_thinking_policy(Json& context) {
+    const bool disabled = context.contains("enable_thinking") && context["enable_thinking"] == false;
+    if (disabled) {
+        context["reasoning_effort"] = "low";
+    } else if (context.contains("reasoning_effort")) {
+        auto& effort = context["reasoning_effort"];
+        if (effort == "minimal") effort = "low";
+        if (effort == "max") effort = "xhigh";
+    }
+    context.erase("enable_thinking");
+    context.erase("preserve_thinking");
+    context.erase("add_vision_id");
+}
+
+Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens,
+                         ChatTemplateFamily family) {
     Json context = options.chat_template_kwargs_json.empty()
                        ? Json::object()
                        : Json::parse(options.chat_template_kwargs_json);
@@ -99,8 +120,15 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
             context.erase("reasoning_effort");
         }
     }
+    if (family == ChatTemplateFamily::Muse) apply_muse_thinking_policy(context);
     context.update(special_tokens);
     return context;
+}
+
+PromptLayout inspect_layout(ChatTemplateFamily family, const text::TemplateOutput& output,
+                            std::span<const Modality> media) {
+    return family == ChatTemplateFamily::Muse ? inspect_muse_prompt_layout(output, media)
+                                              : inspect_prompt_layout(output, media);
 }
 
 std::optional<std::size_t> containing_message(const PromptLayout& layout, text::ByteSpan region) {
@@ -127,9 +155,9 @@ bool same_prefix(const text::TemplateOutput& lhs, const text::TemplateOutput& rh
     }
 }
 
-bool real_user(const ChatMessage& message) {
+bool real_user(const ChatMessage& message, ChatTemplateFamily family) {
     if (message.role != ChatRole::User) return false;
-    if (message.has_media()) return true;
+    if (message.has_media() || family == ChatTemplateFamily::Muse) return true;
     std::string content;
     for (const auto& part : message.parts) content += part.text;
     const auto chars  = text::unicode_internal::utf8_codepoints(content, "message content");
@@ -150,9 +178,9 @@ bool ChatMessage::has_media() const noexcept {
 }
 
 CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std::string source_name,
-                                                   Json special_tokens) {
+                                                   Json special_tokens, ChatTemplateFamily family) {
     return CompiledChatTemplate(text::JinjaTemplate(std::string(source), std::move(source_name)),
-                                std::move(special_tokens));
+                                std::move(special_tokens), family);
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
@@ -162,7 +190,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     check_preparation_control(control, "chat template");
     const bool continuation =
         options.continuation == PromptContinuationMode::ContinueFinalAssistant;
-    Json context = template_parameters(options, special_tokens_);
+    Json context = template_parameters(options, special_tokens_, family_);
     if (continuation) {
         const auto& final = messages.back();
         if (final.role != ChatRole::Assistant || final.has_media() ||
@@ -255,7 +283,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .regions           = regions,
         .control_variables = control_variables};
     auto output = compiled_.render(context, execution);
-    auto layout = inspect_prompt_layout(output, media);
+    auto layout = inspect_layout(family_, output, media);
     if (continuation) {
         const auto content = unique_output_region(output, sources.back().tag);
         if (!content || layout.messages.empty())
@@ -276,7 +304,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (!output.literal_spans.empty())
             output.literal_spans.back().end =
                 std::min(output.literal_spans.back().end, output.text.size());
-        layout = inspect_prompt_layout(output, media);
+        layout = inspect_layout(family_, output, media);
     }
     RenderedChat result;
     result.starts_in_reasoning          = layout.starts_in_reasoning;
@@ -342,7 +370,10 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         const auto& block = layout.messages[*message_blocks[i]];
         if (block.closed && block_users[*message_blocks[i]] == 1)
             result.message_boundaries[i + 1] = block.end;
-        if (messages[i].role == ChatRole::Tool && content_regions[i]) {
+        // Qwen folds tool results into one user block, so each result closes at its own tag. Muse
+        // gives every tool message its own block, whose end the block logic above already found.
+        if (family_ == ChatTemplateFamily::Qwen && messages[i].role == ChatRole::Tool &&
+            content_regions[i]) {
             constexpr std::string_view close = "\n</tool_response>";
             const auto pos                   = output.text.find(close, content_regions[i]->end);
             if (pos != std::string::npos && pos + close.size() <= block.content_end) {
@@ -367,7 +398,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     if (!continuation) {
         std::optional<std::size_t> query_message;
         for (std::size_t i = messages.size(); i > 0; --i) {
-            if (real_user(messages[i - 1])) {
+            if (real_user(messages[i - 1], family_)) {
                 query_message = i - 1;
                 break;
             }
@@ -388,7 +419,10 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     // next-turn probe distinguishes retained history from a rewritten open turn, including
     // templates whose defaults or aliases differ from the typed request hint. This only chooses
     // the checkpoint to retain: subsequent requests still require exact token/state identity.
-    bool retain_open_turn = context.value("preserve_thinking", false);
+    // Muse serializes every assistant message with its reasoning verbatim, in any position, so
+    // an open turn is retained unless the probe below proves otherwise.
+    bool retain_open_turn =
+        family_ == ChatTemplateFamily::Muse || context.value("preserve_thinking", false);
     if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
         Json probe = context;
         probe["messages"].push_back({{"role", "user"}, {"content", ""}});
@@ -451,9 +485,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                                 unique_output_region(output, origin.part_tags[part]))
                             result.cache_boundaries[i] = region->end;
                     } else if (origin.part_media[part]) {
+                        // Qwen wraps the placeholder in <|vision_end|>; Muse does not wrap it.
                         result.cache_boundaries[i] =
                             layout.media_placeholders[*origin.part_media[part]].bytes.end +
-                            std::string_view("<|vision_end|>").size();
+                            (family_ == ChatTemplateFamily::Qwen
+                                 ? std::string_view("<|vision_end|>").size()
+                                 : 0U);
                     }
                 }
             }

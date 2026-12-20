@@ -78,6 +78,31 @@ std::string codepoint_to_utf8(std::int32_t codepoint) {
     return {reinterpret_cast<const char*>(buffer), static_cast<std::size_t>(length)};
 }
 
+GeneralCategory general_category(std::int32_t codepoint) noexcept {
+    switch (utf8proc_category(codepoint)) {
+    case UTF8PROC_CATEGORY_LU:
+        return GeneralCategory::Lu;
+    case UTF8PROC_CATEGORY_LL:
+        return GeneralCategory::Ll;
+    case UTF8PROC_CATEGORY_LT:
+        return GeneralCategory::Lt;
+    case UTF8PROC_CATEGORY_LM:
+        return GeneralCategory::Lm;
+    case UTF8PROC_CATEGORY_LO:
+        return GeneralCategory::Lo;
+    case UTF8PROC_CATEGORY_MN:
+    case UTF8PROC_CATEGORY_MC:
+    case UTF8PROC_CATEGORY_ME:
+        return GeneralCategory::M;
+    case UTF8PROC_CATEGORY_ND:
+    case UTF8PROC_CATEGORY_NL:
+    case UTF8PROC_CATEGORY_NO:
+        return GeneralCategory::N;
+    default:
+        return GeneralCategory::Other;
+    }
+}
+
 bool is_letter(std::int32_t codepoint) noexcept {
     switch (utf8proc_category(codepoint)) {
     case UTF8PROC_CATEGORY_LU:

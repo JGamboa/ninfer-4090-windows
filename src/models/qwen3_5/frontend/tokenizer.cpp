@@ -30,13 +30,71 @@ constexpr std::int64_t kMaxTokenId = 1'000'000;
 constexpr std::string_view kQwenSplitPattern =
     R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
 
-// Returns true when the tokenizer declares the NFC normalizer. Omitted or null normalizers mean
-// the text reaches the pre-tokenizer unchanged (HF semantics), so no normalization may be applied.
-bool validate_pipeline(const Json& root, const Json& model) {
+// GPT-4o style (o200k) split used by the Muse Glimmer tokenizer: letters split by case class,
+// digit groups of up to three, and a punctuation run that absorbs trailing newlines and slashes.
+constexpr std::string_view kO200kSplitPattern =
+    R"o200k([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)o200k";
+
+int parse_token_id(const Json& value, const char* field, std::string_view label);
+
+struct PipelineInfo {
+    // True when the tokenizer declares the NFC normalizer. Omitted or null normalizers mean the
+    // text reaches the pre-tokenizer unchanged (HF semantics), so no normalization may be applied.
+    bool declares_nfc = false;
+    SplitKind split   = SplitKind::Qwen;
+    PostProcessorTokens post_processor;
+};
+
+// Reads a TemplateProcessing "single" template. Only one sequence slot (A) surrounded by named
+// special tokens is representable.
+PostProcessorTokens read_template_processing(const Json& post) {
+    const auto require = [](bool valid, const char* field) {
+        if (!valid) {
+            throw std::invalid_argument(std::string("tokenizer.json post_processor.") + field +
+                                        " is not supported by the tokenizer");
+        }
+    };
+    require(post.contains("single") && post["single"].is_array(), "single");
+    require(post.contains("special_tokens") && post["special_tokens"].is_object(),
+            "special_tokens");
+    PostProcessorTokens result;
+    bool sequence_seen = false;
+    for (const Json& item : post["single"]) {
+        require(item.is_object() && item.size() == 1, "single item");
+        if (item.contains("Sequence")) {
+            const Json& sequence = item["Sequence"];
+            require(!sequence_seen && sequence.is_object() &&
+                        sequence.value("id", std::string{}) == "A" &&
+                        sequence.value("type_id", -1) == 0,
+                    "single sequence");
+            sequence_seen = true;
+        } else if (item.contains("SpecialToken")) {
+            const Json& special = item["SpecialToken"];
+            require(special.is_object() && special.contains("id") && special["id"].is_string(),
+                    "single special token");
+            const std::string name = special["id"].get<std::string>();
+            require(post["special_tokens"].contains(name), "special token declaration");
+            const Json& declared = post["special_tokens"][name];
+            require(declared.is_object() && declared.contains("ids") && declared["ids"].is_array(),
+                    "special token ids");
+            for (const Json& id : declared["ids"]) {
+                (sequence_seen ? result.suffix : result.prefix)
+                    .push_back(parse_token_id(id, "post_processor.special_tokens.ids",
+                                              "tokenizer.json"));
+            }
+        } else {
+            require(false, "single item kind");
+        }
+    }
+    require(sequence_seen, "single sequence");
+    return result;
+}
+
+PipelineInfo validate_pipeline(const Json& root, const Json& model) {
     const auto require = [](bool valid, const char* field) {
         if (!valid) {
             throw std::invalid_argument(std::string("tokenizer.json ") + field +
-                                        " is not supported by the Qwen tokenizer");
+                                        " is not supported by the tokenizer");
         }
     };
     const auto type = [](const Json& value, const char* name) {
@@ -46,7 +104,9 @@ bool validate_pipeline(const Json& root, const Json& model) {
     // An explicit description must agree with the implemented transformations.
     // The only supported normalizer is NFC. Qwen3.5 declares it; the Qwen4 tokenizer declares none
     // (null), and its text is then tokenized without normalization, as Hugging Face does.
+    PipelineInfo info;
     const bool declares_nfc = root.contains("normalizer") && !root["normalizer"].is_null();
+    info.declares_nfc       = declares_nfc;
     if (declares_nfc) { require(type(root["normalizer"], "NFC"), "normalizer"); }
     if (root.contains("pre_tokenizer")) {
         const auto& pre = root["pre_tokenizer"];
@@ -55,8 +115,12 @@ bool validate_pipeline(const Json& root, const Json& model) {
                 "pre_tokenizer");
         const auto& split = pre["pretokenizers"][0];
         const auto& bytes = pre["pretokenizers"][1];
+        const std::string regex = split.contains("pattern") && split["pattern"].is_object()
+                                      ? split["pattern"].value("Regex", std::string{})
+                                      : std::string{};
+        if (regex == kO200kSplitPattern) { info.split = SplitKind::O200k; }
         require(type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
-                    split["pattern"].value("Regex", std::string{}) == kQwenSplitPattern &&
+                    (regex == kQwenSplitPattern || regex == kO200kSplitPattern) &&
                     split.value("behavior", std::string{}) == "Isolated" &&
                     split.value("invert", Json(false)) == false,
                 "pre_tokenizer.Split");
@@ -66,7 +130,12 @@ bool validate_pipeline(const Json& root, const Json& model) {
     }
     if (root.contains("decoder")) { require(type(root["decoder"], "ByteLevel"), "decoder"); }
     if (root.contains("post_processor") && !root["post_processor"].is_null()) {
-        require(type(root["post_processor"], "ByteLevel"), "post_processor");
+        const Json& post = root["post_processor"];
+        if (type(post, "TemplateProcessing")) {
+            info.post_processor = read_template_processing(post);
+        } else {
+            require(type(post, "ByteLevel"), "post_processor");
+        }
     }
     if (model.contains("dropout") && !model["dropout"].is_null()) {
         require(model["dropout"].is_number() && model["dropout"] == 0, "model.dropout");
@@ -79,7 +148,7 @@ bool validate_pipeline(const Json& root, const Json& model) {
         require(model["ignore_merges"].is_boolean() || model["ignore_merges"].is_null(),
                 "model.ignore_merges");
     }
-    return declares_nfc;
+    return info;
 }
 
 bool read_ignore_merges(const Json& model) {
@@ -301,6 +370,9 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
                                 const std::unordered_set<int>& occupied_vocab_ids,
                                 const std::unordered_map<std::string, int>& occupied_vocab_tokens,
                                 std::vector<AddedToken>& tokens) {
+    // Checkpoints written by newer Hugging Face tokenizers omit added_tokens_decoder from
+    // tokenizer_config.json: tokenizer.json then holds the whole added-token table.
+    if (!root.is_object() || !root.contains("added_tokens_decoder")) { return; }
     const Json& decoder = require_object_field(root, "added_tokens_decoder", label);
     std::unordered_map<int, std::size_t> token_by_id;
     std::unordered_map<std::string, int> token_by_content;
@@ -563,6 +635,269 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
     return after_first;
 }
 
+
+// ---- o200k split ---------------------------------------------------------------------------
+//
+// Hand-written equivalent of kO200kSplitPattern. The regex engine tries alternatives in order and
+// backtracks inside an alternative, so each alternative below reproduces the match the engine
+// would settle on rather than a loose approximation.
+
+// Unicode White_Space, which is what \s means in the reference regex engine. The shared
+// uni::is_whitespace follows utf8proc categories and misses U+0085, a control character.
+bool is_regex_space(std::int32_t cp) noexcept {
+    return (cp >= 0x09 && cp <= 0x0d) || cp == 0x20 || cp == 0x85 || cp == 0xa0 || cp == 0x1680 ||
+           (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f ||
+           cp == 0x205f || cp == 0x3000;
+}
+
+// [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+bool in_upper_class(uni::GeneralCategory category) noexcept {
+    using C = uni::GeneralCategory;
+    return category == C::Lu || category == C::Lt || category == C::Lm || category == C::Lo ||
+           category == C::M;
+}
+
+// [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+bool in_lower_class(uni::GeneralCategory category) noexcept {
+    using C = uni::GeneralCategory;
+    return category == C::Ll || category == C::Lm || category == C::Lo || category == C::M;
+}
+
+bool is_any_letter(uni::GeneralCategory category) noexcept {
+    using C = uni::GeneralCategory;
+    return category == C::Lu || category == C::Ll || category == C::Lt || category == C::Lm ||
+           category == C::Lo;
+}
+
+// [^\r\n\p{L}\p{N}]
+bool is_word_prefix(std::int32_t cp, uni::GeneralCategory category) noexcept {
+    return !is_newline(cp) && !is_any_letter(category) && category != uni::GeneralCategory::N;
+}
+
+// Case-insensitive contraction suffix after an apostrophe: 's|'t|'re|'ve|'m|'ll|'d. Returns the
+// offset after the first alternative that matches, or `offset` when none does. The reference
+// engine folds U+017F (long s) onto s.
+std::size_t match_contraction(std::string_view text, std::size_t offset) {
+    if (offset >= text.size() || text[offset] != '\'') { return offset; }
+    const std::size_t after = offset + 1;
+    if (after >= text.size()) { return offset; }
+    const auto letter_at = [&](std::size_t at) -> std::int32_t {
+        if (at >= text.size()) { return 0; }
+        const auto byte = static_cast<unsigned char>(text[at]);
+        if (byte < 0x80U) { return std::tolower(byte); }
+        return 0;
+    };
+    const auto fold = [&](std::size_t at, std::size_t& length) -> std::int32_t {
+        length = 1;
+        if (at >= text.size()) { return 0; }
+        if (static_cast<unsigned char>(text[at]) >= 0x80U) {
+            const uni::CodepointSpan cp = qwen_codepoint_at(text, at);
+            length                      = cp.length;
+            return cp.value == 0x17f ? 's' : 0;
+        }
+        return letter_at(at);
+    };
+    constexpr std::string_view suffixes[] = {"s", "t", "re", "ve", "m", "ll", "d"};
+    for (const std::string_view suffix : suffixes) {
+        std::size_t cursor = after;
+        bool matched       = true;
+        for (const char expected : suffix) {
+            std::size_t length = 1;
+            if (fold(cursor, length) != expected) {
+                matched = false;
+                break;
+            }
+            cursor += length;
+        }
+        if (matched) { return cursor; }
+    }
+    return offset;
+}
+
+struct O200kCodepoint {
+    std::int32_t value = 0;
+    std::size_t length = 0;
+    uni::GeneralCategory category = uni::GeneralCategory::Other;
+};
+
+// Code points assigned after the Unicode tables of the Hugging Face `tokenizers` reference
+// implementation (0.22.2) that produced the Muse training and golden token ids. That engine
+// classifies them as unassigned, so its split puts them in the symbol class; utf8proc is newer and
+// would call them letters, marks or digits. Derived by comparing every code point of planes 0-3
+// and the tag block in six contexts against the reference (tools/frontend_goldens); each range
+// below is a block of such code points.
+constexpr std::pair<std::int32_t, std::int32_t> kReferenceUnassigned[] = {
+    {0x88f, 0x88f},     {0xc5c, 0xc5c},     {0xcdc, 0xcdc},     {0x1acf, 0x1add},
+    {0x1ae0, 0x1aeb},   {0xa7ce, 0xa7cf},   {0xa7d2, 0xa7d2},   {0xa7d4, 0xa7d4},
+    {0xa7f1, 0xa7f1},   {0x10940, 0x10959}, {0x10ec5, 0x10ec7}, {0x10efa, 0x10efb},
+    {0x11b60, 0x11b67}, {0x11db0, 0x11ddb}, {0x11de0, 0x11de9}, {0x16ea0, 0x16eb8},
+    {0x16ebb, 0x16ed3}, {0x16ff2, 0x16ff6}, {0x187f8, 0x187ff}, {0x18d09, 0x18d1e},
+    {0x18d80, 0x18df2}, {0x1e6c0, 0x1e6de}, {0x1e6e0, 0x1e6f5}, {0x1e6fe, 0x1e6ff},
+    {0x2b73a, 0x2b73f}, {0x2cea2, 0x2cead}, {0x323b0, 0x33479},
+};
+
+uni::GeneralCategory reference_category(std::int32_t cp) noexcept {
+    if (cp >= 0x88f) {
+        const auto* end   = std::end(kReferenceUnassigned);
+        const auto* found = std::upper_bound(
+            std::begin(kReferenceUnassigned), end, cp,
+            [](std::int32_t value, const std::pair<std::int32_t, std::int32_t>& range) {
+                return value < range.first;
+            });
+        if (found != std::begin(kReferenceUnassigned) && cp <= (found - 1)->second) {
+            return uni::GeneralCategory::Other;
+        }
+    }
+    return uni::general_category(cp);
+}
+
+O200kCodepoint o200k_at(std::string_view text, std::size_t offset) {
+    const uni::CodepointSpan span = qwen_codepoint_at(text, offset);
+    return {span.value, span.length, reference_category(span.value)};
+}
+
+// [U]*[L]+ with regex backtracking, starting at `begin`; returns npos when it cannot match.
+// The upper run is taken greedily and given back one character at a time until a lower-class
+// character follows.
+std::size_t match_upper_star_lower_plus(std::string_view text, std::size_t begin) {
+    std::size_t cursor          = begin;
+    std::size_t last_lower_in_run = std::string_view::npos;
+    std::size_t last_lower_end    = 0;
+    while (cursor < text.size()) {
+        const O200kCodepoint cp = o200k_at(text, cursor);
+        if (!in_upper_class(cp.category)) { break; }
+        if (in_lower_class(cp.category)) {
+            last_lower_in_run = cursor;
+            last_lower_end    = cursor + cp.length;
+        }
+        cursor += cp.length;
+    }
+    // The run ended at `cursor`. If a lower-class character follows, [L]+ starts there.
+    std::size_t lower_begin = std::string_view::npos;
+    if (cursor < text.size() && in_lower_class(o200k_at(text, cursor).category)) {
+        lower_begin = cursor;
+    } else if (last_lower_in_run != std::string_view::npos) {
+        // Backtracked: the last character of the run that is also lower-class starts [L]+. The
+        // characters after it in the run are upper-only, so the lower run is that one character.
+        return last_lower_end;
+    }
+    if (lower_begin == std::string_view::npos) { return std::string_view::npos; }
+    std::size_t end = lower_begin;
+    while (end < text.size()) {
+        const O200kCodepoint cp = o200k_at(text, end);
+        if (!in_lower_class(cp.category)) { break; }
+        end += cp.length;
+    }
+    return end;
+}
+
+// [U]+[L]* from `begin`; npos when no upper-class character starts there.
+std::size_t match_upper_plus_lower_star(std::string_view text, std::size_t begin) {
+    std::size_t cursor = begin;
+    while (cursor < text.size()) {
+        const O200kCodepoint cp = o200k_at(text, cursor);
+        if (!in_upper_class(cp.category)) { break; }
+        cursor += cp.length;
+    }
+    if (cursor == begin) { return std::string_view::npos; }
+    while (cursor < text.size()) {
+        const O200kCodepoint cp = o200k_at(text, cursor);
+        if (!in_lower_class(cp.category)) { break; }
+        cursor += cp.length;
+    }
+    return cursor;
+}
+
+// One of the two word alternatives: P? core (?i:contraction)?, with the optional prefix tried
+// first and dropped when the core cannot match after it.
+template <typename Core>
+std::size_t match_word(std::string_view text, std::size_t begin, const O200kCodepoint& first,
+                       Core core) {
+    std::size_t end = std::string_view::npos;
+    if (is_word_prefix(first.value, first.category) && begin + first.length < text.size()) {
+        end = core(text, begin + first.length);
+    }
+    if (end == std::string_view::npos) { end = core(text, begin); }
+    if (end == std::string_view::npos) { return end; }
+    return match_contraction(text, end);
+}
+
+std::size_t o200k_word_end(std::string_view text, std::size_t begin) {
+    using C                       = uni::GeneralCategory;
+    const O200kCodepoint first    = o200k_at(text, begin);
+    const std::size_t after_first = begin + first.length;
+
+    if (std::size_t end = match_word(text, begin, first, match_upper_star_lower_plus);
+        end != std::string_view::npos) {
+        return end;
+    }
+    if (std::size_t end = match_word(text, begin, first, match_upper_plus_lower_star);
+        end != std::string_view::npos) {
+        return end;
+    }
+
+    // \p{N}{1,3}
+    if (first.category == C::N) {
+        std::size_t end   = after_first;
+        std::size_t count = 1;
+        while (count < 3 && end < text.size()) {
+            const O200kCodepoint cp = o200k_at(text, end);
+            if (cp.category != C::N) { break; }
+            end += cp.length;
+            ++count;
+        }
+        return end;
+    }
+
+    // ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+    const auto is_symbol = [](const O200kCodepoint& cp) {
+        return !is_regex_space(cp.value) && !is_any_letter(cp.category) && cp.category != C::N;
+    };
+    std::size_t run_begin = std::string_view::npos;
+    if (first.value == ' ' && after_first < text.size() &&
+        is_symbol(o200k_at(text, after_first))) {
+        run_begin = after_first;
+    } else if (is_symbol(first)) {
+        run_begin = begin;
+    }
+    if (run_begin != std::string_view::npos) {
+        std::size_t end = run_begin;
+        while (end < text.size()) {
+            const O200kCodepoint cp = o200k_at(text, end);
+            if (!is_symbol(cp)) { break; }
+            end += cp.length;
+        }
+        while (end < text.size()) {
+            const std::int32_t next = qwen_codepoint_at(text, end).value;
+            if (!(is_newline(next) || next == '/')) { break; }
+            end += 1;
+        }
+        return end;
+    }
+
+    // Whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+    std::size_t end              = begin;
+    std::size_t last_begin       = begin;
+    std::size_t last_newline_end = std::string_view::npos;
+    std::size_t count            = 0;
+    while (end < text.size()) {
+        const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+        if (!is_regex_space(value.value)) { break; }
+        last_begin = end;
+        end += value.length;
+        ++count;
+        if (is_newline(value.value)) { last_newline_end = end; }
+    }
+    if (count == 0) { return after_first; }
+    if (last_newline_end != std::string_view::npos) { return last_newline_end; }
+    if (end == text.size()) { return end; }
+    return count >= 2 ? last_begin : end;
+}
+
+std::size_t split_word_end(SplitKind kind, std::string_view text, std::size_t begin) {
+    return kind == SplitKind::O200k ? o200k_word_end(text, begin) : qwen_word_end(text, begin);
+}
+
 bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
     return std::find(stop_token_ids.begin(), stop_token_ids.end(), id) != stop_token_ids.end();
 }
@@ -611,7 +946,7 @@ std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, i
 // `whole_word_vocab` is non-null exactly when model.ignore_merges is true: a pre-token whose
 // byte-level form is itself a vocabulary entry is then emitted as that single token without merging.
 bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalized,
-                               const BpeMergeTable& merge_rules,
+                               SplitKind split, const BpeMergeTable& merge_rules,
                                const std::array<int, 256>& byte_token_ids,
                                const std::unordered_map<std::string, int>* whole_word_vocab,
                                std::size_t max_tokens,
@@ -623,7 +958,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
     static const std::array<std::string, 256> byte_encoder = build_byte_level_encoder();
     std::string mapped;
     for (std::size_t begin = 0; begin < normalized.size();) {
-        const std::size_t end = qwen_word_end(normalized, begin);
+        const std::size_t end = split_word_end(split, normalized, begin);
         const std::string_view word(normalized.data() + begin, end - begin);
         if (whole_word_vocab != nullptr) {
             mapped.clear();
@@ -723,7 +1058,7 @@ struct IndexedByteBoundary {
 
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
-                          const BpeMergeTable& merge_rules,
+                          SplitKind split, const BpeMergeTable& merge_rules,
                           const std::array<int, 256>& byte_token_ids,
                           const std::unordered_map<std::string, int>* whole_word_vocab,
                           std::size_t max_tokens, bool nfc) {
@@ -752,7 +1087,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     std::vector<std::size_t> token_ends;
     std::vector<BpeWordEnd> word_ends;
     if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
-    if (!append_normalized_bpe_ids(encoded.input_ids, normalized, merge_rules, byte_token_ids,
+    if (!append_normalized_bpe_ids(encoded.input_ids, normalized, split, merge_rules, byte_token_ids,
                                    whole_word_vocab, max_tokens, has_internal_boundary ? &token_ends : nullptr,
                                    has_internal_boundary ? &word_ends : nullptr)) {
         return false;
@@ -838,7 +1173,10 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     const Json tokenizer_config =
         read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
     const Json& model = require_object_field(root, "model", tokenizer_label);
-    normalize_nfc_ = validate_pipeline(root, model);
+    const PipelineInfo pipeline = validate_pipeline(root, model);
+    normalize_nfc_              = pipeline.declares_nfc;
+    split_kind_                 = pipeline.split;
+    post_processor_tokens_      = pipeline.post_processor;
     ignore_merges_ = read_ignore_merges(model);
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
@@ -881,13 +1219,28 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
 }
 
 std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {
-    BoundaryEncodedText encoded = encode_with_boundaries(text, {}, options);
-    return std::move(encoded.input_ids);
+    const bool add_special_tokens = std::exchange(options.add_special_tokens, false);
+    BoundaryEncodedText encoded   = encode_with_boundaries(text, {}, options);
+    if (!add_special_tokens || (post_processor_tokens_.prefix.empty() &&
+                                post_processor_tokens_.suffix.empty())) {
+        return std::move(encoded.input_ids);
+    }
+    std::vector<int> ids;
+    ids.reserve(encoded.input_ids.size() + post_processor_tokens_.prefix.size() +
+                post_processor_tokens_.suffix.size());
+    ids.insert(ids.end(), post_processor_tokens_.prefix.begin(), post_processor_tokens_.prefix.end());
+    ids.insert(ids.end(), encoded.input_ids.begin(), encoded.input_ids.end());
+    ids.insert(ids.end(), post_processor_tokens_.suffix.begin(), post_processor_tokens_.suffix.end());
+    return ids;
 }
 
 BoundaryEncodedText Tokenizer::encode_with_boundaries(
     std::string_view text, std::span<const std::size_t> byte_boundaries, EncodeOptions options,
     std::span<const text::ByteSpan> literal_spans) const {
+    if (options.add_special_tokens) {
+        throw std::invalid_argument(
+            "Tokenizer::encode_with_boundaries does not apply the post-processor");
+    }
     std::size_t previous_end = 0;
     for (const auto span : literal_spans) {
         if (span.begin < previous_end || span.begin >= span.end || span.end > text.size())
@@ -922,7 +1275,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
             append_ordinary_text(encoded, text.substr(begin, end - begin), begin,
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
-                                 bpe_merge_rules_, byte_token_ids_,
+                                 split_kind_, bpe_merge_rules_, byte_token_ids_,
                                  ignore_merges_ ? &vocab_token_to_id_ : nullptr, options.max_tokens,
                                  normalize_nfc_);
         boundary_cursor = request_end;

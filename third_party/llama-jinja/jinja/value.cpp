@@ -441,9 +441,17 @@ const func_builtins& global_builtins() {
          }},
         {"test_is_sameas",
          [](const func_args& args) -> value {
-             // Check if an object points to the same memory address as another object
-             (void)args;
-             throw not_implemented_exception("sameas test not implemented");
+             // Identity: Jinja2 compares object identity, which only the singletons true, false
+             // and none share across independently produced values. Any other pair is the same
+             // object only when it is literally the same value.
+             args.ensure_count(2, 2);
+             const value& lhs = args.get_pos(0);
+             const value& rhs = args.get_pos(1);
+             if (lhs.get() == rhs.get()) { return mk_val<value_bool>(true); }
+             if (is_val<value_bool>(lhs) && is_val<value_bool>(rhs)) {
+                 return mk_val<value_bool>(lhs->as_bool() == rhs->as_bool());
+             }
+             return mk_val<value_bool>(is_val<value_none>(lhs) && is_val<value_none>(rhs));
          }},
         {"test_is_escaped",
          [](const func_args& args) -> value {
@@ -784,8 +792,32 @@ const func_builtins& value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args&) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+// unique(value, case_sensitive=false, attribute=none): items in first-occurrence order. Strings
+// compare case-insensitively unless case_sensitive is true, as in Jinja2.
+static value array_unique(const func_args& args) {
+    args.ensure_count(1, 3);
+    args.ensure_vals<value_array>();
+    const value case_sensitive = args.get_kwarg_or_pos("case_sensitive", 1);
+    const value attribute      = args.get_kwarg_or_pos("attribute", 2);
+    if (!attribute->is_undefined() && !attribute->is_none()) {
+        throw not_implemented_exception("unique: attribute not implemented");
+    }
+    const bool exact = case_sensitive->as_bool(); // undefined == false
+    const auto fold  = [&](const value& item) -> value {
+        if (exact || !is_val<value_string>(item)) { return item; }
+        return mk_val<value_string>(item->as_string().lowercase());
+    };
+    std::vector<value> seen;
+    std::vector<value> out;
+    for (const value& item : args.get_pos(0)->as_array()) {
+        const value key = fold(item);
+        const bool duplicate =
+            std::any_of(seen.begin(), seen.end(), [&](const value& other) { return *key == *other; });
+        if (duplicate) { continue; }
+        seen.push_back(key);
+        out.push_back(item);
+    }
+    return mk_val<value_array>(std::move(out));
 }
 
 const func_builtins& value_array_t::get_builtins() const {
@@ -1006,7 +1038,7 @@ const func_builtins& value_array_t::get_builtins() const {
              }
              return result;
          }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }

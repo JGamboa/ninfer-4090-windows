@@ -698,4 +698,255 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
         .content = std::move(tail), .tool_calls = {}, .diagnostics = parsed.diagnostics};
 }
 
+// ---------------------------------------------------------------------------------------------
+// Muse Glimmer <atem:...> calls
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+constexpr std::string_view kAtemCallsOpen   = "<atem:function_calls>";
+constexpr std::string_view kAtemCallsClose  = "</atem:function_calls>";
+constexpr std::string_view kAtemInvokeOpen  = "<atem:invoke";
+constexpr std::string_view kAtemInvokeClose = "</atem:invoke>";
+constexpr std::string_view kAtemParamOpen   = "<atem:parameter";
+constexpr std::string_view kAtemParamClose  = "</atem:parameter>";
+
+struct MuseRawParameter {
+    std::string name;
+    std::string_view value;
+};
+
+struct MuseRawCall {
+    std::string name;
+    std::vector<MuseRawParameter> parameters;
+};
+
+// Inverse of the template's attribute escaping.
+std::string decode_attribute_entities(std::string_view text) {
+    static constexpr std::pair<std::string_view, char> kEntities[] = {
+        {"&amp;", '&'}, {"&quot;", '"'}, {"&#39;", '\''}, {"&lt;", '<'}, {"&gt;", '>'}};
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t pos = 0; pos < text.size();) {
+        bool replaced = false;
+        if (text[pos] == '&') {
+            for (const auto& [entity, byte] : kEntities) {
+                if (starts_with_at(text, pos, entity)) {
+                    out.push_back(byte);
+                    pos += entity.size();
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if (!replaced) { out.push_back(text[pos++]); }
+    }
+    return out;
+}
+
+bool valid_muse_function_name(std::string_view name, std::size_t max_name_length) {
+    if (name.empty() || name.size() > max_name_length) { return false; }
+    return std::all_of(name.begin(), name.end(), [](char byte) {
+        const auto value = static_cast<unsigned char>(byte);
+        return value > 0x20 && value != 0x7f && byte != '"' && byte != '<' && byte != '>' &&
+               byte != '&';
+    });
+}
+
+// Reads ` name="VALUE"` out of an element's attribute text.
+bool read_name_attribute(std::string_view attributes, std::string& name) {
+    const std::size_t key = attributes.find("name=\"");
+    if (key == std::string_view::npos) { return false; }
+    const std::size_t begin = key + 6;
+    const std::size_t end   = attributes.find('"', begin);
+    if (end == std::string_view::npos) { return false; }
+    name = decode_attribute_entities(attributes.substr(begin, end - begin));
+    return true;
+}
+
+// Parses `<tag attributes>` at `pos`, which must start with `open`; the character after the tag
+// name must end it (`>` or whitespace) so `<atem:invoker` is not an invoke.
+bool read_open_tag(std::string_view text, std::size_t& pos, std::string_view open,
+                   std::string_view& attributes) {
+    if (!starts_with_at(text, pos, open)) { return false; }
+    const std::size_t after = pos + open.size();
+    if (after >= text.size() || (text[after] != '>' && !is_format_whitespace(text[after]))) {
+        return false;
+    }
+    const std::size_t close = text.find('>', after);
+    if (close == std::string_view::npos) { return false; }
+    attributes = text.substr(after, close - after);
+    pos        = close + 1;
+    return true;
+}
+
+FallbackReason parse_muse_body(std::string_view body, std::size_t max_name_length,
+                               const Contract& contract, std::vector<MuseRawCall>& calls) {
+    std::size_t pos = 0;
+    skip_format_whitespace(body, pos);
+    const bool wrapped = starts_with_at(body, pos, kAtemCallsOpen);
+    if (wrapped) {
+        pos += kAtemCallsOpen.size();
+        skip_format_whitespace(body, pos);
+    }
+    for (;;) {
+        std::string_view attributes;
+        if (!read_open_tag(body, pos, kAtemInvokeOpen, attributes)) { break; }
+        MuseRawCall call;
+        if (!read_name_attribute(attributes, call.name)) { return FallbackReason::MalformedStructure; }
+        if (!valid_muse_function_name(call.name, max_name_length)) {
+            return FallbackReason::InvalidToolName;
+        }
+        if (contract.enforce_declared_names && find_tool_contract(contract, call.name) == nullptr) {
+            return FallbackReason::UndeclaredTool;
+        }
+        for (;;) {
+            skip_format_whitespace(body, pos);
+            if (starts_with_at(body, pos, kAtemInvokeClose)) {
+                pos += kAtemInvokeClose.size();
+                break;
+            }
+            std::string_view parameter_attributes;
+            if (!read_open_tag(body, pos, kAtemParamOpen, parameter_attributes)) {
+                return FallbackReason::MalformedStructure;
+            }
+            MuseRawParameter parameter;
+            if (!read_name_attribute(parameter_attributes, parameter.name)) {
+                return FallbackReason::MalformedStructure;
+            }
+            const std::size_t end = body.find(kAtemParamClose, pos);
+            if (end == std::string_view::npos) { return FallbackReason::MalformedStructure; }
+            parameter.value = body.substr(pos, end - pos);
+            pos             = end + kAtemParamClose.size();
+            const bool duplicate =
+                std::any_of(call.parameters.begin(), call.parameters.end(),
+                            [&](const auto& seen) { return seen.name == parameter.name; });
+            if (duplicate) { return FallbackReason::DuplicateParameter; }
+            call.parameters.push_back(std::move(parameter));
+        }
+        calls.push_back(std::move(call));
+        skip_format_whitespace(body, pos);
+    }
+    if (calls.empty()) { return FallbackReason::MalformedStructure; }
+    if (starts_with_at(body, pos, kAtemCallsClose)) {
+        pos += kAtemCallsClose.size();
+        skip_format_whitespace(body, pos);
+    } else if (wrapped && pos < body.size()) {
+        return FallbackReason::MalformedStructure;
+    }
+    return pos == body.size() ? FallbackReason::None : FallbackReason::TrailingContent;
+}
+
+NormalizedParameter normalize_muse_parameter(std::string_view value,
+                                             const Contract::Parameter* parameter) {
+    const bool declared =
+        parameter != nullptr && parameter->policy == NormalizationPolicy::DeclaredTypes;
+    if (declared && admits_type(parameter->types, SchemaType::String)) {
+        return {.json_value = encode_json_string(value)};
+    }
+    const std::string_view trimmed = trim_format_whitespace(value);
+    if (!declared) {
+        if (Json::accept(trimmed.begin(), trimmed.end())) {
+            return {.json_value = std::string(trimmed)};
+        }
+        return {.json_value = encode_json_string(value)};
+    }
+    if (trimmed.empty()) { return {.disposition = ParameterNormalization::Omitted}; }
+    JsonValueKind kind;
+    if (classify_json_value(trimmed, kind)) {
+        return {.disposition = admits_value(parameter->types, kind)
+                                   ? ParameterNormalization::Emitted
+                                   : ParameterNormalization::SchemaMismatch,
+                .json_value  = std::string(trimmed)};
+    }
+    return {.disposition = ParameterNormalization::SchemaMismatch,
+            .json_value  = encode_json_string(value)};
+}
+
+GeneratedToolCall normalize_muse_call(const MuseRawCall& raw, const Contract& contract,
+                                      ToolCallParseDiagnostics& diagnostics) {
+    const Contract::Tool* tool = find_tool_contract(contract, raw.name);
+    if (tool != nullptr && !tool->unambiguous) { tool = nullptr; }
+    std::string arguments = "{";
+    bool first            = true;
+    for (const MuseRawParameter& raw_parameter : raw.parameters) {
+        const Contract::Parameter* parameter =
+            tool == nullptr ? nullptr : find_parameter_contract(*tool, raw_parameter.name);
+        NormalizedParameter normalized = normalize_muse_parameter(raw_parameter.value, parameter);
+        if (tool != nullptr && parameter == nullptr) {
+            normalized.disposition = ParameterNormalization::SchemaMismatch;
+        }
+        if (normalized.disposition == ParameterNormalization::Omitted) {
+            ++diagnostics.empty_arguments_omitted;
+            continue;
+        }
+        if (normalized.disposition == ParameterNormalization::SchemaMismatch) {
+            ++diagnostics.schema_mismatch_arguments;
+        }
+        if (!first) { arguments.push_back(','); }
+        first = false;
+        arguments += encode_json_string(raw_parameter.name);
+        arguments.push_back(':');
+        arguments += normalized.json_value;
+    }
+    arguments.push_back('}');
+    return GeneratedToolCall{.name = raw.name, .arguments_json = std::move(arguments)};
+}
+
+} // namespace
+
+std::shared_ptr<const ToolCallOutputContract>
+build_muse_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled) {
+    if (!enabled) { return {}; }
+    auto contract                    = std::make_shared<ToolCallOutputContract>();
+    contract->enforce_declared_names = true;
+    for (const std::string& tool_json : tool_jsons) {
+        const Json definition = Json::parse(tool_json, nullptr, false);
+        if (definition.is_discarded() || !definition.is_object()) { continue; }
+        const auto type = definition.find("type");
+        if (type == definition.end() || !type->is_string() ||
+            type->get<std::string>() != "namespace") {
+            append_tool_contract(*contract, definition);
+            continue;
+        }
+        const auto name    = definition.find("name");
+        const auto members = definition.find("tools");
+        if (name == definition.end() || !name->is_string() || members == definition.end() ||
+            !members->is_array()) {
+            continue;
+        }
+        for (const Json& member : *members) {
+            if (!member.is_object()) { continue; }
+            Json function = member.contains("function") ? member["function"] : member;
+            if (!function.is_object() || !function.contains("name") || !function["name"].is_string()) {
+                continue;
+            }
+            function["name"] = name->get<std::string>() + "." + function["name"].get<std::string>();
+            append_tool_contract(*contract, Json{{"type", "function"}, {"function", function}});
+        }
+    }
+    return contract;
+}
+
+ParsedToolCallOutput parse_muse_tool_call_body(std::string_view body,
+                                               std::size_t max_tool_name_length,
+                                               const ToolCallOutputContract& contract) {
+    ParsedToolCallOutput out;
+    out.diagnostics.marker_seen = body.find(kAtemInvokeOpen) != std::string_view::npos;
+    std::vector<MuseRawCall> raw_calls;
+    const FallbackReason failure = parse_muse_body(body, max_tool_name_length, contract, raw_calls);
+    if (failure != FallbackReason::None) {
+        out.diagnostics.fallback_reason = failure;
+        out.content                     = std::string(body);
+        return out;
+    }
+    out.tool_calls.reserve(raw_calls.size());
+    for (const MuseRawCall& raw : raw_calls) {
+        out.tool_calls.push_back(normalize_muse_call(raw, contract, out.diagnostics));
+    }
+    out.diagnostics.structured_call_count = static_cast<std::uint32_t>(out.tool_calls.size());
+    out.diagnostics.marker_seen           = true;
+    out.is_tool_call_response             = true;
+    return out;
+}
+
 } // namespace ninfer::models::qwen3_5::frontend

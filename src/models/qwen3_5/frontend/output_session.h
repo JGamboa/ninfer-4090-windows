@@ -12,20 +12,23 @@
 
 namespace ninfer::models::qwen3_5 {
 
-// Fixed sampling/validation vocab domain for this model family. session_snapshot.cpp uses it to
-// reject a restored ledger whose token ids fall outside the servable range.
-inline constexpr std::size_t kTokenDomain = 248077;
-
 namespace frontend {
 class Tokenizer;
 struct ToolCallOutputContract;
 } // namespace frontend
+namespace detail {
+class OutputBackend;
+} // namespace detail
 class Frontend;
+
+// One commit publishes at most this many channel transitions. Qwen needs two (reasoning, then
+// content); Muse can publish a reasoning tail, a separator, an answer and a header-driven switch.
+inline constexpr std::size_t kMaxPublishedDeltas = 16;
 
 class PublishedOutput {
 public:
-    using iterator       = std::array<OutputDelta, 2>::iterator;
-    using const_iterator = std::array<OutputDelta, 2>::const_iterator;
+    using iterator       = std::array<OutputDelta, kMaxPublishedDeltas>::iterator;
+    using const_iterator = std::array<OutputDelta, kMaxPublishedDeltas>::const_iterator;
 
     PublishedOutput()                                  = default;
     PublishedOutput(const PublishedOutput&)            = default;
@@ -53,7 +56,7 @@ public:
     void push_back(OutputDelta value);
 
 private:
-    std::array<OutputDelta, 2> values_{};
+    std::array<OutputDelta, kMaxPublishedDeltas> values_{};
     std::size_t size_ = 0;
 };
 
@@ -85,12 +88,10 @@ public:
     [[nodiscard]] std::optional<std::string> matched_stop_string() const;
 
 private:
-    class Impl;
-    OutputSession(std::shared_ptr<const frontend::Tokenizer> tokenizer, StopPolicy policy,
-                  OutputOptions output, bool starts_in_reasoning, ThinkingControlOptions thinking,
-                  std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
-                  std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output);
-    std::unique_ptr<Impl> impl_;
+    explicit OutputSession(std::unique_ptr<detail::OutputBackend> backend) noexcept;
+    [[nodiscard]] detail::OutputBackend& backend() const;
+
+    std::unique_ptr<detail::OutputBackend> impl_;
 
     friend class Frontend;
 };

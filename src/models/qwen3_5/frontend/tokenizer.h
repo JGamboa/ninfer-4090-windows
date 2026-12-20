@@ -17,6 +17,9 @@ namespace ninfer::models::qwen3_5::frontend {
 
 struct EncodeOptions {
     bool parse_added_tokens = true;
+    // Applies the tokenizer.json TemplateProcessing post-processor (HF add_special_tokens). Chat
+    // prompts leave it off: their template already emits every control token it needs.
+    bool add_special_tokens = false;
     std::size_t max_tokens  = std::numeric_limits<std::size_t>::max();
 };
 
@@ -127,6 +130,19 @@ struct BoundaryEncodedText {
     std::vector<TokenBoundaryResult> boundaries;
 };
 
+// Pre-tokenizer split programs the encoder implements as hand-written scanners. The kind is
+// selected by the exact Split regex string in tokenizer.json.
+enum class SplitKind : std::uint8_t {
+    Qwen,
+    O200k,
+};
+
+// TemplateProcessing "single" template: the special tokens placed before and after the sequence.
+struct PostProcessorTokens {
+    std::vector<int> prefix;
+    std::vector<int> suffix;
+};
+
 class Tokenizer {
 public:
     explicit Tokenizer(TokenizerResources resources);
@@ -146,6 +162,13 @@ public:
         return default_stop_token_ids_;
     }
 
+    [[nodiscard]] SplitKind split_kind() const noexcept { return split_kind_; }
+    // Tokens a TemplateProcessing post-processor adds around a single sequence; empty when the
+    // tokenizer declares none.
+    [[nodiscard]] const PostProcessorTokens& post_processor_tokens() const noexcept {
+        return post_processor_tokens_;
+    }
+
     [[nodiscard]] std::size_t vocab_size() const noexcept { return decoded_token_bytes_.size(); }
 
     // Id of the added token whose content is exactly `content`, if the tokenizer defines one.
@@ -161,6 +184,8 @@ private:
     std::unordered_map<std::string, int> vocab_token_to_id_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
+    SplitKind split_kind_ = SplitKind::Qwen;
+    PostProcessorTokens post_processor_tokens_;
     bool ignore_merges_  = false;
     // True exactly when tokenizer.json declares the NFC normalizer.
     bool normalize_nfc_ = false;

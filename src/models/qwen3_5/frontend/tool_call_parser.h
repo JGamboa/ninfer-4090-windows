@@ -66,6 +66,19 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 parse_qwen_tool_call_output(const std::string& text, std::size_t max_tool_name_length,
                             const ToolCallOutputContract& contract);
 
+// Muse Glimmer writes a call as `<atem:function_calls><atem:invoke name="NAME">` followed by
+// `<atem:parameter name="K">VALUE</atem:parameter>` elements (the format of the checkpoint's own
+// chat template). A function inside a namespace tool is named `namespace.function`, in the
+// declaration and in the call. Parameter values are verbatim: the format has no framing newlines.
+[[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
+build_muse_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled);
+
+// Parses the body of one tool-addressed message. Any structural failure returns the body
+// unchanged as content with the fallback reason recorded.
+[[nodiscard]] ParsedToolCallOutput
+parse_muse_tool_call_body(std::string_view body, std::size_t max_tool_name_length,
+                          const ToolCallOutputContract& contract);
+
 // Incrementally publishes bytes that are provably outside a possible terminal Qwen tool-call
 // suffix. At terminal time, valid calls are retained structurally; malformed output is restored
 // verbatim.

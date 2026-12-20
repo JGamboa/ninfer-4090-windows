@@ -59,6 +59,26 @@ int language_semantics() {
          Json::object(), "[value]"},
         {"{{ number }}", {{"number", 1.23456789}}, "1.23456789"},
         {"{% filter upper %}{{ text }}{% endfilter %}", {{"text", "straße"}}, "STRASSE"},
+        // unique: first occurrence wins; strings compare case-insensitively unless told otherwise.
+        {"{{ items|unique|tojson }}|{{ items|unique(case_sensitive=true)|tojson }}|{{ "
+         "items|unique(true)|tojson }}|{{ [3,1,3,2,1]|unique|tojson }}|{{ []|unique|tojson }}",
+         {{"items", {"b", "A", "a", "B", "b"}}},
+         "[\"b\", \"A\"]|[\"b\", \"A\", \"a\", \"B\"]|[\"b\", \"A\", \"a\", \"B\"]|[3, 1, "
+         "2]|[]"},
+        {"{{ items|unique(case_sensitive=true)|sort(case_sensitive=true)|join(',') }}",
+         {{"items", {"b", "B", "a", "b", "_x", "\u00e9"}}}, "B,_x,a,b,\u00e9"},
+        // sameas: identity of the singletons true, false and none; undefined is none of them.
+        {"{{ none is sameas none }}|{{ false is sameas false }}|{{ false is sameas true }}|{{ "
+         "flag is sameas true }}|{{ 0 is sameas false }}|{{ missing is sameas false }}|{{ missing "
+         "is not sameas false }}|{{ none is sameas false }}|{{ x is sameas(none) }}",
+         {{"flag", true}, {"x", nullptr}},
+         "True|True|False|True|False|False|True|False|True"},
+        // A test takes one unparenthesized argument but never swallows the operator after it.
+        {"{{ 'a' is in ['a', 'b'] }}|{{ 'c' is in ['a', 'b'] }}|{{ missing is defined and 1 }}|{{ "
+         "'t' if flag is sameas true else 'f' }}|{{ flag is not sameas false or missing }}|{{ "
+         "(flag is sameas true) ~ '!' }}",
+         {{"flag", true}},
+         "True|False|False|t|True|True!"},
     };
     int failures = 0;
     for (const auto& item : cases) {

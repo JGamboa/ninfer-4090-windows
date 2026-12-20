@@ -126,21 +126,33 @@ struct RenderedChat {
     std::vector<std::optional<std::size_t>> cache_boundaries;
 };
 
+// Prompt serialization family. It selects how a rendered prompt is inspected (message blocks,
+// media placeholders, execution boundaries) and how engine-level thinking controls map onto the
+// template's own parameters.
+enum class ChatTemplateFamily : std::uint8_t {
+    Qwen,
+    Muse,
+};
+
 class CompiledChatTemplate {
 public:
     [[nodiscard]] static CompiledChatTemplate
     resolve(std::string_view source, std::string source_name = "chat_template.jinja",
-            nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object());
+            nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object(),
+            ChatTemplateFamily family             = ChatTemplateFamily::Qwen);
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
 
 private:
-    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
-        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)) {}
+    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens,
+                         ChatTemplateFamily family)
+        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)),
+          family_(family) {}
 
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
+    ChatTemplateFamily family_ = ChatTemplateFamily::Qwen;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

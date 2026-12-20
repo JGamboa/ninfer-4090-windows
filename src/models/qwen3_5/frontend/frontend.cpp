@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/frontend.h"
+#include "models/qwen3_5/frontend/output_session_backend.h"
 
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -179,9 +180,25 @@ fi::ProcessorOptions processor_options(const FrontendResources& resources) {
     return options;
 }
 
-void validate_tokenizer_config(const FrontendResources& resources) {
+fi::ChatTemplateFamily template_family(Architecture architecture) noexcept {
+    return architecture == Architecture::MuseGlimmer ? fi::ChatTemplateFamily::Muse
+                                                     : fi::ChatTemplateFamily::Qwen;
+}
+
+void validate_tokenizer_config(const FrontendResources& resources, fi::ChatTemplateFamily family) {
     const Json tokenizer_config =
         parse_resource_json(resources.tokenizer_config_json, "tokenizer_config.json");
+    if (family == fi::ChatTemplateFamily::Muse) {
+        // The Muse template emits <|begin_of_text|> itself and the tokenizer's own post-processor
+        // would add a second one, so chat prompts are encoded without special-token insertion.
+        if (!tokenizer_config.contains("pad_token") ||
+            !tokenizer_config.at("pad_token").is_string() ||
+            tokenizer_config.at("pad_token").get<std::string>() != "<|finetune_right_pad|>") {
+            throw std::invalid_argument(
+                "tokenizer_config.json does not use the official <|finetune_right_pad|> pad token");
+        }
+        return;
+    }
     if (tokenizer_config.value("add_bos_token", true) ||
         tokenizer_config.value("add_prefix_space", true)) {
         throw std::invalid_argument(
@@ -195,8 +212,9 @@ void validate_tokenizer_config(const FrontendResources& resources) {
 }
 
 fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resources,
-                                               const std::filesystem::path& override_path) {
-    validate_tokenizer_config(resources);
+                                               const std::filesystem::path& override_path,
+                                               fi::ChatTemplateFamily family) {
+    validate_tokenizer_config(resources, family);
     nlohmann::ordered_json tokens = nlohmann::ordered_json::object();
     const auto config             = nlohmann::ordered_json::parse(resources.tokenizer_config_json);
     for (const char* key : {"bos_token", "eos_token", "pad_token", "unk_token", "sep_token",
@@ -227,7 +245,7 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
             throw std::invalid_argument("cannot read chat template: " + name);
         }
     }
-    return fi::CompiledChatTemplate::resolve(source, std::move(name), std::move(tokens));
+    return fi::CompiledChatTemplate::resolve(source, std::move(name), std::move(tokens), family);
 }
 
 [[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
@@ -567,6 +585,20 @@ PreparedContextCache prepare_context_cache(
 
 ModelSamplingDefaults default_sampling(Architecture architecture) {
     ModelSamplingDefaults sampling;
+    if (architecture == Architecture::MuseGlimmer) {
+        // generation_config.json: one sampling profile (temperature 1.0, top_p 0.95, top_k 64);
+        // the model has no thinking switch. The sampler's candidate domain is exactly top-20
+        // (runtime/contract/sampling.cpp), so top_k 64 resolves to 20; with top_p 0.95 the mass
+        // beyond the 20 best candidates is negligible.
+        sampling.thinking = {.temperature       = 1.0F,
+                             .top_k             = 20,
+                             .top_p             = 0.95F,
+                             .min_p             = 0.0F,
+                             .presence_penalty  = 0.0F,
+                             .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return sampling;
+    }
     sampling.thinking     = {.temperature      = 1.0F,
                              .top_k            = 20,
                              .top_p            = 0.95F,
@@ -582,10 +614,40 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
     return sampling;
 }
 
+// Ends the open reasoning message and opens the answer message, as the model itself would:
+// `<|eom|><|start|>assistant to=user<|message|>`. The header text tokenizes as ordinary text.
+static std::shared_ptr<const std::vector<TokenId>> muse_thinking_control_tokens(const fi::Tokenizer& tokenizer,
+                                                                         const StopPolicy& defaults) {
+    const auto id = [&](std::string_view content) {
+        const std::optional<int> token = tokenizer.added_token_id(content);
+        if (!token) {
+            throw std::invalid_argument("Muse tokenizer has no " + std::string(content) + " token");
+        }
+        return static_cast<TokenId>(*token);
+    };
+    std::vector<TokenId> tokens{id("<|eom|>"), id("<|start|>")};
+    for (const TokenId token : tokenizer.encode("assistant to=user")) { tokens.push_back(token); }
+    tokens.push_back(id("<|message|>"));
+    constexpr std::string_view kExpected = "<|eom|><|start|>assistant to=user<|message|>";
+    if (tokenizer.decode(tokens, fi::DecodeOptions{.skip_special_tokens = false}) != kExpected) {
+        throw std::invalid_argument(
+            "Muse tokenizer cannot present the canonical thinking control suffix");
+    }
+    for (const TokenId token : tokens) {
+        if (std::find(defaults.token_ids.begin(), defaults.token_ids.end(), token) !=
+            defaults.token_ids.end()) {
+            throw std::invalid_argument(
+                "canonical thinking control suffix contains a default terminal token");
+        }
+    }
+    return std::make_shared<const std::vector<TokenId>>(std::move(tokens));
+}
+
 class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, FrontendOptions options)
-        : chat_template(compile_chat_template(resources, options.chat_template_path)),
+        : family(template_family(options.architecture)),
+          chat_template(compile_chat_template(resources, options.chat_template_path, family)),
           tokenizer(resources.tokenizer),
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
           vision_enabled(options.vision_enabled), max_context(options.max_context) {
@@ -629,6 +691,10 @@ public:
             }
             defaults.token_ids.push_back(token);
         }
+        if (family == fi::ChatTemplateFamily::Muse) {
+            thinking_control_tokens = muse_thinking_control_tokens(*tokenizer, defaults);
+            return;
+        }
         std::vector<TokenId> encoded = tokenizer->encode(kThinkingControl);
         if (encoded.empty()) {
             throw std::invalid_argument(
@@ -659,6 +725,7 @@ public:
         thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(encoded));
     }
 
+    fi::ChatTemplateFamily family;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
@@ -730,6 +797,8 @@ const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept {
 }
 
 Frontend make_frontend(const FrontendResources& resources, FrontendOptions options) {
+    // The Muse frontend is text-only until media placeholder expansion is implemented.
+    if (options.architecture == Architecture::MuseGlimmer) { options.vision_enabled = false; }
     return Frontend(std::make_shared<const Frontend::Impl>(resources, options));
 }
 
@@ -760,7 +829,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     message_roles.reserve(input.messages.size());
     for (const ChatMessage& message : input.messages) { message_roles.push_back(message.role); }
     const auto tool_call_output =
-        fi::build_tool_call_output_contract(options.tool_jsons, !options.tool_jsons.empty());
+        impl_->family == fi::ChatTemplateFamily::Muse
+            ? fi::build_muse_tool_call_output_contract(options.tool_jsons,
+                                                       !options.tool_jsons.empty())
+            : fi::build_tool_call_output_contract(options.tool_jsons, !options.tool_jsons.empty());
     const std::optional<std::uint32_t> leading_boundary =
         leading_instruction_boundary(message_roles);
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
@@ -942,9 +1014,14 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
-    return OutputSession(impl_->tokenizer, std::move(policy), output,
-                         prompt.data_->starts_in_reasoning, thinking,
-                         impl_->thinking_control_tokens, prompt.data_->tool_call_output);
+    if (impl_->family == fi::ChatTemplateFamily::Muse) {
+        return OutputSession(make_muse_output_backend(
+            impl_->tokenizer, std::move(policy), output, thinking, impl_->thinking_control_tokens,
+            prompt.data_->tool_call_output));
+    }
+    return OutputSession(make_qwen_output_backend(
+        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
+        impl_->thinking_control_tokens, prompt.data_->tool_call_output));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

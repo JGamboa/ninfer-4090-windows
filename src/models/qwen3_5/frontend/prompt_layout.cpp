@@ -26,6 +26,13 @@ std::size_t find_marker(const text::TemplateOutput& output, std::string_view mar
 
 } // namespace
 
+std::optional<std::size_t> find_template_marker(const text::TemplateOutput& output,
+                                                std::string_view marker, std::size_t begin) {
+    const auto pos = find_marker(output, marker, begin);
+    if (pos == std::string::npos) return std::nullopt;
+    return pos;
+}
+
 std::optional<text::ByteSpan> unique_output_region(const text::TemplateOutput& output,
                                                    std::uint32_t tag) {
     std::optional<text::ByteSpan> result;

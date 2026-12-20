@@ -20,8 +20,17 @@ struct PromptLayout {
     bool starts_in_reasoning = false;
 };
 
+// ChatML (`<|im_start|>role\n ... <|im_end|>`) layout of the Qwen family.
 [[nodiscard]] PromptLayout inspect_prompt_layout(const text::TemplateOutput& rendered,
                                                  std::span<const Modality> media);
+// Recipient-addressed layout of the Muse family:
+// `<|start|>role[ to=X]<|message|> ... <|eot|>|<|eom|>`. Consecutive assistant blocks of one
+// input message (reasoning, commentary, one block per tool call, answer) form one MessageLayout.
+[[nodiscard]] PromptLayout inspect_muse_prompt_layout(const text::TemplateOutput& rendered,
+                                                      std::span<const Modality> media);
+[[nodiscard]] std::optional<std::size_t> find_template_marker(const text::TemplateOutput& rendered,
+                                                              std::string_view marker,
+                                                              std::size_t begin);
 [[nodiscard]] std::optional<text::ByteSpan>
 unique_output_region(const text::TemplateOutput& rendered, std::uint32_t tag);
 [[nodiscard]] std::optional<std::size_t> source_boundary(const text::TemplateOutput& rendered,
