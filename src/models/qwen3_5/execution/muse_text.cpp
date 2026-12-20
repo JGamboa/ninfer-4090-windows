@@ -84,9 +84,8 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
     Tensor y = work.alloc(DType::BF16, {g.hidden, columns});
 
     // ---- attention ------------------------------------------------------------------------
-    ops::rmsnorm(x, w.input_norm, g.eps, true, n, stream);
     const ops::Int8Activation act = ops::int8_activation_alloc(work, g.hidden, columns);
-    ops::quantize_activation_int8(n, act, stream);
+    ops::rmsnorm_quantize_activation_int8(x, {w.input_norm, g.eps, true}, act, stream);
 
     Tensor q    = work.alloc(DType::BF16, {kHeadDim, ops::kMuseQueryHeads, tokens, batch});
     Tensor k    = work.alloc(DType::BF16, {kHeadDim, ops::kMuseKvHeads, tokens, batch});
@@ -118,8 +117,7 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
     ops::residual_add(n, x, stream);
 
     // ---- feed-forward ---------------------------------------------------------------------
-    ops::rmsnorm(x, w.pre_feedforward_norm, g.eps, true, n, stream);
-    ops::quantize_activation_int8(n, act, stream);
+    ops::rmsnorm_quantize_activation_int8(x, {w.pre_feedforward_norm, g.eps, true}, act, stream);
     Tensor h = work.alloc(DType::BF16, {g.intermediate, columns});
     if (w.gate_up.codes != nullptr) {
         Tensor gu = work.alloc(DType::BF16, {2 * g.intermediate, columns});

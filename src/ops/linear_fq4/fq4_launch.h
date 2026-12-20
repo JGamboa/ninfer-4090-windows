@@ -48,4 +48,11 @@ void launch_fq4_quantize(const void* x_bf16, std::int32_t k, std::int32_t tokens
                          std::int8_t* q, void* scale_f16, std::int32_t* group_sum,
                          cudaStream_t stream);
 
+// Largest K of the fused producer + quantize kernels (32 warps x 3 register-resident groups).
+constexpr std::int32_t kFq4FusedQuantizeMaxK = 32 * 3 * 256;
+
+void launch_fq4_rmsnorm_quantize(const void* x_bf16, const void* weight_bf16, std::int32_t k,
+                                 std::int32_t tokens, float eps, bool unit_offset, std::int8_t* q,
+                                 void* scale_f16, std::int32_t* group_sum, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

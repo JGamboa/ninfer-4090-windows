@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace ninfer;
@@ -262,6 +263,113 @@ int run_quantizer_case(std::int32_t k, std::int32_t t, std::uint32_t seed) {
     return bad ? 1 : 0;
 }
 
+// ---- fused producer + quantize ------------------------------------------------------------------
+// The fused Ops quantize n = BF16(ideal) without materializing n. The oracle is the FP64 `ideal`
+// evaluated from the represented inputs. The BF16 rounding of n is admitted as an interval
+// (kGemmRelativeBf16 of |ideal|, the rmsnorm()/silu_mul() output criterion); inside it everything
+// is exact:
+//  * the scale bits lie between the contract scales of (1 -+ r) * max|ideal|;
+//  * every INT8 value lies between the contract quantization (with the produced scale) of the
+//    interval ends, and |q| reaches 127 unless the scale is at its floor;
+//  * every group sum is the exact sum of the produced INT8 values;
+//  * aggregate: rms(q * scale - ideal) <= 1.2x the expected rms of INT8 rounding (scale/sqrt(12))
+//    plus BF16 rounding.
+struct FusedActivation {
+    DeviceBuffer storage;
+    ops::Int8Activation act;
+};
+
+FusedActivation make_fused_activation(std::int32_t k, std::int32_t t) {
+    FusedActivation f{DeviceBuffer(ops::int8_activation_bytes(k, t)), {}};
+    DeviceArena arena(DeviceSpan{f.storage.p, f.storage.bytes});
+    f.act = ops::int8_activation_alloc(arena, k, t);
+    return f;
+}
+
+int quant_double(double v, double scale) {
+    return static_cast<int>(std::min(127.0, std::max(-127.0, std::nearbyint(v / scale))));
+}
+
+int check_fused_quantize(const std::vector<double>& ideal, std::int32_t k, std::int32_t t,
+                         const ops::Int8Activation& act, const std::string& label) {
+    const std::int32_t groups = k / 256;
+    const auto q  = from_device<std::int8_t>(act.q.data, static_cast<std::size_t>(k) * t);
+    const auto sc = from_device<std::uint16_t>(act.scale.data, t);
+    const auto gs = from_device<std::int32_t>(act.group_sum.data, static_cast<std::size_t>(groups) * t);
+    constexpr float kFloor = 5.9604644775390625e-08F;
+    std::int64_t bad_scale = 0, bad_q = 0, bad_sum = 0, bad_peak = 0;
+    double worst_aggregate = 0.0;
+    for (std::int32_t tok = 0; tok < t; ++tok) {
+        const double* n = &ideal[static_cast<std::size_t>(tok) * k];
+        double amax     = 0.0;
+        for (std::int32_t i = 0; i < k; ++i) amax = std::max(amax, std::fabs(n[i]));
+        const float lo = static_cast<float>(amax * (1.0 - kGemmRelativeBf16));
+        const float hi = static_cast<float>(amax * (1.0 + kGemmRelativeBf16));
+        const std::uint16_t scale_lo = f32_to_f16_bits(std::max(lo / 127.0F, kFloor));
+        const std::uint16_t scale_hi = f32_to_f16_bits(std::max(hi / 127.0F, kFloor));
+        if (sc[tok] < scale_lo || sc[tok] > scale_hi) ++bad_scale;
+        const double sf = f16_bits_to_double(sc[tok]);
+
+        double err2 = 0.0, expected2 = 0.0;
+        int peak = 0;
+        for (std::int32_t g = 0; g < groups; ++g) {
+            std::int32_t sum = 0;
+            for (int i = 0; i < 256; ++i) {
+                const std::int32_t e = g * 256 + i;
+                const int got = q[static_cast<std::size_t>(tok) * k + (e & ~7) + stored_position(e & 7)];
+                const double tol = kGemmRelativeBf16 * std::fabs(n[e]) + 1.0e-30;
+                if (got < quant_double(n[e] - tol, sf) || got > quant_double(n[e] + tol, sf)) ++bad_q;
+                sum += got;
+                peak = std::max(peak, std::abs(got));
+                const double err = got * sf - n[e];
+                err2 += err * err;
+                expected2 += sf * sf / 12.0 + kBf16RoundingRelRms * kBf16RoundingRelRms * n[e] * n[e];
+            }
+            if (gs[static_cast<std::size_t>(tok) * groups + g] != sum) ++bad_sum;
+        }
+        if (peak != 127 && sf > 2.0 * kFloor) ++bad_peak;
+        if (expected2 > 0.0) worst_aggregate = std::max(worst_aggregate, std::sqrt(err2 / expected2));
+    }
+    const bool ok = bad_scale == 0 && bad_q == 0 && bad_sum == 0 && bad_peak == 0 &&
+                    worst_aggregate <= 1.2;
+    std::cout << (ok ? "ok  " : "FAIL") << " " << label << " K=" << k << " T=" << t
+              << " bad_scale=" << bad_scale << " bad_q=" << bad_q << " bad_sum=" << bad_sum
+              << " bad_peak=" << bad_peak << " rms/expected=" << worst_aggregate << "\n";
+    return ok ? 0 : 1;
+}
+
+int run_rmsnorm_quantize_case(std::int32_t k, std::int32_t t, bool unit_offset, std::uint32_t seed) {
+    const auto x = make_activation(k, t, seed);
+    std::vector<float> weight(k);
+    std::mt19937 rng(seed * 7919u + 1u);
+    std::normal_distribution<float> normal(unit_offset ? 0.0F : 1.0F, 0.35F);
+    for (auto& w : weight) w = normal(rng);
+    round_to_bf16(weight);
+    const float eps = 1.0e-6F;
+
+    std::vector<double> ideal(x.size());
+    for (std::int32_t tok = 0; tok < t; ++tok) {
+        const float* xt = &x[static_cast<std::size_t>(tok) * k];
+        double sum      = 0.0;
+        for (std::int32_t i = 0; i < k; ++i) sum += static_cast<double>(xt[i]) * xt[i];
+        const double inv = 1.0 / std::sqrt(sum / k + static_cast<double>(eps));
+        for (std::int32_t i = 0; i < k; ++i) {
+            const double gain = unit_offset ? 1.0 + static_cast<double>(weight[i]) : weight[i];
+            ideal[static_cast<std::size_t>(tok) * k + i] = xt[i] * inv * gain;
+        }
+    }
+
+    DeviceBuffer dx = to_device_bf16(x);
+    DeviceBuffer dw = to_device_bf16(weight);
+    FusedActivation f = make_fused_activation(k, t);
+    Tensor xt(dx.p, DType::BF16, {k, t});
+    Tensor wt(dw.p, DType::BF16, {k});
+    ops::rmsnorm_quantize_activation_int8(xt, {wt, eps, unit_offset}, f.act, nullptr);
+    cuda_synchronize();
+    return check_fused_quantize(ideal, k, t, f.act,
+                                unit_offset ? "rmsnorm(1+w)+quantize" : "rmsnorm(w)+quantize");
+}
+
 struct Case {
     std::int32_t n, k;
     std::uint32_t seed;
@@ -392,6 +500,15 @@ int main() {
     for (const std::int32_t t : {1, 5, 200}) { failures += run_quantizer_case(6656, t, 11u + t); }
     failures += run_quantizer_case(19968, 9, 21u);
     failures += run_quantizer_case(256, 3, 31u);
+
+    for (const std::int32_t t : {1, 5, 200}) {
+        failures += run_rmsnorm_quantize_case(6656, t, true, 41u + t);
+    }
+    failures += run_rmsnorm_quantize_case(6656, 9, false, 43u);
+    failures += run_rmsnorm_quantize_case(256, 3, true, 45u);
+    failures += run_rmsnorm_quantize_case(8192, 4, true, 47u);  // last K of the 8-warp geometry
+    failures += run_rmsnorm_quantize_case(19968, 9, true, 49u); // 32-warp geometry
+    failures += run_rmsnorm_quantize_case(24576, 2, false, 51u);
 
     const std::vector<std::int32_t> core{1, 2, 3, 4, 8, 17, 64, 200};
     std::vector<std::int32_t> with_boundaries = core;

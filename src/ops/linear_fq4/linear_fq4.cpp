@@ -2,6 +2,7 @@
 
 #include "ops/linear_fq4/fq4_launch.h"
 
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -59,6 +60,24 @@ void quantize_activation_int8(const Tensor& x, const Int8Activation& act, cudaSt
     detail::launch_fq4_quantize(x.data, k, t, static_cast<std::int8_t*>(act.q.data),
                                 act.scale.data, static_cast<std::int32_t*>(act.group_sum.data),
                                 stream);
+}
+
+void rmsnorm_quantize_activation_int8(const Tensor& x, const RmsNormPrologue& norm,
+                                      const Int8Activation& act, cudaStream_t stream) {
+    require(x.dtype == DType::BF16 && x.ne[2] == 1 && x.ne[3] == 1 && x.is_contiguous() &&
+                aligned16(x.data),
+            "x must be contiguous 16-byte-aligned BF16 [K,T]");
+    const std::int32_t k = x.ne[0];
+    const std::int32_t t = x.ne[1];
+    validate_activation(act, k, t);
+    static_assert(kFusedQuantizeMaxK == detail::kFq4FusedQuantizeMaxK);
+    require(k <= kFusedQuantizeMaxK, "K exceeds the fused quantize domain");
+    require(is_plain(norm.weight, DType::BF16, k, 1), "norm weight must be BF16 [K]");
+    require(norm.eps > 0.0F && std::isfinite(norm.eps), "norm eps must be positive and finite");
+    detail::launch_fq4_rmsnorm_quantize(x.data, norm.weight.data, k, t, norm.eps,
+                                        norm.unit_offset, static_cast<std::int8_t*>(act.q.data),
+                                        act.scale.data,
+                                        static_cast<std::int32_t*>(act.group_sum.data), stream);
 }
 
 void linear_fq4(const Int8Activation& act, const Fq4Weight& w, Tensor& out, cudaStream_t stream) {

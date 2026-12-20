@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/weight.h"
 #include "core/tensor.h"
+#include "ninfer/ops/rmsnorm.h"
 
 #include <cuda_runtime.h>
 
@@ -76,6 +77,28 @@ struct Int8Activation {
  * documented on Int8Activation. The result is bit exact with the formula above.
  */
 void quantize_activation_int8(const Tensor& x, const Int8Activation& act, cudaStream_t stream);
+
+/** Largest `K` accepted by the fused producer + quantize Ops below. */
+inline constexpr std::int32_t kFusedQuantizeMaxK = 24576;
+
+/**
+ * Op: RMSNorm followed by dynamic per-token symmetric INT8 activation quantization.
+ *
+ * Math: for token `t`, with rmsnorm() semantics over `K` (`norm.weight` BF16 `[K]`, `norm.eps`,
+ *   `norm.unit_offset`),
+ *     n[k,t] = BF16(x[k,t] * inv_t * gain[k]),  inv_t = 1 / sqrt(mean_k x[k,t]^2 + eps),
+ *   and `act = quantize_activation_int8(n)`.
+ *
+ * Numeric: `n` is not materialized. Its evaluation is private FP32 arithmetic rounded once to
+ *   BF16 (the rmsnorm() output criterion); the quantization of that BF16 value is exact with the
+ *   quantize_activation_int8() formula, including the scale and the group sums.
+ *
+ * Domain: `x` contiguous 16-byte-aligned BF16 `[K,T]`, `K % 256 == 0`, `K <= kFusedQuantizeMaxK`,
+ *   `T >= 1`; `norm.weight` contiguous 16-byte-aligned BF16 `[K]`; `norm.eps` positive and finite;
+ *   `act` as documented on Int8Activation, not overlapping the inputs. No workspace.
+ */
+void rmsnorm_quantize_activation_int8(const Tensor& x, const RmsNormPrologue& norm,
+                                      const Int8Activation& act, cudaStream_t stream);
 
 /**
  * Op: fractional-Q4 weight x INT8 activation linear projection (bias free).
