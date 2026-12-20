@@ -80,6 +80,24 @@ void rmsnorm_quantize_activation_int8(const Tensor& x, const RmsNormPrologue& no
                                         static_cast<std::int32_t*>(act.group_sum.data), stream);
 }
 
+void silu_mul_quantize_activation_int8(const Tensor& gate, const Tensor& up,
+                                       const Int8Activation& act, cudaStream_t stream) {
+    const auto columns = [](const Tensor& t) {
+        return t.dtype == DType::BF16 && t.ne[2] == 1 && t.ne[3] == 1 && t.nb[0] == 2 &&
+               (t.ne[1] == 1 || (t.nb[1] > 0 && t.nb[1] % 16 == 0)) && aligned16(t.data);
+    };
+    require(columns(gate) && columns(up),
+            "gate/up must be BF16 [K,T] with dense 16-byte-aligned token columns");
+    const std::int32_t k = gate.ne[0];
+    const std::int32_t t = gate.ne[1];
+    require(up.ne[0] == k && up.ne[1] == t, "gate/up shapes must match");
+    validate_activation(act, k, t);
+    require(k <= kFusedQuantizeMaxK, "K exceeds the fused quantize domain");
+    detail::launch_fq4_silu_mul_quantize(gate.data, up.data, gate.nb[1] / 2, up.nb[1] / 2, k, t,
+                                         static_cast<std::int8_t*>(act.q.data), act.scale.data,
+                                         static_cast<std::int32_t*>(act.group_sum.data), stream);
+}
+
 void linear_fq4(const Int8Activation& act, const Fq4Weight& w, Tensor& out, cudaStream_t stream) {
     const std::int32_t k = act.q.ne[0];
     const std::int32_t t = act.q.ne[1];

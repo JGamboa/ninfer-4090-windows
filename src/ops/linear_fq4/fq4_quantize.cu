@@ -1,6 +1,7 @@
 #include "ops/linear_fq4/fq4_launch.h"
 
 #include "core/device.h"
+#include "ops/common/math.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -213,7 +214,54 @@ __global__ void __launch_bounds__(Warps * 32)
                                      group_sum);
 }
 
+template <int Warps, int MaxGroups>
+__global__ void __launch_bounds__(Warps * 32)
+    fq4_silu_mul_quantize_kernel(const __nv_bfloat16* __restrict__ gate,
+                                 const __nv_bfloat16* __restrict__ up, std::int64_t gate_stride,
+                                 std::int64_t up_stride, int k, std::int8_t* __restrict__ q,
+                                 __half* __restrict__ scale, std::int32_t* __restrict__ group_sum) {
+    __shared__ float red_max[Warps];
+    const int token  = blockIdx.x;
+    const int warp   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int groups = k >> 8;
+
+    const uint4* gt = reinterpret_cast<const uint4*>(gate + token * gate_stride);
+    const uint4* ut = reinterpret_cast<const uint4*>(up + token * up_stride);
+    float v[MaxGroups][8];
+#pragma unroll
+    for (int i = 0; i < MaxGroups; ++i) {
+        const int g = warp + i * Warps;
+        if (g < groups) {
+            float u[8];
+            unpack8(gt[g * 32 + lane], v[i]);
+            unpack8(ut[g * 32 + lane], u);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) { v[i][e] = round_bf16(silu(v[i][e]) * u[e]); }
+        }
+    }
+    quantize_units<Warps, MaxGroups>(v, groups, k, token, warp, lane, red_max, q, scale,
+                                     group_sum);
+}
+
 } // namespace
+
+void launch_fq4_silu_mul_quantize(const void* gate_bf16, const void* up_bf16,
+                                  std::int64_t gate_stride, std::int64_t up_stride, std::int32_t k,
+                                  std::int32_t tokens, std::int8_t* q, void* scale_f16,
+                                  std::int32_t* group_sum, cudaStream_t stream) {
+    const auto* gate = static_cast<const __nv_bfloat16*>(gate_bf16);
+    const auto* up   = static_cast<const __nv_bfloat16*>(up_bf16);
+    auto* scale      = static_cast<__half*>(scale_f16);
+    if (k <= 8 * 4 * 256) {
+        fq4_silu_mul_quantize_kernel<8, 4><<<tokens, 8 * 32, 0, stream>>>(
+            gate, up, gate_stride, up_stride, k, q, scale, group_sum);
+    } else {
+        fq4_silu_mul_quantize_kernel<32, 3><<<tokens, 32 * 32, 0, stream>>>(
+            gate, up, gate_stride, up_stride, k, q, scale, group_sum);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void launch_fq4_rmsnorm_quantize(const void* x_bf16, const void* weight_bf16, std::int32_t k,
                                  std::int32_t tokens, float eps, bool unit_offset, std::int8_t* q,

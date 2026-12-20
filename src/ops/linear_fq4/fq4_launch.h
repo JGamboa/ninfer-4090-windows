@@ -55,4 +55,10 @@ void launch_fq4_rmsnorm_quantize(const void* x_bf16, const void* weight_bf16, st
                                  std::int32_t tokens, float eps, bool unit_offset, std::int8_t* q,
                                  void* scale_f16, std::int32_t* group_sum, cudaStream_t stream);
 
+// gate_stride / up_stride: elements between consecutive token columns.
+void launch_fq4_silu_mul_quantize(const void* gate_bf16, const void* up_bf16,
+                                  std::int64_t gate_stride, std::int64_t up_stride, std::int32_t k,
+                                  std::int32_t tokens, std::int8_t* q, void* scale_f16,
+                                  std::int32_t* group_sum, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

@@ -370,6 +370,47 @@ int run_rmsnorm_quantize_case(std::int32_t k, std::int32_t t, bool unit_offset, 
                                 unit_offset ? "rmsnorm(1+w)+quantize" : "rmsnorm(w)+quantize");
 }
 
+// gate and up are the two row ranges of one [2K,T] tensor (the fused gate/up projection layout) or
+// two separate tensors.
+int run_silu_mul_quantize_case(std::int32_t k, std::int32_t t, bool joined, std::uint32_t seed) {
+    std::vector<float> gate = make_activation(k, t, seed);
+    std::vector<float> up   = make_activation(k, t, seed + 1000u);
+    std::mt19937 rng(seed * 104729u + 3u);
+    std::uniform_real_distribution<float> wide(-30.0F, 30.0F);
+    for (std::size_t i = 0; i < gate.size(); i += 97) gate[i] = wide(rng); // both silu tails
+    if (t > 1) { // an all-zero product token (gate == 0) keeps the scale floor path
+        std::fill_n(gate.begin() + static_cast<std::size_t>(k), k, 0.0F);
+    }
+    round_to_bf16(gate);
+
+    std::vector<double> ideal(gate.size());
+    for (std::size_t i = 0; i < gate.size(); ++i) {
+        const double gv = gate[i];
+        ideal[i]        = gv / (1.0 + std::exp(-gv)) * static_cast<double>(up[i]);
+    }
+
+    FusedActivation f = make_fused_activation(k, t);
+    if (joined) {
+        std::vector<float> both(static_cast<std::size_t>(2) * k * t);
+        for (std::int32_t tok = 0; tok < t; ++tok) {
+            std::copy_n(&gate[static_cast<std::size_t>(tok) * k], k, &both[static_cast<std::size_t>(tok) * 2 * k]);
+            std::copy_n(&up[static_cast<std::size_t>(tok) * k], k, &both[static_cast<std::size_t>(tok) * 2 * k + k]);
+        }
+        DeviceBuffer db = to_device_bf16(both);
+        Tensor gu(db.p, DType::BF16, {2 * k, t});
+        ops::silu_mul_quantize_activation_int8(gu.slice(0, 0, k), gu.slice(0, k, k), f.act, nullptr);
+        cuda_synchronize();
+    } else {
+        DeviceBuffer dg = to_device_bf16(gate);
+        DeviceBuffer du = to_device_bf16(up);
+        Tensor gt(dg.p, DType::BF16, {k, t});
+        Tensor ut(du.p, DType::BF16, {k, t});
+        ops::silu_mul_quantize_activation_int8(gt, ut, f.act, nullptr);
+        cuda_synchronize();
+    }
+    return check_fused_quantize(ideal, k, t, f.act, joined ? "silu_mul[2K]+quantize" : "silu_mul+quantize");
+}
+
 struct Case {
     std::int32_t n, k;
     std::uint32_t seed;
@@ -509,6 +550,14 @@ int main() {
     failures += run_rmsnorm_quantize_case(8192, 4, true, 47u);  // last K of the 8-warp geometry
     failures += run_rmsnorm_quantize_case(19968, 9, true, 49u); // 32-warp geometry
     failures += run_rmsnorm_quantize_case(24576, 2, false, 51u);
+
+    for (const std::int32_t t : {1, 5, 200}) {
+        failures += run_silu_mul_quantize_case(19968, t, true, 61u + t);
+    }
+    failures += run_silu_mul_quantize_case(19968, 9, false, 63u);
+    failures += run_silu_mul_quantize_case(256, 3, true, 65u);
+    failures += run_silu_mul_quantize_case(8192, 4, false, 67u);
+    failures += run_silu_mul_quantize_case(24576, 2, true, 69u);
 
     const std::vector<std::int32_t> core{1, 2, 3, 4, 8, 17, 64, 200};
     std::vector<std::int32_t> with_boundaries = core;

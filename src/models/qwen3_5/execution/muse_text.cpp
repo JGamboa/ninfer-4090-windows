@@ -3,7 +3,6 @@
 #include "ninfer/ops/logit_softcap.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
-#include "ninfer/ops/silu_mul.h"
 
 #include <stdexcept>
 
@@ -56,11 +55,9 @@ std::size_t muse_layer_workspace_bytes(const MuseLayerGeometry& g, std::int32_t 
                           + bf16_bytes(kQWidth, c) * 2U          // gate, attention out
                           + bf16_bytes(g.hidden, c)              // y
                           + bf16_bytes(2 * std::int64_t(g.intermediate), c)  // gate/up
-                          + bf16_bytes(g.intermediate, c);       // h
-    std::size_t nested = ops::linear_fq4_workspace_capacity_bytes(g.hidden, max_tokens * batch);
-    nested = std::max(nested, ops::linear_fq4_workspace_capacity_bytes(kQWidth, max_tokens * batch));
-    nested = std::max(nested, ops::linear_fq4_workspace_capacity_bytes(g.intermediate,
-                                                                       max_tokens * batch));
+                          + ops::int8_activation_bytes(g.intermediate, max_tokens * batch) +
+                          3U * 256U;                             // h (INT8)
+    std::size_t nested = ops::linear_fq4_workspace_capacity_bytes(kQWidth, max_tokens * batch);
     nested = std::max(nested, ops::muse_attention_workspace_capacity_bytes(
                                   g.sliding ? g.window : 0U, ops::MuseAttentionEnvelope{max_keys},
                                   1, max_tokens, batch));
@@ -118,21 +115,21 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
 
     // ---- feed-forward ---------------------------------------------------------------------
     ops::rmsnorm_quantize_activation_int8(x, {w.pre_feedforward_norm, g.eps, true}, act, stream);
-    Tensor h = work.alloc(DType::BF16, {g.intermediate, columns});
+    const ops::Int8Activation h = ops::int8_activation_alloc(work, g.intermediate, columns);
     if (w.gate_up.codes != nullptr) {
         Tensor gu = work.alloc(DType::BF16, {2 * g.intermediate, columns});
         ops::linear_fq4(act, w.gate_up, gu, stream);
         const Tensor gate_rows = gu.slice(0, 0, g.intermediate);
         const Tensor up_rows   = gu.slice(0, g.intermediate, g.intermediate);
-        ops::silu_mul(gate_rows, up_rows, h, stream);
+        ops::silu_mul_quantize_activation_int8(gate_rows, up_rows, h, stream);
     } else {
         Tensor gate_out = work.alloc(DType::BF16, {g.intermediate, columns});
         Tensor up_out   = work.alloc(DType::BF16, {g.intermediate, columns});
         ops::linear_fq4(act, w.mlp_gate, gate_out, stream);
         ops::linear_fq4(act, w.mlp_up, up_out, stream);
-        ops::silu_mul(gate_out, up_out, h, stream);
+        ops::silu_mul_quantize_activation_int8(gate_out, up_out, h, stream);
     }
-    ops::linear_fq4(h, w.down, y, work, stream);
+    ops::linear_fq4(h, w.down, y, stream);
     ops::rmsnorm(y, w.post_feedforward_norm, g.post_eps, true, n, stream);
     ops::residual_add(n, x, stream);
 }

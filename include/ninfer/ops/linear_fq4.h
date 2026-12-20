@@ -101,6 +101,26 @@ void rmsnorm_quantize_activation_int8(const Tensor& x, const RmsNormPrologue& no
                                       const Int8Activation& act, cudaStream_t stream);
 
 /**
+ * Op: SwiGLU activation followed by dynamic per-token symmetric INT8 activation quantization.
+ *
+ * Math: with silu_mul() semantics,
+ *     h[k,t] = BF16((gate[k,t] / (1 + exp(-gate[k,t]))) * up[k,t]),
+ *   and `act = quantize_activation_int8(h)`.
+ *
+ * Numeric: `h` is not materialized. Its evaluation is private FP32 arithmetic rounded once to
+ *   BF16 (the silu_mul() output criterion); the quantization of that BF16 value is exact with the
+ *   quantize_activation_int8() formula, including the scale and the group sums.
+ *
+ * Domain: `gate` and `up` BF16 `[K,T]`, `K % 256 == 0`, `K <= kFusedQuantizeMaxK`, `T >= 1`, each
+ *   token column dense and 16-byte aligned (dimension 0 has stride 2 bytes; dimension 1 may have
+ *   any stride that is a multiple of 16 bytes, so two row ranges of one `[2K,T]` tensor are
+ *   valid); finite values. `act` as documented on Int8Activation, not overlapping the inputs. No
+ *   workspace.
+ */
+void silu_mul_quantize_activation_int8(const Tensor& gate, const Tensor& up,
+                                       const Int8Activation& act, cudaStream_t stream);
+
+/**
  * Op: fractional-Q4 weight x INT8 activation linear projection (bias free).
  *
  * Math: for `out[n,t]`,
