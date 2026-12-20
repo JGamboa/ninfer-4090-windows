@@ -32,7 +32,8 @@ pinned Host KV retain inactive continuations under Device pressure. Active reque
 Other artifacts use the same command shape with their own path. For 35B-A3B DFlash, replace the MTP
 selection with `--spec dflash --draft-tokens 7 --lm-head-draft`. Qwen3.8-27B
 artifacts with DFlash2 companion weights also support `--spec dflash2 --draft-tokens 7`, with
-`--lm-head-draft` optional. DFlash2 accepts draft counts 1..15 and supports the same sampling,
+`--lm-head-draft` optional; Muse Glimmer 1.5 artifacts with the `dflash2` component accept
+`--spec dflash2` (text only; no `--lm-head-draft`, MTP, DFlash or n-gram). DFlash2 accepts draft counts 1..15 and supports the same sampling,
 concurrency, prefix reuse, and image/video request surfaces. It may remain combined with
 `--vision`.
 

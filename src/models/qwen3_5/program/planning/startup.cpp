@@ -5,6 +5,8 @@
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
+#include "models/muse_glimmer/dflash2/drafter.h"
+#include "models/qwen3_5/muse_geometry.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/speculative/ngram_policy.h"
@@ -127,6 +129,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     LayoutBuilder builder;
     LayoutBuilder host_builder;
     PersistentLayout out;
+    const bool muse = config.muse.has_value();
     out.decoder = qwen3_5::plan_decoder_state(
         builder, qwen3_5::DecoderStateSpec{
                      .full_attention_layers     = config.full_attention_layers,
@@ -134,7 +137,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .capacity                  = plan.capacity,
                      .kv_heads                  = dimension(config.attention->num_key_value_heads),
                      .attention_head_dim        = dimension(config.attention->head_dim),
-                     .kv_storage                = plan.kv_storage,
+                     .kv_storage                = muse ? qwen3_5::muse_global_kv_storage(plan.kv_storage)
+                                                       : plan.kv_storage,
                      .enable_mtp                = plan.features.mtp(),
                      .kv_table_rows             = static_cast<std::int32_t>(plan.max_concurrency),
                      .text_physical_page_groups = physical_pages,
@@ -172,8 +176,24 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             };
         }
     }
+    if (muse) {
+        // Sliding layers keep a BF16 ring per StateImage slot, wide enough for the widest call
+        // (a Prefill chunk or one decode column per lane).
+        state_image_spec.sliding = qwen3_5::SlidingRingStateSpec{
+            .layers   = config.sliding_attention_layers,
+            .capacity = qwen3_5::muse_ring_capacity(
+                config.muse->sliding_window,
+                std::max(static_cast<std::uint32_t>(std::max(effective_prefill_chunk, 1)),
+                         plan.speculative_backend == SpeculativeBackend::None
+                             ? 1U
+                             : plan.draft_window + 1U)),
+            .kv_heads = dimension(config.attention->num_key_value_heads),
+            .head_dim = dimension(config.attention->head_dim),
+        };
+    }
     out.state_images = qwen3_5::plan_state_image_device_pool(builder, state_image_spec);
-    if (plan.speculative_backend != SpeculativeBackend::None) {
+    // Muse Glimmer has no recurrent layers: nothing to record or fold.
+    if (plan.speculative_backend != SpeculativeBackend::None && !muse) {
         out.replay_records = plan_gdn_replay_records(
             builder,
             GdnReplayRecordSpec{
@@ -399,6 +419,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             {
                 auto stage = layout.scope();
                 scratch(layout, execution::hyper_final_workspace_bytes(parameters, first, last));
+                if (!plan.causal_scoring) {
+                    linear_scratch(layout, parameters.text.output_head, first, last);
+                }
+            }
+            return;
+        }
+        if (config.muse) {
+            // Muse: the gathered embedding rows, one layer's scratch (the wider layer kind), then
+            // the normalized hidden of the chunk with the output head's scratch.
+            {
+                auto stage = layout.scope();
+                matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+            }
+            {
+                auto stage = layout.scope();
+                scratch(layout, execution::muse_text_workspace_bytes(
+                                    config, max_width, batch_size, envelope.max_visible_keys));
+            }
+            {
+                auto stage = layout.scope();
+                matrix(layout, DType::BF16, dimension(config.hidden_size), last);
                 if (!plan.causal_scoring) {
                     linear_scratch(layout, parameters.text.output_head, first, last);
                 }
@@ -692,7 +733,29 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         }
     }
 
-    if (plan.features.masked_draft()) {
+    if (plan.features.masked_draft() && config.muse) {
+        // Muse Glimmer DFlash2: the drafter's own transient bytes, then the K+1 verify round.
+        const auto& muse = *parameters.model.config().draft->muse;
+        const auto sliding_envelope =
+            ops::SlidingWindowAttentionExecutionEnvelope{0, plan.capacity};
+        out.dflash_context = muse_glimmer::dflash2::append_context_workspace_bytes(muse, chunk);
+        for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
+             ++batch) {
+            const std::int32_t aggregate = verify * batch;
+            WorkspaceLayoutBuilder target;
+            matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
+            target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
+                        GdnWorkspacePath::ReplayRecord, batch, verify, verify, text_envelope);
+            const std::size_t accept = ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                dimension(parameters.model.resources().public_token_count), {false}, drafts,
+                drafts, batch, batch);
+            out.dflash_round = std::max(
+                {out.dflash_round, finish(target), accept,
+                 muse_glimmer::dflash2::append_context_workspace_bytes(muse, aggregate),
+                 muse_glimmer::dflash2::propose_workspace_bytes(muse, drafts, batch,
+                                                                 sliding_envelope)});
+        }
+    } else if (plan.features.masked_draft()) {
         {
             const auto* draft                  = &*parameters.model.config().draft;
             const auto dflash_context_capacity = [&](std::int32_t width, std::int32_t batch,
@@ -887,11 +950,24 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         parameters.model.config().text.full_attention_layers == 0) {
         throw std::invalid_argument("Qwen3.5 Program requires at least one full-attention layer");
     }
+    if (parameters.model.config().text.muse) {
+        // Resolves or rejects the storage before any allocation.
+        (void)qwen3_5::muse_global_kv_storage(options.kv_cache);
+        if (options.kv_host) {
+            throw std::invalid_argument("Muse Glimmer does not support host-resident KV");
+        }
+        if (options.speculative.backend != SpeculativeBackend::None &&
+            (options.speculative.backend != SpeculativeBackend::DFlash2 ||
+             options.speculative.proposal_head != ProposalHead::Full)) {
+            throw std::invalid_argument(
+                "Muse Glimmer supports DFlash2 speculative decoding over the full output head only");
+        }
+    }
     if (parameters.model.options() != models::load_options(options)) {
         throw std::invalid_argument(
             "loaded components do not match the requested execution options");
     }
-    if (parameters.draft &&
+    if (parameters.model.config().draft &&
         options.max_context > parameters.model.config().draft->max_position_embeddings) {
         throw std::invalid_argument("max_context exceeds the selected draft position capacity");
     }
@@ -976,7 +1052,7 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         break;
     case SpeculativeBackend::DFlash:
     case SpeculativeBackend::DFlash2:
-        if (!parameters.draft || (options.speculative.backend == SpeculativeBackend::DFlash2) !=
+        if (!(parameters.draft || parameters.muse_draft) || (options.speculative.backend == SpeculativeBackend::DFlash2) !=
                                      parameters.model.config().draft->dflash2.has_value()) {
             throw std::invalid_argument(
                 "selected masked draft backend is not supported by this target");

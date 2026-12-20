@@ -58,6 +58,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_a8` | `qwen3_8_27b` with `AllowA8` on the text layers' Q4/Q5 projection inputs | Optional `reference` |
 | `qwen3_8_27b_a8_mtp_q4q5` | `qwen3_8_27b_a8` with the MTP layer's projections in the Q4/Q5 mix instead of Q8 | Optional `reference` |
 | `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
+| `muse_glimmer_1_5_int4` | Meta Muse Glimmer 1.5 30B INT4 language model: exact import of `fractional_q4` (`fq4_g256_fp16`) projections, embedding and head, BF16 norms, `AllowA8` on every projection input; `--model` is the Hugging Face export directory ([Muse Glimmer model](maintainer/muse-glimmer-model.md)) | None |
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 

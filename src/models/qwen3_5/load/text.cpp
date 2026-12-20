@@ -35,12 +35,12 @@ AttentionWeights bind_attention(Bindings& b, const TextConfig& config, const std
 }
 
 DenseWeights bind_dense(Bindings& b, std::uint64_t h, std::uint64_t intermediate,
-                        const std::string& p, bool draft) {
+                        const std::string& p, bool draft, std::optional<QType> exact_format) {
     const auto input = p + (draft ? "mlp_input" : "ffn_input");
-    return {b.parameter(p + "mlp/gate", {intermediate, h}, {input}),
-            b.parameter(p + "mlp/up", {intermediate, h}, {input}),
+    return {b.parameter(p + "mlp/gate", {intermediate, h}, {input}, exact_format),
+            b.parameter(p + "mlp/up", {intermediate, h}, {input}, exact_format),
             b.parameter(p + "mlp/down", {h, intermediate},
-                        {p + (draft ? "mlp_product" : "mlp/product")})};
+                        {p + (draft ? "mlp_product" : "mlp/product")}, exact_format)};
 }
 
 namespace {
@@ -158,7 +158,47 @@ BlockWeights bind_block(Bindings& b, const TextConfig& config, const std::string
     return out;
 }
 
+namespace {
+
+TextWeights bind_muse_text(Bindings& b, const TextConfig& config, const LoadOptions& options) {
+    constexpr auto fq4 = QType::FQ4_G256_FP16;
+    const auto h       = config.hidden_size;
+    const auto& a      = config.attention.value();
+    const auto inter   = std::get<DenseConfig>(config.ffn).intermediate_size;
+    TextWeights out;
+    out.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h}, {}, fq4);
+    // The DFlash2 drafter scores its mask hidden states with this head (Use dflash2/final_hidden).
+    std::vector<std::string> head_inputs{"text/final_hidden"};
+    if (options.dflash2()) { head_inputs.push_back("dflash2/final_hidden"); }
+    out.output_head = b.parameter("text/output_head", {config.vocab_size, h},
+                                  std::move(head_inputs), fq4);
+    out.final_norm      = b.direct("text/final_norm", {h});
+    out.muse_layers.reserve(config.num_hidden_layers);
+    for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+        const auto p = "text/layers/" + std::to_string(i) + "/";
+        MuseBlockWeights w;
+        w.input_norm           = b.direct(p + "input_norm", {h});
+        w.query = b.parameter(p + "attention/query", {a.query_width(), h}, {p + "mixer_input"}, fq4);
+        w.key   = b.parameter(p + "attention/key", {a.key_width(), h}, {p + "mixer_input"}, fq4);
+        w.value = b.parameter(p + "attention/value", {a.key_width(), h}, {p + "mixer_input"}, fq4);
+        w.gate  = b.parameter(p + "attention/gate", {a.query_width(), h}, {p + "mixer_input"}, fq4);
+        w.output = b.parameter(p + "attention/output", {h, a.query_width()},
+                               {p + "attention/gated_output"}, fq4);
+        w.post_attention_norm  = b.direct(p + "post_attention_norm", {h});
+        w.pre_feedforward_norm = b.direct(p + "pre_feedforward_norm", {h});
+        w.mlp_gate = b.parameter(p + "mlp/gate", {inter, h}, {p + "ffn_input"}, fq4);
+        w.mlp_up   = b.parameter(p + "mlp/up", {inter, h}, {p + "ffn_input"}, fq4);
+        w.mlp_down = b.parameter(p + "mlp/down", {h, inter}, {p + "mlp/product"}, fq4);
+        w.post_feedforward_norm = b.direct(p + "post_feedforward_norm", {h});
+        out.muse_layers.push_back(w);
+    }
+    return out;
+}
+
+} // namespace
+
 TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& options) {
+    if (config.muse) { return bind_muse_text(b, config, options); }
     TextWeights out;
     // Qwen4 keeps the embedding in pinned host memory that the gather kernels read over PCIe: one
     // row per token, so decode, prefill and the MTP draft cost the same as with a device copy (see

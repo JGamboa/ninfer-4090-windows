@@ -4,6 +4,7 @@
 #include "models/qwen3_5/execution/linear.h"
 #include "core/startup.h"
 #include "core/device.h"
+#include "ninfer/ops/logit_softcap.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/target_logprobs.h"
 
@@ -214,7 +215,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                        state_images->linear().all_layers_view());
         }
     }
-    if (replay_records.has_value() != (speculative_backend != SpeculativeBackend::None) ||
+    if (replay_records.has_value() != (speculative_backend != SpeculativeBackend::None &&
+                                       !parameters.model.config().text.muse) ||
         replay_fold.has_value() != replay_records.has_value()) {
         throw std::logic_error("ReplaySSM records do not match the sequence plan");
     }
@@ -457,6 +459,10 @@ CausalScore ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
             Tensor hidden     = score_hidden->slice(1, 0, columns);
             execution::project(hidden, parameters.text.output_head, logits, work,
                                     device.stream);
+            if (const auto& muse = parameters.model.config().text.muse) {
+                ops::logit_softcap(logits, muse->output_multiplier, muse->logit_softcap,
+                                   device.stream);
+            }
             CUDA_CHECK(cudaMemcpyAsync(target_ids.data, staged_targets.data(), target_ids.bytes(),
                                                     cudaMemcpyHostToDevice, device.stream));
             ops::target_logprobs(logits, target_ids,
@@ -496,7 +502,8 @@ CausalScore ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
             const std::uint32_t nominal = std::min(prefill_chunk, predictor_count - cursor);
             execution::PrefillContext schedule_state{
                 {device, parameters, work, state_images->linear(), nullptr, io, prefill_hidden,
-                 prefill_chunk, proposal_head, qwen4_runtime.get()},
+                 prefill_chunk, proposal_head, qwen4_runtime.get(), nullptr,
+                 state_images->sliding()},
                 decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
                 {},
                 decoder->text_kv,

@@ -69,7 +69,10 @@ inline SnapshotKvProfile snapshot_kv_profile(KvCacheStorage storage) {
         (mode.e8_lattice ? kKvFlagE8Lattice : 0U) | (mode.e8_root ? kKvFlagE8Root : 0U);
     switch (storage) {
     case KvCacheStorage::BFloat16:
+    case KvCacheStorage::MuseBFloat16:
         return {DType::BF16, 0, flags};
+    case KvCacheStorage::Int4Group32:
+        return {DType::U8, 32, flags};
     case KvCacheStorage::Fp8E4M3Row256:
         return {DType::FP8_E4M3FN, kKvFp8QuantGroup, flags};
     case KvCacheStorage::Int8Group64:
@@ -728,7 +731,7 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
         throw std::invalid_argument("session snapshot ledger does not match its depth");
     }
     for (const TokenId id : ledger) {
-        if (id < 0 || id >= static_cast<TokenId>(qwen3_5::kTokenDomain)) {
+        if (id < 0 || id >= static_cast<TokenId>(parameters.model.resources().public_token_count)) {
             throw std::invalid_argument("session snapshot ledger token is out of domain");
         }
     }

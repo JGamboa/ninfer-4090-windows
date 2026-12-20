@@ -64,6 +64,26 @@ table consumes it today: `ple_dequantize` decodes gathered rows on the device. N
 it. The ternary format `t5_g128_fp16` is specified in the
 [Bonsai ternary design](bonsai-ternary-design.md).
 
+The fractional-offset weight format is:
+
+| Canonical name | Code | Group | Group scale | Group offset |
+|---|---|---:|---|---|
+| `fq4_g256_fp16` | unsigned 4-bit `q` in `[0, 15]` | 256 along K | binary16 | binary16 |
+
+`fq4_g256_fp16` is Meta's `fractional_q4` (Muse Glimmer INT4 checkpoints). A logical element is
+`W[n,k] = (q[n,k] + offset[n,g]) * scale[n,g]`, `g = k / 256`, evaluated in FP32 (`q` and the
+offset are added first, then multiplied by the scale; the checkpoint states that this equals the
+trained BF16 value bit for bit after one BF16 rounding). The offset is the fractional zero point
+`fp16(low / scale)`, positive or negative. `scale` must be a positive finite binary16 value
+(the encoder's floor is 2^-24); the offset must be finite. Every code is valid. `K % 256 == 0`
+(no partial group). The scale and offset of a group are stored as one little-endian 32-bit word
+`fp16_bits(scale) | fp16_bits(offset) << 16` (`fq4_row_k256_v1`, 4.125 bits per weight). The
+format is specified only together with its activation: the weights are trained and exported for
+dynamic per-token symmetric INT8 activations, so every Use of a parameter stored in this format
+must grant at least `AllowA8`; the converter and the loader reject `A16Only`. Consumers: the
+`linear_fq4` Op (reached through `ops::linear` for a native Weight) and the fq4 branch of
+`ops::embedding` ([Muse INT4 linear](muse-int4-linear.md)).
+
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
 [`src/artifact/formats.cpp`](../../src/artifact/formats.cpp). Additional formats need an explicit
@@ -146,7 +166,8 @@ One format may have more than one deliberately supported layout, but every layou
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
 `block_scale_k16_m128x4_v1` for `nvfp4`, and `row_scale_v1` for
-`fp8_e4m3fn_row_bf16`, and `iq4_nl_row_v1` for `iq4_nl_g32_fp16`. Their byte order, plane packing,
+`fp8_e4m3fn_row_bf16`, `iq4_nl_row_v1` for `iq4_nl_g32_fp16`, and `fq4_row_k256_v1` for
+`fq4_g256_fp16`. Their byte order, plane packing,
 padding, swizzle, divisor placement, and alignment rules belong to the layout registry, not to the
 numeric formats.
 

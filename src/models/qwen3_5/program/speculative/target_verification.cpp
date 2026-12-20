@@ -8,10 +8,14 @@ namespace ninfer::models::qwen3_5::execution {
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           ops::CausalAttentionExecutionEnvelope envelope) {
-    if (frame.replay_records == nullptr) {
+    if (execution.parameters.model.config().text.muse) {
+        // Sliding rings and the paged KV need no recurrent record: a rejected column is rewritten
+        // by the next round before anything reads it.
+    } else if (frame.replay_records == nullptr) {
         throw std::logic_error("speculative target verify has no ReplaySSM record storage");
+    } else {
+        card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);
     }
-    card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);
     if (frame.feature_sink != nullptr) {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,

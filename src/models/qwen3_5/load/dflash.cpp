@@ -8,11 +8,15 @@ DraftWeights bind_draft(Bindings& b, const DraftConfig& config, const TextConfig
     const auto q = config.attention.query_width();
     const auto k = config.attention.key_width();
     const auto d = config.attention.head_dim;
+    // The Muse drafter stores its projections as fractional Q4 (and only those: the convolution,
+    // selector and norm tensors are BF16 and keep the native detection below).
+    const std::optional<QType> matrix =
+        config.muse ? std::optional<QType>(QType::FQ4_G256_FP16) : std::nullopt;
     DraftWeights out;
     out.feature_projection = b.parameter(
         component + "/feature_projection",
         {h, artifact::checked_mul(config.target_layer_ids.size(), h, "target features")},
-        {component + "/target_features"});
+        {component + "/target_features"}, matrix);
     out.context_norm    = b.direct(component + "/context_norm", {h});
     out.final_norm      = b.direct(component + "/final_norm", {h});
     out.token_embedding = weights.token_embedding;
@@ -24,20 +28,20 @@ DraftWeights bind_draft(Bindings& b, const DraftConfig& config, const TextConfig
         layer.input_norm          = b.direct(p + "input_norm", {h});
         layer.post_attention_norm = b.direct(p + "post_attention_norm", {h});
         layer.attention.query =
-            b.parameter(p + "attention/query", {q, h}, {p + "query_projection_input"});
+            b.parameter(p + "attention/query", {q, h}, {p + "query_projection_input"}, matrix);
         layer.attention.key =
-            b.parameter(p + "attention/key", {k, h}, {p + "query_projection_input"});
+            b.parameter(p + "attention/key", {k, h}, {p + "query_projection_input"}, matrix);
         layer.attention.value =
-            b.parameter(p + "attention/value", {k, h}, {p + "query_projection_input"});
+            b.parameter(p + "attention/value", {k, h}, {p + "query_projection_input"}, matrix);
         layer.attention.context_key =
-            b.parameter(p + "attention/context_key", {k, h}, {component + "/context_input"});
+            b.parameter(p + "attention/context_key", {k, h}, {component + "/context_input"}, matrix);
         layer.attention.context_value =
-            b.parameter(p + "attention/context_value", {k, h}, {component + "/context_input"});
+            b.parameter(p + "attention/context_value", {k, h}, {component + "/context_input"}, matrix);
         layer.attention.query_norm = b.direct(p + "attention/query_norm", {d});
         layer.attention.key_norm   = b.direct(p + "attention/key_norm", {d});
         layer.attention.output =
-            b.parameter(p + "attention/output", {h, q}, {p + "attention_output"});
-        layer.mlp = bind_dense(b, h, config.intermediate_size, p, true);
+            b.parameter(p + "attention/output", {h, q}, {p + "attention_output"}, matrix);
+        layer.mlp = bind_dense(b, h, config.intermediate_size, p, true, matrix);
         out.layers.push_back(std::move(layer));
     }
     if (config.dflash2) { bind_dflash2(b, out, config, target); }

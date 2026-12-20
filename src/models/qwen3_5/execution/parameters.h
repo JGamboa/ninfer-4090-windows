@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/qwen3_5/execution/muse_text.h"
+#include "models/muse_glimmer/dflash2/drafter.h"
 #include "models/qwen3_5/model.h"
 #include "ninfer/ops/ple.h" // PleTable
 #include "ninfer/ops/weight_input.h"
@@ -96,6 +98,9 @@ struct TextParameters {
     Tensor final_norm; // empty for Qwen4
     std::vector<BlockParameters> layers;
     std::optional<GatedResidualParameters> final_residual; // Qwen4 only
+    // Muse Glimmer only (`layers` is then empty): the weights of each layer as the Ops see them.
+    // gate_up is the fused gate/up bank when the two rows are adjacent in one parent.
+    std::vector<MuseLayerWeights> muse_layers;
 };
 
 // The MTP layer's Q/K/gate/V projection. `complete` is the whole projection of the decode
@@ -176,6 +181,13 @@ struct DraftParameters {
     LinearParameters output_head;
 };
 
+// The Muse Glimmer DFlash2 drafter as models/muse_glimmer/dflash2 executes it: its own weights, and
+// the target's embedding table and output head it reads (borrowed from `text`).
+struct MuseDraftParameters {
+    muse_glimmer::dflash2::Weights weights;
+    muse_glimmer::dflash2::TargetOperands target;
+};
+
 struct ProposalParameters {
     LinearParameters head;
     std::optional<Tensor> token_ids;
@@ -198,6 +210,7 @@ public:
     std::optional<MtpParameters> mtp;
     std::optional<VisionParameters> vision;
     std::optional<DraftParameters> draft;
+    std::optional<MuseDraftParameters> muse_draft; // Muse Glimmer target; `draft` is then empty
     std::optional<ProposalParameters> proposal;
 };
 

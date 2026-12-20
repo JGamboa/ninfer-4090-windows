@@ -42,6 +42,8 @@ struct ExecutionCore {
     const Qwen4Runtime* qwen4 = nullptr;
     // Weight read-ahead lanes of a dense model's decode passes; null for a pass that has none.
     ReadAheadLanes* read_ahead = nullptr;
+    // Muse Glimmer sliding-window K/V rings (one slot per StateImage slot); null for other models.
+    CyclicKVCache* sliding = nullptr;
 };
 
 struct PrefillContext {

@@ -3,6 +3,8 @@
 
 
 #include "core/arena.h"
+#include "core/cyclic_kv_cache.h"
+#include "models/qwen3_5/execution/muse_text.h"
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
 #include "core/linear_attention_state.h"
@@ -117,6 +119,10 @@ public:
     // Qwen4 runtime.
     void set_read_ahead(ReadAheadLanes* lanes) noexcept { read_ahead_ = lanes; }
 
+    // Muse Glimmer: the sliding-window K/V rings (one slot per StateImage slot, owned by the
+    // Program's StateImage pool); required for a Muse model, ignored otherwise.
+    void set_muse_rings(CyclicKVCache* rings) noexcept { muse_rings_ = rings; }
+
     void set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot);
     void set_gdn_state_action(GdnStateAction action, const GdnReplayRecords* replay_records);
 
@@ -178,6 +184,34 @@ private:
     [[nodiscard]] bool mtp_enabled() const noexcept {
         return mtp_kv_.valid() || batch_mtp_kv_ != nullptr;
     }
+
+    // Muse Glimmer (muse_context.cpp). Prefill advances one chunk; the ring slot is the
+    // destination StateImage slot, the global block-table row is io_.text_kv_table_row.
+    [[nodiscard]] MuseLayerGeometry muse_geometry(std::size_t layer) const;
+    [[nodiscard]] ops::MuseKvCacheView muse_cache_view(std::size_t layer) const;
+    void muse_run_layers(Tensor& x, std::int32_t tokens, std::int32_t batch,
+                         const Tensor& positions, const Tensor& ring_rows, const Tensor& kv_rows,
+                         std::uint32_t max_keys, const Tensor* valid_columns = nullptr,
+                         DFlashFeatureSink* sink = nullptr);
+    void muse_embed(const Tensor& ids, Tensor& x);
+    void muse_head(const Tensor& normalized, Tensor& logits);
+    [[nodiscard]] PrefillChunkResult muse_prefill(std::span<const int> ids, std::uint32_t base,
+                                                  bool finalize_at_end,
+                                                  DFlashFeatureSink* sink = nullptr);
+    // One speculative verify block of W = ids.ne[0] columns per row through the Muse layers:
+    // hidden [H,W,B] is the final-norm output, logits [V,W,B] the soft-capped head, target_tokens
+    // the per-column argmax. `ring_rows` are the StateImage slots of the rows' sliding rings
+    // (already materialized: source == destination). Columns t >= valid_columns[b] do not write any
+    // cache. With a sink, the residual stream after every tapped layer is published to it.
+    void muse_verify_batch(const Tensor& ids, const Tensor& cache_positions,
+                           const Tensor& valid_columns, const Tensor& kv_table_rows,
+                           const Tensor& ring_rows, ops::CausalAttentionExecutionEnvelope envelope,
+                           Tensor& hidden, Tensor& logits, Tensor& target_tokens,
+                           DFlashFeatureSink* sink);
+    void muse_decode_batch(const Tensor& ids, const Tensor& cache_positions,
+                           const Tensor& kv_table_rows, const Tensor& state_destination_slots,
+                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
+                           Tensor& logits);
 
     // Causal attention over the dense route (append + attend) for [D,Hq,T] operands.
     void dense_causal_attention(const Tensor& qn, const Tensor& kn, const Tensor& v, Tensor& a,
@@ -320,6 +354,13 @@ private:
     // True while the draft's hyper block runs: attention then addresses the MTP cache and its
     // index plane instead of the Main layer `fidx`.
     bool mtp_block_ = false;
+    CyclicKVCache* muse_rings_ = nullptr;
+    std::int64_t muse_probe_position_ = 0;
 };
+
+// Transient workspace of a Muse text pass (one layer's scratch at the wider of the two layer
+// kinds) for `tokens` columns per row, `batch` rows and at most `max_keys` visible keys.
+[[nodiscard]] std::size_t muse_text_workspace_bytes(const TextConfig& config, std::int32_t tokens,
+                                                    std::int32_t batch, std::uint32_t max_keys);
 
 } // namespace ninfer::models::qwen3_5::execution

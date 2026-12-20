@@ -182,6 +182,24 @@ void require_fp8_metadata(const Weight& table, const Tensor& out) {
     (void)detail::validate_fp8_weight(table, "embedding");
 }
 
+void require_fq4_metadata(const Weight& table, const Tensor& out) {
+    if (table.layout != QuantLayout::Fq4RowK256) {
+        throw std::invalid_argument("embedding: FQ4_G256_FP16 table must be Fq4RowK256");
+    }
+    require_weight_2d(table);
+    if (table.shape[1] % 256 != 0 || table.shape[1] != out.ne[0] || table.group != 256) {
+        throw std::invalid_argument("embedding: FQ4_G256_FP16 table d must be a multiple of 256 "
+                                    "and match out.ne[0]");
+    }
+    if (table.qdata == nullptr || table.scales == nullptr) {
+        throw std::invalid_argument("embedding: FQ4_G256_FP16 planes must be non-null");
+    }
+    if ((reinterpret_cast<std::uintptr_t>(out.data) & 3u) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(table.scales) & 3u) != 0) {
+        throw std::invalid_argument("embedding: FQ4 output and scale plane must be 4-byte aligned");
+    }
+}
+
 bool is_empty_T(const Tensor& ids, const Tensor& out) { return ids.ne[0] == 0 || out.ne[1] == 0; }
 
 void require_non_empty_tensors(const Tensor& ids, const Tensor& out) {
@@ -232,6 +250,12 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
         if (is_empty_T(ids, out)) { return; }
         require_non_empty_tensors(ids, out);
         detail::embed_gather_fp8_launch(ids, table, out, stream);
+        break;
+    case QType::FQ4_G256_FP16:
+        require_fq4_metadata(table, out);
+        if (is_empty_T(ids, out)) { return; }
+        require_non_empty_tensors(ids, out);
+        detail::embed_gather_fq4_launch(ids, table, out, stream);
         break;
     case QType::T5_G128_FP16:
         require_weight_2d(table);

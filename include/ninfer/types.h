@@ -38,6 +38,11 @@ enum class KvCacheStorage : std::uint8_t {
     Fp8E4M3Row256,
     Nvfp4Group16,
     Fp8KeyNvfp4Value,
+    // Muse Glimmer global-layer KV (head_dim 128). MuseBFloat16 stores V as BF16 (BFloat16 above
+    // stores V as FP16); Int4Group32 is the affine INT4 profile of docs/maintainer/muse-attention.md
+    // (one FP16 scale/offset pair per 32 dims). A Muse model resolves BFloat16 to MuseBFloat16.
+    MuseBFloat16,
+    Int4Group32,
 };
 
 enum class EnginePurpose : std::uint8_t {

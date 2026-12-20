@@ -16,6 +16,7 @@ The storage registry contains exactly these identities:
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `iq4_nl_row_v1` | tensor layout | `iq4_nl_g32_fp16` | rank 2 `[N,K]`, `K % 32 == 0` | 256 bytes |
+| `fq4_row_k256_v1` | tensor layout | `fq4_g256_fp16` | rank 2 `[N,K]`, `K % 256 == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
@@ -340,6 +341,28 @@ bytes `2..17` the codes `qs`. The code of block element `j` (`0 <= j < 32`) is t
 `levels[code] * d` ([`tensor-formats.md`](tensor-formats.md)). Keeping the scale next to its codes
 makes one row (the PLE table's 128-value rows are 4 blocks = 72 bytes) a single contiguous range
 for the host gather. The layout is not a Linear weight layout: native Weight views reject it.
+
+### 5.2 `fq4_row_k256_v1`
+
+`fq4_row_k256_v1` stores rank-two `fq4_g256_fp16` matrices `[N,K]` with `K % 256 == 0` as two
+planes:
+
+```text
+code_row_bytes   = K / 2
+scale_row_bytes  = K / 256 * 4
+code_plane_bytes = N * code_row_bytes
+scale_offset     = align_up(code_plane_bytes, 256)
+payload_bytes    = scale_offset + N * scale_row_bytes
+```
+
+The code plane holds row `n` at `n * code_row_bytes`; byte `j` of the row carries the code of
+column `2j` in its low nibble and of column `2j + 1` in its high nibble (this is the Muse
+checkpoint's `weight_packed` byte for byte). The group plane holds one little-endian `uint32` per
+`(n, g)` at `scale_offset + (n * K / 256 + g) * 4`: the binary16 bits of the scale in bits 15:0
+and of the offset in bits 31:16. The bytes between the planes are zero. A concatenation of
+projections along `N` (the converter packs attention q/k/v/gate and the MLP gate/up this way) is a
+plain row concatenation of both planes; a complete-row region of the parent is a native Weight
+whose `qdata` and `scales` point at its rows (`scale_dtype = I32`, `scale_nb = {4, K/256*4}`).
 
 ## 6. `raw_bytes_v1`
 

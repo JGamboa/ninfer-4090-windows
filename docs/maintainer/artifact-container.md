@@ -321,6 +321,7 @@ group size、scale 类型和解码规则直接由该 codec 定义。
 | fp8_e4m3fn_row_bf16 | E4M3FN codes，每行一个 BF16 multiplier |
 | fp8_e4m3fn | 直接 word：原始 E4M3FN 位型，不带 scale；multiplier 另作 bf16 参数绑定 |
 | iq4_nl_g32_fp16 | 4-bit 非线性码表索引（llama.cpp `kvalues_iq4nl`），G32，每块一个 FP16 multiplier |
+| fq4_g256_fp16 | 无符号 4-bit codes，G256，每组一个 FP16 scale 与一个 FP16 fractional offset（Muse `fractional_q4`）；所有 Use 至少 `AllowA8` |
 
 量化名字末尾的 FP16/BF16 表示 scale 类型。激活计算许可在 uses 中表达。
 Code 范围、特殊浮点值、舍入与精确重建按[数值合同](tensor-formats.md)解释。
@@ -338,6 +339,7 @@ Code 范围、特殊浮点值、舍入与精确重建按[数值合同](tensor-fo
 | block_scale_k16_m128x4_v1 | nvfp4，`N%128=0`、`K%64=0` | 256 |
 | row_scale_v1 | fp8_e4m3fn_row_bf16，正 rank-2 `[N,K]` | 256 |
 | iq4_nl_row_v1 | iq4_nl_g32_fp16，正 rank-2 `[N,K]`，`K%32=0` | 256 |
+| fq4_row_k256_v1 | fq4_g256_fp16，正 rank-2 `[N,K]`，`K%256=0` | 256 |
 | raw_bytes_v1 | Resource，非空字节串 | 1 |
 
 Byte packing、planes、内部 padding、swizzle 和 encoded-size 公式由

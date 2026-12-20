@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/load_options.h"
+#include "models/muse_glimmer/dflash2/config.h"
 #include "models/registry.h"
 
 #include <array>
@@ -19,7 +20,9 @@ struct Directory;
 
 namespace ninfer::models::qwen3_5 {
 
-enum class MixerKind { FullAttention, LinearAttention };
+// Muse Glimmer: SlidingAttention is a RoPE sliding-window layer over a per-lane BF16 ring,
+// FullAttention is a global NoPE layer over the paged KV pool.
+enum class MixerKind { FullAttention, LinearAttention, SlidingAttention };
 enum class DraftAttentionKind { FullAttention, SlidingAttention };
 
 struct AttentionConfig {
@@ -133,6 +136,20 @@ struct MoeConfig {
     std::uint32_t shared_expert_intermediate_size = 0;
 };
 
+// Muse Glimmer 1.5 text model (dense, attention-only; docs/maintainer/muse-glimmer-model.md).
+// The checkpoint's four layer norms are centered ((1 + w) gain); input/pre-FFN use
+// TextConfig::rms_norm_eps, the two post norms use post_norm_eps. The projection geometry is the
+// fixed D=128 / Hq=32 / Hkv=2 profile of the muse_attention Ops, validated at parse time.
+struct MuseConfig {
+    std::uint32_t sliding_window = 0;
+    float rope_theta             = 0; // sliding layers only; global layers are NoPE
+    float qk_scale_factor        = 0; // multiplies the normalized query only
+    float post_norm_eps          = 0;
+    // logits = softcap * tanh(output_multiplier * head_output / softcap)
+    float output_multiplier = 0;
+    float logit_softcap     = 0;
+};
+
 struct TextConfig {
     Architecture architecture             = Architecture::Qwen3_5;
     std::uint32_t hidden_size             = 0;
@@ -145,12 +162,16 @@ struct TextConfig {
     std::vector<std::uint32_t> compact_layer_indices;
     std::uint32_t full_attention_layers   = 0;
     std::uint32_t linear_attention_layers = 0;
+    std::uint32_t sliding_attention_layers = 0; // Muse: index space of compact_layer_indices
     std::optional<AttentionConfig> attention;
     std::optional<RopeConfig> rope_parameters;
     std::optional<GdnConfig> gdn;
     std::variant<DenseConfig, MoeConfig> ffn;
     std::optional<PrismHadamardConfig> prism_hadamard;
     OutputGate gdn_output_gate = OutputGate::SiLU;
+
+    // Muse Glimmer only.
+    std::optional<MuseConfig> muse;
 
     // Qwen4 only.
     std::optional<HyperConnectionConfig> hyper_connection;
@@ -209,6 +230,9 @@ struct DraftConfig {
     std::vector<std::uint32_t> target_layer_ids;
     std::uint32_t mask_token_id = 0;
     std::optional<DFlash2Config> dflash2;
+    // Muse Glimmer drafter (fractional-Q4, executed by models/muse_glimmer/dflash2): the validated
+    // component config. The fields above describe the same geometry for the generic planners.
+    std::optional<muse_glimmer::dflash2::Config> muse;
 
     [[nodiscard]] std::uint32_t local_layer_count() const noexcept {
         return static_cast<std::uint32_t>(std::count(layer_types.begin(), layer_types.end(),

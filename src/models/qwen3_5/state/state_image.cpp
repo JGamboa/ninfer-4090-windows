@@ -64,6 +64,13 @@ bool same_ple_spec(const std::optional<PleStateSpec>& left,
                      left->window == right->window);
 }
 
+bool same_sliding_spec(const std::optional<SlidingRingStateSpec>& left,
+                       const std::optional<SlidingRingStateSpec>& right) noexcept {
+    if (left.has_value() != right.has_value()) { return false; }
+    return !left || (left->layers == right->layers && left->capacity == right->capacity &&
+                     left->kv_heads == right->kv_heads && left->head_dim == right->head_dim);
+}
+
 bool same_region(const LayoutRegion& left, const LayoutRegion& right) noexcept {
     return left.offset == right.offset && left.bytes == right.bytes &&
            left.alignment == right.alignment;
@@ -90,20 +97,31 @@ bool same_host_layout(const StateImageHostLayout& left,
            same_ple_spec(left.spec.ple, right.spec.ple) &&
            same_optional_region(left.ple_conv, right.ple_conv) &&
            left.ple_conv_layer_bytes == right.ple_conv_layer_bytes &&
+           same_sliding_spec(left.spec.sliding, right.spec.sliding) &&
+           same_optional_region(left.sliding_k, right.sliding_k) &&
+           same_optional_region(left.sliding_v, right.sliding_v) &&
+           left.sliding_layer_bytes == right.sliding_layer_bytes &&
            left.image_bytes == right.image_bytes;
 }
 
 StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
-    if (spec.linear.layers == 0 || spec.linear.conv_channels <= 0 || spec.linear.conv_width <= 0 ||
-        spec.linear.value_heads <= 0 || spec.linear.value_head_dim <= 0 ||
-        spec.linear.key_head_dim <= 0 || spec.linear.slot_count <= 0 ||
-        (spec.linear.conv_dtype != DType::BF16 && spec.linear.conv_dtype != DType::FP32) ||
-        spec.hidden <= 0) {
+    // layers == 0 is a model without Linear Attention: only the slot count is meaningful.
+    const bool linear_geometry_ok =
+        spec.linear.layers == 0 ||
+        (spec.linear.conv_channels > 0 && spec.linear.conv_width > 0 &&
+         spec.linear.value_heads > 0 && spec.linear.value_head_dim > 0 &&
+         spec.linear.key_head_dim > 0 &&
+         (spec.linear.conv_dtype == DType::BF16 || spec.linear.conv_dtype == DType::FP32));
+    if (!linear_geometry_ok || spec.linear.slot_count <= 0 || spec.hidden <= 0) {
         throw std::invalid_argument("StateImage host geometry is invalid");
     }
     if (spec.dflash_local && (spec.dflash_local->layers == 0 || spec.dflash_local->kv_heads <= 0 ||
                               spec.dflash_local->head_dim <= 0)) {
         throw std::invalid_argument("StateImage host DFlash geometry is invalid");
+    }
+    if (spec.sliding && (spec.sliding->layers == 0 || spec.sliding->capacity == 0 ||
+                         spec.sliding->kv_heads <= 0 || spec.sliding->head_dim <= 0)) {
+        throw std::invalid_argument("StateImage host sliding ring geometry is invalid");
     }
     if (spec.ple && (spec.ple->layers == 0 || spec.ple->channels <= 0 || spec.ple->window <= 0)) {
         throw std::invalid_argument("StateImage host PLE geometry is invalid");
@@ -112,21 +130,23 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
     LayoutBuilder builder;
     StateImageHostLayout host;
     host.spec = spec;
-    const Tensor conv_slot(nullptr, spec.linear.conv_dtype,
-                           {spec.linear.conv_channels, spec.linear.conv_width});
-    const Tensor recurrent_slot(
-        nullptr, DType::FP32,
-        {spec.linear.key_head_dim, spec.linear.value_head_dim, spec.linear.value_heads});
     const Tensor hidden_slot(nullptr, DType::BF16, {spec.hidden});
-    host.linear_conv_layer_bytes = conv_slot.bytes();
-    host.linear_conv = builder.add(checked_mul(host.linear_conv_layer_bytes, spec.linear.layers,
-                                               "StateImage host convolution bytes overflow"),
-                                   kStateImageAlignment, "StateImage host convolution");
-    host.linear_recurrent_layer_bytes = recurrent_slot.bytes();
-    host.linear_recurrent =
-        builder.add(checked_mul(host.linear_recurrent_layer_bytes, spec.linear.layers,
-                                "StateImage host recurrent bytes overflow"),
-                    kStateImageAlignment, "StateImage host recurrent");
+    if (spec.linear.layers != 0) {
+        const Tensor conv_slot(nullptr, spec.linear.conv_dtype,
+                               {spec.linear.conv_channels, spec.linear.conv_width});
+        const Tensor recurrent_slot(
+            nullptr, DType::FP32,
+            {spec.linear.key_head_dim, spec.linear.value_head_dim, spec.linear.value_heads});
+        host.linear_conv_layer_bytes = conv_slot.bytes();
+        host.linear_conv = builder.add(checked_mul(host.linear_conv_layer_bytes, spec.linear.layers,
+                                                   "StateImage host convolution bytes overflow"),
+                                       kStateImageAlignment, "StateImage host convolution");
+        host.linear_recurrent_layer_bytes = recurrent_slot.bytes();
+        host.linear_recurrent =
+            builder.add(checked_mul(host.linear_recurrent_layer_bytes, spec.linear.layers,
+                                    "StateImage host recurrent bytes overflow"),
+                        kStateImageAlignment, "StateImage host recurrent");
+    }
     host.continuation_hidden = builder.add(hidden_slot.bytes(), kStateImageAlignment,
                                            "StateImage host continuation hidden");
     if (spec.dflash_local) {
@@ -150,6 +170,21 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
         host.ple_conv = builder.add(checked_mul(host.ple_conv_layer_bytes, spec.ple->layers,
                                                 "StateImage host PLE bytes overflow"),
                                     kStateImageAlignment, "StateImage host PLE convolution");
+    }
+    if (spec.sliding) {
+        const Tensor ring_slot(
+            nullptr, DType::BF16,
+            {spec.sliding->head_dim,
+             static_cast<std::int32_t>(padded_dflash_capacity(spec.sliding->capacity)),
+             spec.sliding->kv_heads});
+        host.sliding_layer_bytes = ring_slot.bytes();
+        const std::size_t component_bytes =
+            checked_mul(host.sliding_layer_bytes, spec.sliding->layers,
+                        "StateImage host sliding ring bytes overflow");
+        host.sliding_k =
+            builder.add(component_bytes, kStateImageAlignment, "StateImage host sliding K");
+        host.sliding_v =
+            builder.add(component_bytes, kStateImageAlignment, "StateImage host sliding V");
     }
     host.image_bytes = builder.finish(kStateImageAlignment, "StateImage host image");
     return host;
@@ -184,6 +219,11 @@ StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
             plan_cyclic_kv_cache(builder, dflash.layers, dflash.capacity, dflash.kv_heads,
                                  dflash.head_dim, spec.linear.slot_count);
     }
+    if (spec.sliding) {
+        const SlidingRingStateSpec& ring = *spec.sliding;
+        out.sliding = plan_cyclic_kv_cache(builder, ring.layers, ring.capacity, ring.kv_heads,
+                                           ring.head_dim, spec.linear.slot_count, DType::BF16);
+    }
     if (spec.ple) {
         out.ple_conv = builder.add_tensor(
             DType::BF16,
@@ -215,8 +255,20 @@ TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
     if (layout.ple_conv) {
         payload = checked_add(payload, layout.ple_conv->bytes, "StateImage transfer payload overflow");
     }
+    if (layout.sliding_k) {
+        if (!layout.spec.sliding || !layout.sliding_v) {
+            throw std::invalid_argument("StateImage sliding transfer layout is incomplete");
+        }
+        const std::size_t component_bytes =
+            checked_mul(layout.sliding_layer_bytes, layout.spec.sliding->layers,
+                        "StateImage transfer payload overflow");
+        payload = checked_add(
+            payload, checked_mul(component_bytes, 2U, "StateImage transfer payload overflow"),
+            "StateImage transfer payload overflow");
+    }
     const std::uint64_t operations =
         2ULL * layout.spec.linear.layers + 1ULL +
+        (layout.spec.sliding ? 2ULL * layout.spec.sliding->layers : 0ULL) +
         (layout.spec.dflash_local ? 2ULL * layout.spec.dflash_local->layers : 0ULL) +
         (layout.spec.ple ? layout.spec.ple->layers : 0ULL);
     if (operations > std::numeric_limits<std::uint32_t>::max()) {
@@ -312,7 +364,18 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing, const StateImageD
     if (layout.ple_conv.has_value() != host_layout_.spec.ple.has_value()) {
         throw std::invalid_argument("StateImage PLE layout is inconsistent");
     }
+    if (layout.sliding.has_value() != host_layout_.spec.sliding.has_value()) {
+        throw std::invalid_argument("StateImage sliding ring layout is inconsistent");
+    }
     StateImageSpec device_spec{.linear = layout.linear.spec, .hidden = continuation_hidden_.ne[0]};
+    if (layout.sliding) {
+        device_spec.sliding = SlidingRingStateSpec{
+            .layers   = static_cast<std::uint32_t>(layout.sliding->k.size()),
+            .capacity = layout.sliding->capacity,
+            .kv_heads = layout.sliding->num_kv_heads,
+            .head_dim = layout.sliding->head_dim,
+        };
+    }
     if (layout.ple_conv) {
         ple_conv_.emplace(layout.ple_conv->bind(backing));
         if (ple_conv_->dtype != DType::BF16 || !ple_conv_->is_contiguous() ||
@@ -334,6 +397,12 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing, const StateImageD
     if (!same_host_layout(host_layout_, plan_host_state_image(device_spec))) {
         throw std::invalid_argument("StateImage host layout does not match its device components");
     }
+    if (layout.sliding) {
+        if (layout.sliding->lane_capacity != linear_.slot_count()) {
+            throw std::invalid_argument("StateImage components do not share one slot geometry");
+        }
+        sliding_.emplace(backing, *layout.sliding);
+    }
     if (layout.dflash_local) {
         if (layout.dflash_local->lane_capacity != linear_.slot_count()) {
             throw std::invalid_argument("StateImage components do not share one slot geometry");
@@ -348,6 +417,7 @@ StateImageDeviceSlotView StateImageDevicePool::slot_view(std::int32_t slot) cons
         .continuation_hidden = continuation_hidden_slot(slot),
     };
     if (dflash_local_) { view.dflash_local = dflash_local_->slot_view(slot); }
+    if (sliding_) { view.sliding = sliding_->slot_view(slot); }
     return view;
 }
 
@@ -371,6 +441,12 @@ Tensor StateImageDevicePool::ple_conv_layer(std::uint32_t layer) const {
 Tensor StateImageDevicePool::ple_conv_slot(std::uint32_t layer, std::int32_t slot) const {
     validate_slot(slot, slot_count(), "StateImage PLE slot is out of range");
     return ple_conv_layer(layer).slice(2, slot, 1).view({ple_conv_->ne[0], ple_conv_->ne[1]});
+}
+
+CyclicKVCache* StateImageDevicePool::sliding() noexcept { return sliding_ ? &*sliding_ : nullptr; }
+
+const CyclicKVCache* StateImageDevicePool::sliding() const noexcept {
+    return sliding_ ? &*sliding_ : nullptr;
 }
 
 CyclicKVCache* StateImageDevicePool::dflash_local() noexcept {
@@ -399,6 +475,15 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
             CUDA_CHECK(cudaMemsetAsync(v.data, 0, v.bytes(), stream));
         }
     }
+    if (sliding_) {
+        for (std::uint32_t layer = 0; layer < sliding_->layer_count(); ++layer) {
+            const CyclicKVCacheLayerView view = sliding_->layer_view(layer);
+            const Tensor k                    = view.k.slice(3, slot, 1);
+            const Tensor v                    = view.v.slice(3, slot, 1);
+            CUDA_CHECK(cudaMemsetAsync(k.data, 0, k.bytes(), stream));
+            CUDA_CHECK(cudaMemsetAsync(v.data, 0, v.bytes(), stream));
+        }
+    }
 }
 
 void StateImageDevicePool::zero_all(cudaStream_t stream) {
@@ -408,6 +493,13 @@ void StateImageDevicePool::zero_all(cudaStream_t stream) {
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
+            CUDA_CHECK(cudaMemsetAsync(view.k.data, 0, view.k.bytes(), stream));
+            CUDA_CHECK(cudaMemsetAsync(view.v.data, 0, view.v.bytes(), stream));
+        }
+    }
+    if (sliding_) {
+        for (std::uint32_t layer = 0; layer < sliding_->layer_count(); ++layer) {
+            const CyclicKVCacheLayerView view = sliding_->layer_view(layer);
             CUDA_CHECK(cudaMemsetAsync(view.k.data, 0, view.k.bytes(), stream));
             CUDA_CHECK(cudaMemsetAsync(view.v.data, 0, view.v.bytes(), stream));
         }
@@ -433,6 +525,7 @@ void StateImageDevicePool::copy_slot(std::int32_t source, std::int32_t destinati
     if (dflash_local_) {
         dflash_local_->copy_slot_from(*dflash_local_, source, destination, stream);
     }
+    if (sliding_) { sliding_->copy_slot_from(*sliding_, source, destination, stream); }
 }
 
 void StateImageDevicePool::copy_dflash_local(std::int32_t source, std::int32_t destination,
@@ -493,6 +586,20 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
                                                   layer * host_layout_.dflash_local_layer_bytes),
                 v.data, v.bytes(), cudaMemcpyDeviceToHost, stream));
         }
+    }    if (sliding_) {
+        for (std::uint32_t layer = 0; layer < sliding_->layer_count(); ++layer) {
+            const CyclicKVCacheLayerView view = sliding_->layer_view(layer);
+            const Tensor k                    = view.k.slice(3, source, 1);
+            const Tensor v                    = view.v.slice(3, source, 1);
+            CUDA_CHECK(cudaMemcpyAsync(
+                byte_offset(destination.data, host_layout_.sliding_k->offset +
+                                                  layer * host_layout_.sliding_layer_bytes),
+                k.data, k.bytes(), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                byte_offset(destination.data, host_layout_.sliding_v->offset +
+                                                  layer * host_layout_.sliding_layer_bytes),
+                v.data, v.bytes(), cudaMemcpyDeviceToHost, stream));
+        }
     }
 }
 
@@ -541,6 +648,22 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
                 v.data,
                 byte_offset(source.data, host_layout_.dflash_local_v->offset +
                                              layer * host_layout_.dflash_local_layer_bytes),
+                v.bytes(), cudaMemcpyHostToDevice, stream));
+        }
+    }    if (sliding_) {
+        for (std::uint32_t layer = 0; layer < sliding_->layer_count(); ++layer) {
+            const CyclicKVCacheLayerView view = sliding_->layer_view(layer);
+            const Tensor k                    = view.k.slice(3, destination, 1);
+            const Tensor v                    = view.v.slice(3, destination, 1);
+            CUDA_CHECK(cudaMemcpyAsync(
+                k.data,
+                byte_offset(source.data, host_layout_.sliding_k->offset +
+                                             layer * host_layout_.sliding_layer_bytes),
+                k.bytes(), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                v.data,
+                byte_offset(source.data, host_layout_.sliding_v->offset +
+                                             layer * host_layout_.sliding_layer_bytes),
                 v.bytes(), cudaMemcpyHostToDevice, stream));
         }
     }

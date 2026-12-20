@@ -60,6 +60,7 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "rk4v4") { return KvCacheStorage::RotatedInt4KeyInt4ValueGroup64; }
     if (text == "rk4v4-e8") { return KvCacheStorage::RK4V4E8; }
     if (text == "rk2v4-e8") { return KvCacheStorage::RK2V4E8; }
+    if (text == "int4") { return KvCacheStorage::Int4Group32; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
@@ -88,7 +89,7 @@ std::string usage_text(const char* argv0) {
            " <model.ninfer> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
-           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N] [--kv-host-stage-blocks N]]\n"
+           "       [--kv-dtype bf16|int8|int4|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N] [--kv-host-stage-blocks N]]\n"
            "       [--spec mtp|dflash|dflash2 --draft-tokens N]\n"
            "       [--lm-head-draft]\n"
            "       [--ngram chain [--ngram-max V] [--ngram-n N] [--ngram-min N]\n"

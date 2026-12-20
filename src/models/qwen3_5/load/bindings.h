@@ -52,7 +52,8 @@ private:
                                               const std::string& prefix);
 [[nodiscard]] DenseWeights bind_dense(Bindings& bindings, std::uint64_t hidden,
                                       std::uint64_t intermediate, const std::string& prefix,
-                                      bool draft = false);
+                                      bool draft = false,
+                                      std::optional<QType> exact_format = std::nullopt);
 [[nodiscard]] BlockWeights bind_block(Bindings& bindings, const TextConfig& config,
                                       const std::string& prefix, MixerKind mixer);
 [[nodiscard]] TextWeights bind_text(Bindings& bindings, const TextConfig& config,

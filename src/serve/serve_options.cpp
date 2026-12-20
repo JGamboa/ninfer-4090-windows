@@ -58,6 +58,7 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "rk2v4-e8") { return KvCacheStorage::RK2V4E8; }
     if (value == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
+    if (value == "int4") { return KvCacheStorage::Int4Group32; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
 }
 

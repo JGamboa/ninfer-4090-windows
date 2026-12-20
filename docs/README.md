@@ -69,6 +69,9 @@ other references own narrower contracts:
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | Dense/MoE mathematics, instance config, logical parameters, MTP, Vision and state semantics |
 | [Qwen4 model](maintainer/qwen4-model.md) | hyper-connections, PLE host table, query-sparse attention, MTP, frontend/tokenizer notes, artifact layout and recipe of Qwen4-35B-A3B |
 | [DFlash and DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
+| [Muse Glimmer 1.5 model](maintainer/muse-glimmer-model.md) | dense sliding-window + NoPE-global model: fq4 artifact layout, conversion, Program wiring, frontend, DFlash2 drafter, measurements |
+| [Muse INT4 linear](maintainer/muse-int4-linear.md) | the fq4 weight format and its A8 GEMM/GEMV op |
+| [Muse attention](maintainer/muse-attention.md) | sliding-ring and paged BF16/INT4 attention op, `valid_columns` |
 | [Resource scheduling and context cache](maintainer/resource-scheduling-and-context-cache.md) | candidate selection, retention, materialization and Device/Host checkpoint policy |
 | [Paged KV context store](maintainer/paged-kv-cache.md) | typed pools, pages, replicas, address spaces, reservations and consumer views |
 | [ReplaySSM GDN](maintainer/replayssm-gdn.md) | raw transition records and faithful commitment of the verified state prefix |

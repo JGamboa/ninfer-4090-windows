@@ -15,6 +15,10 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     if (architecture == "Qwen4MoeForCausalLM" && model_type == "qwen4_moe_text") {
         return Architecture::Qwen4Moe;
     }
+    if ((architecture == "MuseGlimmerForConditionalGeneration" || architecture == "MuseGlimmerForCausalLM") &&
+        (model_type == "muse_glimmer" || model_type == "muse_glimmer_text")) {
+        return Architecture::MuseGlimmer;
+    }
     throw std::invalid_argument("unsupported architecture/config pair " +
                                 std::string(architecture) + "/" + std::string(model_type));
 }
@@ -27,6 +31,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen3_5MoeForCausalLM";
     case Architecture::Qwen4Moe:
         return "Qwen4MoeForCausalLM";
+    case Architecture::MuseGlimmer:
+        return "MuseGlimmerForConditionalGeneration";
     }
     return {};
 }

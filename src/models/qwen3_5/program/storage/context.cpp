@@ -1121,6 +1121,14 @@ void ProgramImpl::reserve_state_entitlement(SequenceState& sequence, std::uint32
     }
 }
 
+void ProgramImpl::materialize_ring_fork(StateImageSelectors& selectors) {
+    if (!parameters.model.config().text.muse || selectors.source == selectors.destination) {
+        return;
+    }
+    state_images->copy_slot(selectors.source, selectors.destination, device.stream);
+    selectors.source = selectors.destination;
+}
+
 void ProgramImpl::settle_state_fork(SequenceState& sequence) {
     if (!sequence.state.fork_pending) { return; }
     if (has_context_transaction()) {

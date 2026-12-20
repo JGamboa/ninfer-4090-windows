@@ -58,6 +58,7 @@ void configure_text_card(TextContext& card, const ExecutionCore& execution,
     card.set_sampling(sampling);
     card.set_linear_state_slots(state_source_slot, state_destination_slot);
     card.set_qwen4_runtime(execution.qwen4);
+    card.set_muse_rings(execution.sliding);
     card.set_gdn_state_action(GdnStateAction::UpdateInPlace, nullptr);
     card.set_mtp_proposal_extent(mtp_proposal_extent);
     if (execution.proposal_head == ProposalHead::Full) {
@@ -770,8 +771,13 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     }
 
     // The fold reads the records through the view of the round's width.
-    const ops::GdnReplayFoldPlan& fold = round_replay_fold(
-        speculative_backend == SpeculativeBackend::Mtp ? mtp_round_width : draft_window + 1U);
+    // (Muse Glimmer has no recurrent state, hence no records and no fold.)
+    const ops::GdnReplayFoldPlan* fold =
+        parameters.model.config().text.muse
+            ? nullptr
+            : &round_replay_fold(speculative_backend == SpeculativeBackend::Mtp
+                                     ? mtp_round_width
+                                     : draft_window + 1U);
 
     std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> fold_rows{};
     std::array<std::int32_t, kMaximumConcurrency> hidden_selectors{};
@@ -817,8 +823,10 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     const auto tail_started = Clock::now();
     try {
         timing.resume_submit();
-        fold.execute(std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
-                     device.stream);
+        if (fold != nullptr) {
+            fold->execute(std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
+                          device.stream);
+        }
         if (qwen4_runtime && !qwen4_runtime->ple.records.empty()) {
             // Qwen4: the PLE convolution windows commit the same accepted prefix as the GDN state.
             const auto& text         = parameters.model.config().text;
@@ -1040,7 +1048,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         execution::PrefillContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, qwen4_runtime.get()},
+             proposal_head, qwen4_runtime.get(), nullptr, state_images->sliding()},
             text_kv_view(sequence),
             mtp_kv_view(sequence),
             decoder->text_kv,
@@ -1098,6 +1106,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             while (remaining != 0) {
                 schedule_state.text_kv_base           = staged.cursor;
                 selectors                             = state_selectors(sequence);
+                materialize_ring_fork(selectors);
                 schedule_state.state_source_slot      = selectors.source;
                 schedule_state.state_destination_slot = selectors.destination;
                 schedule_state.dflash_kv_table_row =

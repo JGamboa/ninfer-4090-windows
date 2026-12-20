@@ -1186,6 +1186,10 @@ private:
     void refresh_state_views(SequenceState& sequence);
     void reserve_state_entitlement(SequenceState& sequence, std::uint32_t slots);
     void settle_state_fork(SequenceState& sequence);
+    // Muse Glimmer: the sliding rings are read and extended in place, so an open Fork copies its
+    // source slot into the destination (one device copy, on the Program stream) before the first
+    // mutating call; afterwards the call reads and writes the destination alone.
+    void materialize_ring_fork(StateImageSelectors& selectors);
     [[nodiscard]] detail::PhysicalResources
     release_checkpoint_reference(StateImageHandle checkpoint) noexcept;
     [[nodiscard]] bool can_release_shared_prefix_state(std::uint32_t index,

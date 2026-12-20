@@ -54,6 +54,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
             card.set_qwen4_runtime(&qwen4);
         }
         card.set_read_ahead(state.execution.read_ahead);
+        card.set_muse_rings(state.execution.sliding);
 
         Tensor tokens             = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions    = ordinary.cache_positions.slice(0, 0, batch_size);
@@ -300,15 +301,18 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
     Tensor device_counts            = frame.append_counts.slice(0, 0, batch);
 
     work.reset();
-    Tensor features =
-        work.alloc(DType::BF16, {dimension(parameters.draft->feature_projection.weight.k),
-                                 static_cast<std::int32_t>(draft_window + 1U), batch});
+    Tensor features = work.alloc(
+        DType::BF16,
+        {dimension(parameters.model.config().text.hidden_size *
+                   std::uint64_t(parameters.model.config().draft->target_layer_ids.size())),
+         static_cast<std::int32_t>(draft_window + 1U), batch});
     ops::prepare_ragged_prefix(dflash->pending_features, active_lane_tensor, device_starts,
                                device_ends, features, positions, device_counts, device.stream);
 
     execution::DFlashAppendContext state{{device, parameters, work, state_images->linear(),
                                           replay_records ? &*replay_records : nullptr, io,
-                                          prefill_hidden, prefill_chunk, proposal_head, qwen4_runtime.get()},
+                                          prefill_hidden, prefill_chunk, proposal_head, qwen4_runtime.get(),
+                                          nullptr, state_images->sliding()},
                                          *dflash};
     mark_workspace_usage(workspace_plan.dflash_context);
     execution::dflash_append_context(state, features, positions, device_counts,
@@ -387,7 +391,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                 checked_i32(frontier, "ordinary batch RoPE position") + sequence.rope_delta;
             ordinary_host_ingress->text_kv_table_rows[row] =
                 text_kv_addresses->bound_row(sequence.kv->text);
-            const StateImageSelectors selectors                 = state_selectors(sequence);
+            StateImageSelectors selectors                       = state_selectors(sequence);
+            materialize_ring_fork(selectors);
             ordinary_host_ingress->state_source_slots[row]      = selectors.source;
             ordinary_host_ingress->state_destination_slots[row] = selectors.destination;
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
@@ -398,7 +403,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         execution::OrdinaryBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, qwen4_runtime.get(), dense_read_ahead.get()},
+             proposal_head, qwen4_runtime.get(), dense_read_ahead.get(),
+             state_images->sliding()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -801,7 +807,8 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             dflash_host_ingress->dflash_kv_table_rows[row] =
                 sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend) : 0;
             dflash_host_ingress->active_lanes[row]       = static_cast<std::int32_t>(sequence.lane);
-            const StateImageSelectors selectors          = state_selectors(sequence);
+            StateImageSelectors selectors                = state_selectors(sequence);
+            materialize_ring_fork(selectors); // Muse: sliding rings (no-op elsewhere)
             dflash_host_ingress->state_source_slots[row] = selectors.source;
             dflash_host_ingress->state_destination_slots[row] = selectors.destination;
             dflash_host_ingress->sampling[row]                = request.sampling_host;
@@ -812,7 +819,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, qwen4_runtime.get()},
+             proposal_head, qwen4_runtime.get(), nullptr, state_images->sliding()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,

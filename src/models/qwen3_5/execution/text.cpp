@@ -748,6 +748,11 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
     require_tensor_shape(logits, DType::BF16, {dimension(config_.vocab_size), batch},
                          "ordinary decode logits");
 
+    if (config_.muse) {
+        muse_decode_batch(ids, cache_positions, kv_table_rows, linear_state_destination_slots,
+                          envelope, hidden, logits);
+        return;
+    }
     cudaStream_t stream = ctx_.stream;
     work_.reset();
     {
@@ -837,6 +842,16 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor flat_ids    = ids.view({columns});
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), columns});
         Tensor flat_tokens = target_tokens.view({columns});
+        if (config_.muse) {
+            // Ring rows are the StateImage slots; the Program materializes a pending ring fork
+            // before the round, so the source slots are also the destination slots.
+            DFlashFeatureSink* sink = nullptr;
+            if constexpr (Tap::enabled) { sink = &tap; }
+            muse_verify_batch(ids, cache_positions, valid_columns, kv_table_rows,
+                              linear_state_source_slots, envelope, hidden, logits, target_tokens,
+                              sink);
+            return;
+        }
         if (hyper()) {
             if constexpr (Tap::enabled) {
                 throw std::logic_error("Qwen4 does not publish speculative feature taps");
@@ -1423,6 +1438,17 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         throw std::overflow_error("TextContext::prefill absolute position exceeds int32");
     }
     const int base_i = static_cast<int>(base);
+
+    if (config_.muse) {
+        if (multimodal != nullptr) {
+            throw std::invalid_argument("Muse Glimmer prefill is text only");
+        }
+        if constexpr (Tap::enabled) {
+            return muse_prefill(ids, base, finalize_at_end, &tap);
+        } else {
+            return muse_prefill(ids, base, finalize_at_end);
+        }
+    }
 
     const std::int64_t base64    = static_cast<std::int64_t>(base);
     const std::int64_t split_abs = prefill_split_frontier_;

@@ -206,7 +206,13 @@ For Qwen3.8-27B artifacts containing the DFlash2 companion weights, select
 DFlash2 accepts every draft count from 1 through 15; seven is the checkpoint recommendation.
 Both `groupwise-int` and `nvfp4` artifacts use the same Engine route, including CUDA Graph,
 concurrent requests, sampling penalties, and prefix reuse. An artifact without the companion
-weights reports a missing DFlash2 component when selected. Vision, MTP and DFlash follow the same
+weights reports a missing DFlash2 component when selected.
+
+Muse Glimmer 1.5 artifacts converted with `--components text,dflash2` also accept
+`--spec dflash2 --draft-tokens N` (1 through 15; seven is the measured default, see
+[Muse Glimmer model](maintainer/muse-glimmer-model.md)). The drafter adds 1.6 GiB of weights and
+40 MiB of ring state per lane; MTP, DFlash, n-gram drafts, `--lm-head-draft`, Vision and `--kv-host`
+are rejected for Muse. Vision, MTP and DFlash follow the same
 rule: their weights are required only when that component is enabled at startup.
 
 Only one speculative backend can be enabled per Engine. The published [performance results](performance.md)
@@ -225,7 +231,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128. A larger chunk prefills faster (Qwen4: +13-23 % at 2048-4096) and enlarges the workspace, so it lowers the largest `--max-context` that starts; the default is the value that leaves the most context, see [Qwen4](maintainer/qwen4-model.md#prefill-chunk-size) | `1024` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
-| `--kv-dtype bf16\|int8\|fp8\|nvfp4\|k8v4\|rk8v4\|rk4v4\|rk4v4-e8\|rk2v4-e8` | KV-cache storage; rotated and E8-lattice modes trade key/value precision for capacity; `nvfp4` and `k8v4` are upstream sm_120a modes, not available on the RTX 4090 | `bf16` |
+| `--kv-dtype bf16\|int8\|int4\|fp8\|nvfp4\|k8v4\|rk8v4\|rk4v4\|rk4v4-e8\|rk2v4-e8` | KV-cache storage; `int4` is Muse Glimmer only (INT4 group-32 global-layer KV, the trained fake-quant profile; `bf16` on Muse stores BF16 global KV); rotated and E8-lattice modes trade key/value precision for capacity; `nvfp4` and `k8v4` are upstream sm_120a modes, not available on the RTX 4090 | `bf16` |
 | `--kv-host` | Qwen4 only (query-sparse attention, `--kv-dtype fp8`): keep the K/V and raw index-key planes in pinned host memory that the kernels read over PCIe, so `--max-context` is bounded by host RAM (about 12.6 KiB per token) instead of GPU memory; automatic capacity growth is not offered. Decode and prefill stay exact; see [Qwen4](maintainer/qwen4-model.md), "Host-resident KV" | off |
 | `--kv-host-cache-blocks N` | with `--kv-host`: 4-token K/V blocks per attention layer in the Device block cache that serves repeated selections without PCIe reads (4 KiB per block and layer; `0` disables it, otherwise at least 64) | `8192` |
 | `--kv-host-stage-blocks N` | with `--kv-host`: slots of the one Device staging cache (4 KiB per slot) that prefill chunks fill from empty for each layer, so a chunk reads the union of its selected blocks over PCIe once; it is capped at the number of blocks the context can hold, so a short `--max-context` allocates little. Prefill slows sharply once a chunk's union exceeds it (`0` disables it, otherwise at least 64) | `131072` |

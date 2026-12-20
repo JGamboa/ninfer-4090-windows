@@ -25,6 +25,16 @@ struct DFlashLocalStateSpec {
     std::int32_t head_dim  = 0;
 };
 
+// Muse Glimmer sliding-window layers: one BF16 K/V ring of `capacity` positions per layer and
+// slot (position p lives in ring slot p % capacity). The ring is per-sequence continuation state
+// like the Linear Attention state: it forks, zeroes, checkpoints and moves to host with its slot.
+struct SlidingRingStateSpec {
+    std::uint32_t layers   = 0;
+    std::uint32_t capacity = 0;
+    std::int32_t kv_heads  = 0;
+    std::int32_t head_dim  = 0;
+};
+
 // Qwen4 PLE: per PLE layer, the last `window` normalized gated values of `channels` width (the
 // causal depthwise convolution window, S*H channels by 9 columns for Qwen4).
 struct PleStateSpec {
@@ -39,6 +49,7 @@ struct StateImageSpec {
     std::int32_t hidden = 0;
     std::optional<DFlashLocalStateSpec> dflash_local;
     std::optional<PleStateSpec> ple;
+    std::optional<SlidingRingStateSpec> sliding;
 };
 
 struct StateImageHostLayout {
@@ -53,6 +64,9 @@ struct StateImageHostLayout {
     std::size_t dflash_local_layer_bytes = 0;
     std::optional<LayoutRegion> ple_conv;
     std::size_t ple_conv_layer_bytes = 0;
+    std::optional<LayoutRegion> sliding_k;
+    std::optional<LayoutRegion> sliding_v;
+    std::size_t sliding_layer_bytes = 0;
     std::size_t image_bytes          = 0;
 };
 
@@ -62,6 +76,7 @@ struct StateImageDeviceLayout {
     std::optional<CyclicKVCacheLayout> dflash_local;
     // BF16 [channels, window, slots, layers]: each layer is a contiguous [C,window,slots] pool.
     std::optional<TensorRegion> ple_conv;
+    std::optional<CyclicKVCacheLayout> sliding;
     StateImageHostLayout host;
 };
 
@@ -130,6 +145,7 @@ struct StateImageDeviceSlotView {
     LinearAttentionStateSlotView linear;
     Tensor continuation_hidden;
     std::optional<CyclicKVCacheSlotView> dflash_local;
+    std::optional<CyclicKVCacheSlotView> sliding;
 };
 
 /**
@@ -169,6 +185,10 @@ public:
     [[nodiscard]] Tensor ple_conv_slot(std::uint32_t layer, std::int32_t slot) const;
     [[nodiscard]] std::uint32_t ple_layers() const noexcept;
 
+    // Muse sliding-window rings, K and V BF16 [head_dim, capacity, kv_heads, slots] per layer.
+    [[nodiscard]] CyclicKVCache* sliding() noexcept;
+    [[nodiscard]] const CyclicKVCache* sliding() const noexcept;
+
     [[nodiscard]] CyclicKVCache* dflash_local() noexcept;
     [[nodiscard]] const CyclicKVCache* dflash_local() const noexcept;
 
@@ -191,6 +211,7 @@ private:
     Tensor continuation_hidden_;
     std::optional<CyclicKVCache> dflash_local_;
     std::optional<Tensor> ple_conv_;
+    std::optional<CyclicKVCache> sliding_;
     StateImageHostLayout host_layout_;
 };
 

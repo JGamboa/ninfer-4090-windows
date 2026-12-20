@@ -3,8 +3,12 @@
 DFlash backends propose several tokens with one masked-block forward, conditioned on committed
 target hidden features. The target verifies the proposal causally and remains the output authority.
 NInfer implements DFlash and DFlash2 as optional components of the
-[Qwen3.5 model](qwen3_5-model.md). Their private config and bindings select the stored weights;
-startup chooses one backend, draft width and proposal head.
+[Qwen3.5 model](qwen3_5-model.md); the DFlash2 drafter of the
+[Muse Glimmer model](muse-glimmer-model.md) (section "DFlash2 drafter") is the same mathematics on
+geometry-generic Ops and fractional-Q4 weights; it is wired into the common Program through the same
+masked-draft state, graphs and transactions (Muse has no GDN state, so no ReplaySSM records). Their
+private config and bindings select the stored
+weights; startup chooses one backend, draft width and proposal head.
 
 This reference owns model mathematics, proposal distributions and backend state. Scheduling,
 publication and common transactions are defined by [Engine architecture](engine-architecture.md).
@@ -18,24 +22,27 @@ convolution tap/group dimensions and selector rank/top-k. The hidden width and e
 semantics come from the target. Exact fields are parsed in
 [`config.cpp`](../../src/models/qwen3_5/config.cpp).
 
-| Quantity | Official 35B-A3B DFlash | Official 27B DFlash2 |
-|---|---:|---:|
-| Hidden width H | 2048 | 5120 |
-| Draft layers | 6 | 5 |
-| Intermediate width | 6144 | 17408 |
-| Q heads / KV heads / head dimension | 32 / 8 / 128 | 32 / 8 / 128 |
-| Target block IDs | `[1,6,11,16,22,27,32,37]` | `[5,19,33,47,61]` |
-| Attention pattern | Five local layers, then one full layer | Five local layers |
-| Sliding-window scalar S | 4096 | 2048 |
-| Norm epsilon / RoPE theta | `1e-6` / `1e7` | `1e-6` / `1e7` |
-| Dynamic convolution | — | Two taps, group width 16 |
-| Candidate selector | Per-position argmax | Top-16 conditional path, rank 256 |
+| Quantity | Official 35B-A3B DFlash | Official 27B DFlash2 | Muse Glimmer 30B DFlash2 |
+|---|---:|---:|---:|
+| Hidden width H | 2048 | 5120 | 6656 |
+| Draft layers | 6 | 5 | 5 |
+| Intermediate width | 6144 | 17408 | 19968 |
+| Q heads / KV heads / head dimension | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 |
+| Target block IDs | `[1,6,11,16,22,27,32,37]` | `[5,19,33,47,61]` | `[1,13,25,37,49]` of 52 |
+| Attention pattern | Five local layers, then one full layer | Five local layers | Five local layers |
+| Sliding-window scalar S | 4096 | 2048 | 2048 |
+| Norm epsilon / RoPE theta | `1e-6` / `1e7` | `1e-6` / `1e7` | `1e-5` / `5e5` |
+| Dynamic convolution | - | Two taps, group width 16 | Two taps, group width 16 |
+| Candidate selector | Per-position argmax | Top-16 conditional path, rank 256 | Top-16 conditional path, rank 256 |
+| Drafter weights | Q8 | Q8 | fractional Q4 (group 256) |
 
 The current Engine accepts startup draft count K in `1..15` and concurrency B in `1..8`. The
 physical block width is `W=K+1`, containing one anchor and K masks. K is a runtime choice, not a
 weight dimension. Geometry representable in config still needs the actual native Op support;
-for example, DFlash2's fused convolution, context materializer and selector implement the listed
-27B geometry.
+for example, the Qwen DFlash2 fused convolution and context materializer implement the 27B
+geometry (H=5120, Q8 weights, `1e-6`/`1e7`) only, while the Muse drafter composes the
+geometry-generic Ops of [`dflash2_dense.h`](../../include/ninfer/ops/dflash2_dense.h) with the
+fq4 linear (the candidate selector accepts both codebook heights, 248320 and 202048 rows).
 
 ## Target conditioning and context
 
@@ -81,7 +88,8 @@ still advances by the complete chunk.
 
 ## Query block and attention masks
 
-The draft input is the target embedding of:
+The draft input is the target embedding of (for Muse Glimmer the raw gathered embedding, without
+the target's weightless embedding RMSNorm, see the Muse drafter section):
 
 ```text
 absolute position   F       F+1       F+2       ...       F+K
@@ -174,7 +182,9 @@ plain RMSNorm produces mask hidden columns for the selector.
 
 For each mask hidden h_i, the selected head produces stable top-16 unary scores u_i and global
 token IDs C_i. An indexed proposal head remaps shortlist rows before codebook access. Unary top-16
-selection does not apply target penalties, temperature or top-k/top-p/min-p.
+selection does not apply target penalties, temperature or top-k/top-p/min-p. A target whose logits
+are shaped (Muse: output multiplier and soft cap) is read here without that shaping: the drafter
+config fixes `output_multiplier=1` and no soft cap, so u_i are the raw head logits.
 
 Let predecessor/successor codebooks have shape `[vocab_size,R]` and the hidden projection have
 shape `[R,H]`. The current selector receives its projected hidden g_i as BF16, candidate scores as

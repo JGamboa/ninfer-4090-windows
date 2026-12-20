@@ -209,6 +209,38 @@ public:
         return out;
     }
 
+    ops::Fq4Weight fq4(WeightId id) const {
+        return with_context(model_.weight(id).name, [&] {
+            return ops::fq4_weight(native_weight(model_.weight(id).view));
+        });
+    }
+
+    MuseLayerWeights muse_block(const MuseBlockWeights& w) const {
+        MuseLayerWeights out;
+        out.input_norm           = tensor(w.input_norm);
+        out.post_attention_norm  = tensor(w.post_attention_norm);
+        out.pre_feedforward_norm = tensor(w.pre_feedforward_norm);
+        out.post_feedforward_norm = tensor(w.post_feedforward_norm);
+        out.q    = fq4(w.query);
+        out.k    = fq4(w.key);
+        out.v    = fq4(w.value);
+        out.gate = fq4(w.gate);
+        out.o    = fq4(w.output);
+        out.down = fq4(w.mlp_down);
+        out.mlp_gate = fq4(w.mlp_gate);
+        out.mlp_up   = fq4(w.mlp_up);
+        // gate and up are adjacent row ranges of one parent in the converter's layout: one fused
+        // bank (a single GEMM and one INT8 activation pass) when they are.
+        const std::array rows{model_.input(w.mlp_gate), model_.input(w.mlp_up)};
+        try {
+            const auto fused = ops::prepare_linear_weight(rows);
+            out.gate_up      = ops::fq4_weight(fused.weight);
+        } catch (const std::invalid_argument&) {
+            out.gate_up = {};
+        }
+        return out;
+    }
+
     ops::SparseMoeHints prefetch(const ops::ProjectionWeights& projection, WeightId query) const {
         const auto* single = std::get_if<LinearParameters>(&projection);
         const auto& weight =
@@ -373,6 +405,51 @@ public:
         return out;
     }
 
+    MuseDraftParameters muse_draft(const DraftWeights& w, const DraftConfig& config,
+                                   const TextParameters& text) const {
+        MuseDraftParameters out;
+        auto& d = out.weights;
+        const auto weight = [&](WeightId id) {
+            return with_context(model_.weight(id).name,
+                                [&] { return native_weight(model_.weight(id).view); });
+        };
+        d.feature_projection = weight(w.feature_projection);
+        d.context_norm       = tensor(w.context_norm);
+        d.final_norm         = tensor(w.final_norm);
+        d.layers.reserve(w.layers.size());
+        for (std::size_t i = 0; i < w.layers.size(); ++i) {
+            with_context("dflash2/layers/" + std::to_string(i), [&] {
+                const auto& layer = w.layers[i];
+                const auto& a     = layer.attention;
+                muse_glimmer::dflash2::LayerWeights l;
+                l.input_norm          = tensor(layer.input_norm);
+                l.post_attention_norm = tensor(layer.post_attention_norm);
+                l.query_norm          = tensor(a.query_norm);
+                l.key_norm            = tensor(a.key_norm);
+                l.query               = weight(a.query);
+                l.key                 = weight(a.key);
+                l.value               = weight(a.value);
+                l.output              = weight(a.output);
+                l.gate                = weight(layer.mlp.gate);
+                l.up                  = weight(layer.mlp.up);
+                l.down                = weight(layer.mlp.down);
+                l.attention_conv = {tensor(layer.attention_conv->base_kernel),
+                                    tensor(layer.attention_conv->kernel_projection)};
+                l.mlp_conv       = {tensor(layer.mlp_conv->base_kernel),
+                                    tensor(layer.mlp_conv->kernel_projection)};
+                d.layers.push_back(std::move(l));
+                return 0;
+            });
+        }
+        d.selector_projection  = tensor(w.selector->hidden_projection);
+        d.predecessor_codebook = tensor(w.selector->predecessor_codebook);
+        d.successor_codebook   = tensor(w.selector->successor_codebook);
+        out.target.token_embedding = text.token_embedding;
+        out.target.output_head     = text.output_head.weight;
+        (void)config;
+        return out;
+    }
+
 private:
     const Model& model_;
 };
@@ -393,6 +470,12 @@ Parameters::Parameters(const Model& source) : model(source) {
     } else {
         text.final_norm = prepare.tensor(w.text.final_norm);
     }
+    text.muse_layers.reserve(w.text.muse_layers.size());
+    for (std::size_t i = 0; i < w.text.muse_layers.size(); ++i) {
+        text.muse_layers.push_back(with_context("text/layers/" + std::to_string(i), [&] {
+            return prepare.muse_block(w.text.muse_layers[i]);
+        }));
+    }
     text.layers.reserve(w.text.layers.size());
     for (std::size_t i = 0; i < w.text.layers.size(); ++i) {
         text.layers.push_back(with_context("text/layers/" + std::to_string(i), [&] {
@@ -405,7 +488,14 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (w.vision) {
         vision = with_context("vision", [&] { return prepare.vision(*w.vision); });
     }
-    if (w.draft) {
+    if (w.draft && model.config().draft->muse) {
+        muse_draft = with_context("dflash2", [&] {
+            auto out = prepare.muse_draft(*w.draft, *model.config().draft, text);
+            out.target.public_token_count =
+                dimension(model.resources().public_token_count);
+            return out;
+        });
+    } else if (w.draft) {
         draft = with_context(std::string(model.options().speculative_component()),
                              [&] { return prepare.draft(*w.draft); });
     }

@@ -88,10 +88,20 @@ struct BlockWeights {
     std::optional<PleWeights> ple;
 };
 
+// Muse Glimmer layer: dense attention-only block with four sandwich norms and fractional-Q4
+// projections (docs/maintainer/muse-glimmer-model.md, "Bound parameters").
+struct MuseBlockWeights {
+    WeightId input_norm, post_attention_norm, pre_feedforward_norm, post_feedforward_norm;
+    WeightId query, key, value, gate, output;
+    WeightId mlp_gate, mlp_up, mlp_down;
+};
+
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
     WeightUseId output_head_use;
     std::vector<BlockWeights> layers;
+    // Muse Glimmer only (`layers` is then empty).
+    std::vector<MuseBlockWeights> muse_layers;
     // Qwen4 replaces final_norm by the final stream mixer.
     std::optional<GatedResidualWeights> final_residual;
     // Prism sign vectors by rotated input width; empty unless the config has prism_hadamard.

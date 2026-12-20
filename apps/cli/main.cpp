@@ -90,6 +90,10 @@ std::string format_kv_cache(ninfer::KvCacheStorage storage) {
         return "rk4v4-e8";
     case ninfer::KvCacheStorage::RK2V4E8:
         return "rk2v4-e8";
+    case ninfer::KvCacheStorage::MuseBFloat16:
+        return "bf16";
+    case ninfer::KvCacheStorage::Int4Group32:
+        return "int4";
     case ninfer::KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:

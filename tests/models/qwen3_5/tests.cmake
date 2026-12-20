@@ -13,13 +13,13 @@ set_tests_properties(
 ninfer_add_test(ninfer_qwen3_5_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend.cpp"
   NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+  LIBRARIES ninfer_model_frontend ninfer_core ninfer::json)
 
 # Manual oracle driver (skips without arguments): encodes a JSON corpus for comparison with HF.
 ninfer_add_test(ninfer_qwen3_5_tokenizer_dump
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/tokenizer_dump.cpp"
   NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+  LIBRARIES ninfer_model_frontend ninfer_core ninfer::json)
 
 set_tests_properties(
   ninfer_qwen3_5_tokenizer_dump
@@ -35,7 +35,7 @@ ninfer_add_test(ninfer_qwen3_5_ngram_policy_test
 
 ninfer_add_test(ninfer_qwen3_5_runtime_mechanisms_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_runtime_mechanisms.cpp"
-  LIBRARIES ninfer_engine ninfer_core)
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
 ninfer_add_test(ninfer_qwen3_5_state_image_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state_image.cpp"
@@ -170,3 +170,5 @@ include("${CMAKE_CURRENT_LIST_DIR}/qwen4_vision_tests.cmake")
 ninfer_add_op_test(ninfer_qwen4_hyper_connection_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_hyper_connection.cpp"
   LIBRARIES ninfer_model_runtime)
+
+include("${CMAKE_CURRENT_LIST_DIR}/muse_tests.cmake")

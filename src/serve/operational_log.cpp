@@ -113,6 +113,10 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
         return "nvfp4";
     case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case ninfer::KvCacheStorage::MuseBFloat16:
+        return "bf16";
+    case ninfer::KvCacheStorage::Int4Group32:
+        return "int4";
     }
     return "unknown";
 }

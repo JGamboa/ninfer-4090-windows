@@ -37,6 +37,10 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     }
 
     KVPageGeometry geometry;
+    // The Muse attention Ops address the planes head-major, [X,P,N,H] (muse_attention.h).
+    if (storage == KvCacheStorage::MuseBFloat16 || storage == KvCacheStorage::Int4Group32) {
+        geometry.device_plane_order = PagedKVPlaneOrder::HeadMajor;
+    }
     geometry.planes.reserve(static_cast<std::size_t>(layers) * layer_storage.planes_per_layer());
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         geometry.planes.push_back(

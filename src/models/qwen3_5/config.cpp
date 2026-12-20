@@ -1,4 +1,5 @@
 #include "models/qwen3_5/config.h"
+#include "models/qwen3_5/config_json.h"
 
 #include "artifact/schema.h"
 
@@ -249,9 +250,120 @@ void qwen4_fields(const Json& value, TextConfig& out) {
     out.ple = std::move(ple);
 }
 
+// Muse Glimmer text config: the member set of the checkpoint's text_config, copied verbatim by
+// the converter. Geometry the Ops fix (D=128, Hq=32, Hkv=2) is validated here so a mismatching
+// artifact fails at load, not inside a kernel launch.
+TextConfig muse_text(const Json& value, bool mtp) {
+    require_members(
+        value,
+        {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
+         "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "layer_types",
+         "num_attention_heads", "num_key_value_heads", "head_dim", "intermediate_size",
+         "sliding_window", "post_norm_eps", "qk_scale_factor", "output_multiplier",
+         "final_logit_softcapping"},
+        {"rope_parameters", "layer_rope_theta", "hidden_activation", "attention_bias",
+         "attention_dropout", "initializer_range", "use_cache", "bos_token_id", "eos_token_id",
+         "pad_token_id", "activation_quantization", "global_kv_cache"},
+        "Muse text config");
+    if (mtp) { throw ArtifactError("Muse Glimmer has no MTP head"); }
+    if (value.contains("hidden_activation") && value.at("hidden_activation") != "silu") {
+        throw ArtifactError("Muse hidden_activation must be silu");
+    }
+    if (value.contains("attention_bias") && value.at("attention_bias") != false) {
+        throw ArtifactError("Muse attention projections carry no bias");
+    }
+    TextConfig out;
+    out.architecture            = Architecture::MuseGlimmer;
+    out.hidden_size             = dimension(value, "hidden_size");
+    out.vocab_size              = dimension(value, "vocab_size");
+    out.num_hidden_layers       = dimension(value, "num_hidden_layers");
+    out.max_position_embeddings = dimension(value, "max_position_embeddings");
+    out.rms_norm_eps            = positive_float(value, "rms_norm_eps");
+    if (!value.at("tie_word_embeddings").is_boolean() ||
+        value.at("tie_word_embeddings").get<bool>()) {
+        throw ArtifactError("Muse embedding and output head are separate parameters");
+    }
+    out.tie_word_embeddings = false;
+    out.attention           = attention(value);
+    if (out.attention->head_dim != 128 || out.attention->num_attention_heads != 32 ||
+        out.attention->num_key_value_heads != 2) {
+        throw ArtifactError("Muse attention Ops require head_dim 128, 32 query and 2 KV heads");
+    }
+    if (out.hidden_size % 256 || dimension(value, "intermediate_size") % 256) {
+        throw ArtifactError("Muse fractional-Q4 projections require widths divisible by 256");
+    }
+    out.ffn = DenseConfig{dimension(value, "intermediate_size")};
+
+    MuseConfig muse;
+    muse.sliding_window   = dimension(value, "sliding_window");
+    muse.qk_scale_factor  = positive_float(value, "qk_scale_factor");
+    muse.post_norm_eps    = positive_float(value, "post_norm_eps");
+    muse.output_multiplier = positive_float(value, "output_multiplier");
+    muse.logit_softcap     = positive_float(value, "final_logit_softcapping");
+    if (value.contains("rope_parameters")) {
+        const auto& rope_value = value.at("rope_parameters");
+        require_members(rope_value, {"rope_theta"}, {"rope_type"}, "Muse RoPE");
+        if (rope_value.contains("rope_type") && rope_value.at("rope_type") != "default") {
+            throw ArtifactError("Muse RoPE type must be default");
+        }
+        muse.rope_theta = positive_float(rope_value, "rope_theta");
+    }
+
+    const auto& layers = value.at("layer_types");
+    if (!layers.is_array() || layers.size() != out.num_hidden_layers) {
+        throw ArtifactError("layer_types must cover every text block");
+    }
+    for (const auto& layer : layers) {
+        if (layer == "full_attention") {
+            out.layer_types.push_back(MixerKind::FullAttention);
+            out.compact_layer_indices.push_back(out.full_attention_layers++);
+        } else if (layer == "sliding_attention") {
+            out.layer_types.push_back(MixerKind::SlidingAttention);
+            out.compact_layer_indices.push_back(out.sliding_attention_layers++);
+        } else {
+            throw ArtifactError("unknown Muse layer_type");
+        }
+    }
+    if (!value.contains("rope_parameters") && !value.contains("layer_rope_theta")) {
+        throw ArtifactError("Muse text config: missing rope_parameters or layer_rope_theta");
+    }
+    if (value.contains("layer_rope_theta")) {
+        const auto& thetas = value.at("layer_rope_theta");
+        if (!thetas.is_array() || thetas.size() != out.num_hidden_layers) {
+            throw ArtifactError("layer_rope_theta must cover every text block");
+        }
+        if (muse.rope_theta == 0) {
+            // The sliding layers' shared base is read from the per-layer list.
+            for (std::size_t i = 0; i < thetas.size(); ++i) {
+                if (out.layer_types[i] == MixerKind::SlidingAttention && thetas[i].is_number() &&
+                    thetas[i].get<double>() > 0) {
+                    muse.rope_theta = static_cast<float>(thetas[i].get<double>());
+                    break;
+                }
+            }
+            if (muse.rope_theta == 0) {
+                throw ArtifactError("Muse layer_rope_theta has no positive sliding-layer base");
+            }
+        }
+        for (std::size_t i = 0; i < thetas.size(); ++i) {
+            const double expected =
+                out.layer_types[i] == MixerKind::SlidingAttention ? double(muse.rope_theta) : 0.0;
+            if (!thetas[i].is_number() || thetas[i].get<double>() != expected) {
+                throw ArtifactError("layer_rope_theta differs from the layer types and RoPE theta");
+            }
+        }
+    }
+    if (out.full_attention_layers == 0) {
+        throw ArtifactError("Muse requires at least one global attention layer (paged KV pool)");
+    }
+    out.muse = muse;
+    return out;
+}
+
 TextConfig text(const Json& value, bool mtp) {
     const auto resolved = resolve_architecture(
         architecture(value), artifact::require_id(value.at("model_type"), "model_type"));
+    if (resolved == Architecture::MuseGlimmer) { return muse_text(value, mtp); }
     if (resolved == Architecture::Qwen4Moe) {
         require_members(
             value,
@@ -454,7 +566,36 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
     return out;
 }
 
+// The Muse Glimmer DFlash2 drafter: validated by muse_glimmer::dflash2::parse_config (the geometry
+// the generic Ops implement) and described to the Program's planners through the same DraftConfig.
+DraftConfig muse_draft(const Json& value, const TextConfig& target) {
+    muse_glimmer::Dims dims;
+    dims.layers = target.num_hidden_layers;
+    dims.hidden = target.hidden_size;
+    dims.vocab  = target.vocab_size;
+    auto parsed = muse_glimmer::dflash2::parse_config(value, dims);
+    DraftConfig out;
+    out.attention = {static_cast<std::uint32_t>(parsed.heads),
+                     static_cast<std::uint32_t>(parsed.kv_heads),
+                     static_cast<std::uint32_t>(parsed.head_dim)};
+    out.intermediate_size       = static_cast<std::uint32_t>(parsed.intermediate);
+    out.num_hidden_layers       = static_cast<std::uint32_t>(parsed.layers);
+    out.max_position_embeddings = dimension(value, "max_position_embeddings");
+    out.rms_norm_eps            = parsed.eps;
+    out.rope_theta              = parsed.rope_theta;
+    out.layer_types.assign(parsed.layers, DraftAttentionKind::SlidingAttention);
+    out.sliding_window  = static_cast<std::uint32_t>(parsed.window);
+    out.target_layer_ids = parsed.target_layers;
+    out.mask_token_id    = parsed.mask_token;
+    out.dflash2          = DFlash2Config{parsed.conv_taps, parsed.conv_group, parsed.selector_rank,
+                                         parsed.selector_top_k};
+    out.muse             = std::move(parsed);
+    return out;
+}
+
 } // namespace
+
+TextConfig parse_text_config(const Json& value, bool mtp) { return text(value, mtp); }
 
 std::uint64_t GdnConfig::conv_channels() const {
     return artifact::checked_add(artifact::checked_mul(2, key_width(), "GDN key width"),
@@ -501,6 +642,15 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                 "Qwen4 supports Text generation and Vision with optional MTP speculation, "
                 "without masked drafts");
         }
+        if (out.text.architecture == Architecture::MuseGlimmer &&
+            (options.vision ||
+             (options.speculative != SpeculativeBackend::None &&
+              options.speculative != SpeculativeBackend::DFlash2) ||
+             options.proposal_enabled())) {
+            throw ArtifactError(
+                "Muse Glimmer supports Text generation and scoring, with optional DFlash2 "
+                "speculation over the full output head");
+        }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;
@@ -516,8 +666,10 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         if (options.speculative == SpeculativeBackend::DFlash ||
             options.speculative == SpeculativeBackend::DFlash2) {
-            out.draft = draft(companion(directory, options.speculative_component()).config,
-                              out.text, options.speculative == SpeculativeBackend::DFlash2);
+            const auto& draft_config = companion(directory, options.speculative_component()).config;
+            out.draft = out.text.architecture == Architecture::MuseGlimmer
+                            ? muse_draft(draft_config, out.text)
+                            : draft(draft_config, out.text, options.speculative == SpeculativeBackend::DFlash2);
         }
         return out;
     } catch (const std::exception& error) {

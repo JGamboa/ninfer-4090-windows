@@ -311,7 +311,8 @@ void ProgramImpl::prepare_graphs() {
                                         prefill_chunk,
                                         proposal_head,
                                         qwen4_runtime.get(),
-                                        dense_read_ahead.get()};
+                                        dense_read_ahead.get(),
+                                        state_images->sliding()};
     };
 
     if (speculative_backend == SpeculativeBackend::None) {

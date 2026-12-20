@@ -338,11 +338,12 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
             std::uint32_t cursor = base;
             while (cursor < end) {
                 const std::uint32_t count           = std::min(prefill_chunk, end - cursor);
-                const StateImageSelectors selectors = state_selectors(sequence);
+                StateImageSelectors selectors = state_selectors(sequence);
+                materialize_ring_fork(selectors);
                 execution::PrefillContext schedule_state{
                     {device, parameters, work, state_images->linear(),
                      replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-                     proposal_head, qwen4_runtime.get()},
+                     proposal_head, qwen4_runtime.get(), nullptr, state_images->sliding()},
                     text_kv_view(sequence),
                     mtp_kv_view(sequence),
                     decoder->text_kv,

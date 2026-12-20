@@ -94,8 +94,10 @@ struct AcceptExpected {
     std::int32_t token;
 };
 
-constexpr int kSparsePhysicalRows = 248320;
-constexpr int kSparseTokenDomain  = 248077;
+// The sparse-accept domain follows the target: Qwen3.5/3.6 (248320 rows, 248077 public tokens) and
+// Muse Glimmer 1.5 (202048 rows). main() runs the whole suite for each.
+int kSparsePhysicalRows = 248320;
+int kSparseTokenDomain  = 248077;
 constexpr int kSparseCandidates   = 16;
 constexpr int kTargetCandidateCap = 20;
 
@@ -752,7 +754,7 @@ struct SparseAcceptSuite {
                 targets[static_cast<std::size_t>(row) * kSparseColumns + column] = token;
                 logits[sparse_logit_index(row, column, token)] = f32_to_bf16(12.0f);
                 if (column > extent) {
-                    const int poison = 240000 + row * kSparseColumns + column;
+                    const int poison = kSparseTokenDomain - 2000 + row * kSparseColumns + column;
                     logits[sparse_logit_index(row, column, poison)] = f32_to_bf16(24.0f);
                     targets[static_cast<std::size_t>(row) * kSparseColumns + column] = poison;
                 }
@@ -1233,39 +1235,45 @@ int main(int argc, char** argv) {
     failures += greedy_penalty_case(257);
     failures += deterministic_sampling_case();
     failures += batched_sampling_workspace_stride_case();
-    std::size_t sparse_peak = 0;
-    for (int k = 1; k <= 15; ++k) {
-        for (int batch = 1; batch <= 8; ++batch) {
-            SparseAcceptSuite suite(k, batch);
-            failures += suite.sparse_greedy_direct_case();
-            failures += suite.generated_general_case();
-            sparse_peak = std::max(sparse_peak, suite.observed_workspace);
-            if (batch == 1)
-                for (int pattern = 1; pattern < 7; ++pattern)
-                    failures += suite.sparse_greedy_direct_case(pattern);
+    for (const auto [rows, domain] : {std::pair{248320, 248077}, std::pair{202048, 201000}}) {
+        kSparsePhysicalRows = rows;
+        kSparseTokenDomain  = domain;
+        std::cout << "sparse accept rows=" << rows << " domain=" << domain << '\n';
+        std::size_t sparse_peak = 0;
+        for (int k = 1; k <= 15; ++k) {
+            for (int batch = 1; batch <= 8; ++batch) {
+                SparseAcceptSuite suite(k, batch);
+                failures += suite.sparse_greedy_direct_case();
+                failures += suite.generated_general_case();
+                sparse_peak = std::max(sparse_peak, suite.observed_workspace);
+                if (batch == 1)
+                    for (int pattern = 1; pattern < 7; ++pattern)
+                        failures += suite.sparse_greedy_direct_case(pattern);
+            }
         }
-    }
-    if (ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-            kSparseTokenDomain, {false}, 1, 15, 1, 8) != sparse_peak ||
-        ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(kSparseTokenDomain, {true},
-                                                                       1, 15, 1, 8) != 0) {
-        std::cerr << "sparse interval workspace does not cover the observed domain\n";
-        ++failures;
-    }
-    for (bool raw : {false, true}) {
-        try {
-            (void)ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                kSparseTokenDomain, {raw}, 1, 16, 1, 8);
-            std::cerr << "sparse query admitted K=16\n";
+        if (ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                kSparseTokenDomain, {false}, 1, 15, 1, 8) != sparse_peak ||
+            ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(kSparseTokenDomain, {true},
+                                                                           1, 15, 1, 8) != 0) {
+            std::cerr << "sparse interval workspace does not cover the observed domain\n";
             ++failures;
-        } catch (const std::invalid_argument&) {}
-    }
-    for (int k : {1, 7, 15}) {
-        SparseAcceptSuite suite(k, 8);
-        failures += suite.sparse_general_mixed_case();
-        failures += suite.sparse_greedy_direct_case(0, true);
-        failures += SparseAcceptSuite(k, 1).repeated_history_case(false);
-        failures += SparseAcceptSuite(k, 1).repeated_history_case(true);
+        }
+        for (bool raw : {false, true}) {
+            try {
+                (void)ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                    kSparseTokenDomain, {raw}, 1, 16, 1, 8);
+                std::cerr << "sparse query admitted K=16\n";
+                ++failures;
+            } catch (const std::invalid_argument&) {}
+        }
+        for (int k : {1, 7, 15}) {
+            SparseAcceptSuite suite(k, 8);
+            failures += suite.sparse_general_mixed_case();
+            failures += suite.sparse_greedy_direct_case(0, true);
+            failures += SparseAcceptSuite(k, 1).repeated_history_case(false);
+            failures += SparseAcceptSuite(k, 1).repeated_history_case(true);
+        }
+
     }
 
     if (failures != 0) {

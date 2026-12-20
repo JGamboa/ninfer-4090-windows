@@ -29,6 +29,7 @@
 #include "ninfer/ops/sliding_window_attention.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/speculative_round.h"
+#include "models/muse_glimmer/dflash2/drafter.h"
 
 #include <cuda_runtime.h>
 
@@ -42,7 +43,8 @@ namespace {
 using detail::DFlashPersistentState;
 
 void require_dflash_state(const PrefillContext& state) {
-    if (state.dflash == nullptr || !state.execution.parameters.draft.has_value()) {
+    if (state.dflash == nullptr || (!state.execution.parameters.draft.has_value() &&
+                                    !state.execution.parameters.muse_draft.has_value())) {
         throw std::logic_error("masked draft schedule requires its weights and state");
     }
 }
@@ -88,10 +90,64 @@ DFlashFeatureSink batch_feature_sink_impl(DFlashBatchContext& state, const Tenso
     }
 }
 
+// The Muse drafter's rings, one view per layer (all layers are sliding).
+constexpr std::size_t kMuseDraftMaxLayers = 8;
+
+template <class Context>
+std::array<CyclicKVCacheLayerView, kMuseDraftMaxLayers> muse_draft_rings(Context& state,
+                                                                       std::size_t layers) {
+    if (layers == 0 || layers > kMuseDraftMaxLayers) {
+        throw std::invalid_argument("Muse drafter layer count is outside the ring table");
+    }
+    std::array<CyclicKVCacheLayerView, kMuseDraftMaxLayers> rings;
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        rings[layer] = dflash_state(state).local_layer(static_cast<std::uint32_t>(layer));
+    }
+    return rings;
+}
+
+template <class Context>
+void muse_append_context(Context& state, const Tensor& features, const Tensor& positions,
+                         const Tensor& commit_counts, const Tensor& lanes,
+                         ops::KVCacheAppendPrefixExecutionEnvelope envelope) {
+    const auto& config = *state.execution.parameters.model.config().draft;
+    const auto& muse   = *config.muse;
+    const std::int32_t width = features.ne[1];
+    const bool oversized     = width > static_cast<std::int32_t>(muse.window);
+    nvtx::ScopedRange append_range(nvtx::Name::DFlashContextAppend, nvtx::Category::DFlash,
+                                   static_cast<std::uint64_t>(width) * features.ne[2]);
+    muse_glimmer::dflash2::ContextAppend input;
+    input.features  = features;
+    input.positions = positions;
+    input.counts    = commit_counts;
+    input.lanes     = lanes;
+    input.envelope  = envelope;
+    Tensor window_count;
+    if (oversized) {
+        if (!state.execution.io.dflash_prefill) {
+            throw std::logic_error("DFlash prefill count storage is unavailable");
+        }
+        window_count = state.execution.io.dflash_prefill->local_append_count;
+        ops::set_i32_scalar(window_count, static_cast<std::int32_t>(muse.window),
+                            state.execution.device.stream);
+        input.full_window_count = &window_count;
+    }
+    const auto rings = muse_draft_rings(state, muse.layers);
+    muse_glimmer::dflash2::append_context(
+        muse, state.execution.parameters.muse_draft->weights,
+        muse_glimmer::dflash2::Rings(rings.data(), muse.layers), input, state.execution.work,
+        state.execution.device.stream);
+    state.execution.work.reset();
+}
+
 template <class Context>
 void append_context_impl(Context& state, const Tensor& features, const Tensor& positions,
                          const Tensor& commit_counts, const Tensor& lanes, const Tensor& table_rows,
                          ops::KVCacheAppendPrefixExecutionEnvelope envelope) {
+    if (state.execution.parameters.muse_draft) {
+        muse_append_context(state, features, positions, commit_counts, lanes, envelope);
+        return;
+    }
     {
         const auto& target         = state.execution.parameters.model.config().text;
         const auto& config         = *state.execution.parameters.model.config().draft;
@@ -384,9 +440,37 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
     }
 }
 
+void propose_muse_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& frame,
+                        std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes) {
+    const auto& muse = *state.execution.parameters.model.config().draft->muse;
+    const auto& draft = *state.execution.parameters.muse_draft;
+    muse_glimmer::dflash2::Proposal io;
+    io.anchors       = frame.anchors.slice(0, 0, batch_size);
+    io.frontiers     = frame.execution_frontiers.slice(0, 0, batch_size);
+    io.valid_columns = frame.proposal_valid_columns.slice(0, 0, batch_size);
+    io.lanes         = frame.state_destination_slots.slice(0, 0, batch_size);
+    io.sampling      = frame.sampling;
+    io.envelope      = envelopes.local;
+    io.drafts        = frame.draft_tokens.slice(1, 0, batch_size);
+    io.candidate_ids = frame.candidate_ids.slice(2, 0, batch_size);
+    io.proposal_q    = frame.proposal_q.slice(2, 0, batch_size);
+    const auto rings = muse_draft_rings(state, muse.layers);
+    state.execution.work.reset();
+    muse_glimmer::dflash2::propose(
+        muse, draft.weights, draft.target,
+        muse_glimmer::dflash2::Rings(rings.data(), muse.layers), io,
+        static_cast<std::int32_t>(k), batch_size, state.execution.work,
+        state.execution.device.stream);
+    state.execution.work.reset();
+}
+
 void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& frame,
                         std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes) {
-    if (state.execution.parameters.model.config().draft->dflash2) {
+    if (state.execution.parameters.muse_draft) {
+        nvtx::ScopedRange proposal_range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
+                                         static_cast<std::uint64_t>(k + 1U) * batch_size);
+        propose_muse_batch(state, frame, batch_size, k, envelopes);
+    } else if (state.execution.parameters.model.config().draft->dflash2) {
         nvtx::ScopedRange proposal_range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
                                          static_cast<std::uint64_t>(k + 1U) * batch_size);
         propose_dflash2_batch(state, frame, batch_size, k, envelopes);
@@ -601,8 +685,11 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
 
         state.execution.work.reset();
         Tensor compact_features = state.execution.work.alloc(
-            DType::BF16, {dimension(state.execution.parameters.draft->feature_projection.weight.k),
-                          width, batch_size});
+            DType::BF16,
+            {dimension(state.execution.parameters.model.config().text.hidden_size *
+                       std::uint64_t(state.execution.parameters.model.config()
+                                         .draft->target_layer_ids.size())),
+             width, batch_size});
         ops::prepare_ragged_prefix(dflash_state(state).pending_features, active_lanes,
                                    context_starts, frontiers, compact_features, append_positions,
                                    append_counts, state.execution.device.stream);
@@ -617,6 +704,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                          {}, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
                          &state.text_cache);
+        card.set_muse_rings(state.execution.sliding);
         DFlashFeatureSink sink =
             batch_feature_sink_impl(state, active_lanes, valid_columns, width, batch_size);
         {
