@@ -411,6 +411,88 @@ int run_silu_mul_quantize_case(std::int32_t k, std::int32_t t, bool joined, std:
     return check_fused_quantize(ideal, k, t, f.act, joined ? "silu_mul[2K]+quantize" : "silu_mul+quantize");
 }
 
+std::vector<float> make_norm_weight(std::int32_t k, bool unit_offset, std::uint32_t seed) {
+    std::vector<float> weight(k);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(unit_offset ? 0.0F : 1.0F, 0.35F);
+    for (auto& w : weight) w = normal(rng);
+    round_to_bf16(weight);
+    return weight;
+}
+
+// FP64 rmsnorm() of BF16-representable rows.
+std::vector<double> rmsnorm_oracle(const std::vector<double>& x, const std::vector<float>& weight,
+                                   std::int32_t k, std::int32_t t, double eps, bool unit_offset) {
+    std::vector<double> out(x.size());
+    for (std::int32_t tok = 0; tok < t; ++tok) {
+        const double* xt = &x[static_cast<std::size_t>(tok) * k];
+        double sum       = 0.0;
+        for (std::int32_t i = 0; i < k; ++i) sum += xt[i] * xt[i];
+        const double inv = 1.0 / std::sqrt(sum / k + eps);
+        for (std::int32_t i = 0; i < k; ++i) {
+            const double gain = unit_offset ? 1.0 + static_cast<double>(weight[i]) : weight[i];
+            out[static_cast<std::size_t>(tok) * k + i] = xt[i] * inv * gain;
+        }
+    }
+    return out;
+}
+
+// rmsnorm_residual_add: FP64 x + rmsnorm(y) against the updated BF16 x (BF16 output rounding plus
+// FP32 arithmetic on operands that may cancel). With `quantize`, the INT8 activation is checked
+// against the FP64 rmsnorm of the BF16 x the Op stored, as the contract composes the two Ops.
+int run_rmsnorm_residual_case(std::int32_t k, std::int32_t t, bool quantize, std::uint32_t seed) {
+    const auto y = make_activation(k, t, seed);
+    auto x       = make_activation(k, t, seed + 500u);
+    if (t > 1) { // token 1: y == 0 (make_activation) and x == 0 -> zero update, scale floor
+        std::fill_n(x.begin() + static_cast<std::size_t>(k), k, 0.0F);
+    }
+    const auto post = make_norm_weight(k, true, seed * 31u + 7u);
+    const auto pre  = make_norm_weight(k, true, seed * 37u + 9u);
+    const float post_eps = 1.0e-8F;
+    const float pre_eps  = 1.0e-5F;
+
+    const std::vector<double> yd(y.begin(), y.end());
+    std::vector<double> ref = rmsnorm_oracle(yd, post, k, t, post_eps, true);
+    double max_term = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        max_term = std::max({max_term, std::fabs(ref[i]), std::fabs(static_cast<double>(x[i]))});
+        ref[i] += x[i];
+    }
+
+    DeviceBuffer dy = to_device_bf16(y);
+    DeviceBuffer dx = to_device_bf16(x);
+    DeviceBuffer dpost = to_device_bf16(post);
+    DeviceBuffer dpre  = to_device_bf16(pre);
+    Tensor yt(dy.p, DType::BF16, {k, t});
+    Tensor xt(dx.p, DType::BF16, {k, t});
+    Tensor post_t(dpost.p, DType::BF16, {k});
+    Tensor pre_t(dpre.p, DType::BF16, {k});
+    FusedActivation f = make_fused_activation(k, t);
+    if (quantize) {
+        ops::rmsnorm_residual_add_quantize_activation_int8(yt, {post_t, post_eps, true}, xt,
+                                                           {pre_t, pre_eps, true}, f.act, nullptr);
+    } else {
+        ops::rmsnorm_residual_add(yt, {post_t, post_eps, true}, xt, nullptr);
+    }
+    cuda_synchronize();
+
+    const std::string label = std::string(quantize ? "rmsnorm_residual_add+quantize" : "rmsnorm_residual_add") +
+                              " K=" + std::to_string(k) + " T=" + std::to_string(t);
+    const std::vector<double> got = from_device_bf16(dx, x.size());
+    int failures = verify_pointwise(label, got, ref,
+                                    PointwiseCriterion{2.0e-6 * max_term, kGemmRelativeBf16});
+    const auto y_after = from_device<std::uint16_t>(dy.p, y.size());
+    for (std::size_t i = 0; i < y.size(); ++i) {
+        if (y_after[i] != f32_to_bf16(y[i])) { ++failures; break; }
+    }
+    if (quantize) {
+        failures += check_fused_quantize(rmsnorm_oracle(got, pre, k, t, pre_eps, true), k, t, f.act,
+                                         "rmsnorm_residual_add+quantize");
+    }
+    std::cout << (failures ? "FAIL " : "ok   ") << label << "\n";
+    return failures ? 1 : 0;
+}
+
 struct Case {
     std::int32_t n, k;
     std::uint32_t seed;
@@ -558,6 +640,15 @@ int main() {
     failures += run_silu_mul_quantize_case(256, 3, true, 65u);
     failures += run_silu_mul_quantize_case(8192, 4, false, 67u);
     failures += run_silu_mul_quantize_case(24576, 2, true, 69u);
+
+    for (const bool quantize : {false, true}) {
+        for (const std::int32_t t : {1, 5, 200}) {
+            failures += run_rmsnorm_residual_case(6656, t, quantize, 71u + t);
+        }
+        failures += run_rmsnorm_residual_case(256, 3, quantize, 73u);
+        failures += run_rmsnorm_residual_case(8192, 4, quantize, 75u);
+        failures += run_rmsnorm_residual_case(19968, 3, quantize, 77u);
+    }
 
     const std::vector<std::int32_t> core{1, 2, 3, 4, 8, 17, 64, 200};
     std::vector<std::int32_t> with_boundaries = core;

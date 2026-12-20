@@ -61,4 +61,16 @@ void launch_fq4_silu_mul_quantize(const void* gate_bf16, const void* up_bf16,
                                   std::int32_t tokens, std::int8_t* q, void* scale_f16,
                                   std::int32_t* group_sum, cudaStream_t stream);
 
+struct Fq4NormArgs {
+    const void* weight_bf16;
+    float eps;
+    bool unit_offset;
+};
+
+// x += rmsnorm(y, post); when `pre` is non-null also quantizes rmsnorm(x, *pre) of the updated x.
+void launch_fq4_rmsnorm_residual(const void* y_bf16, const Fq4NormArgs& post, void* x_bf16,
+                                 std::int32_t k, std::int32_t tokens, const Fq4NormArgs* pre,
+                                 std::int8_t* q, void* scale_f16, std::int32_t* group_sum,
+                                 cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

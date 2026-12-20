@@ -101,6 +101,38 @@ void rmsnorm_quantize_activation_int8(const Tensor& x, const RmsNormPrologue& no
                                       const Int8Activation& act, cudaStream_t stream);
 
 /**
+ * Op: RMSNorm residual update.
+ *
+ * Math: for token `t`, with rmsnorm() semantics of `norm` over `K`,
+ *     ideal[k,t] = x[k,t] + y[k,t] * inv_t * gain[k],  inv_t = 1 / sqrt(mean_k y[k,t]^2 + eps).
+ *
+ * Numeric: private FP32 arithmetic; the normalized rows are not materialized and the updated `x`
+ *   is rounded once to BF16.
+ *
+ * Domain: `y` and `x` contiguous 16-byte-aligned BF16 `[K,T]`, `K % 256 == 0`,
+ *   `K <= kFusedQuantizeMaxK`, `T >= 1`, not overlapping; `norm.weight` contiguous
+ *   16-byte-aligned BF16 `[K]`; `norm.eps` positive and finite.
+ *
+ * Effects: updates all of `x` in place; `y` is unchanged. No workspace.
+ */
+void rmsnorm_residual_add(const Tensor& y, const RmsNormPrologue& norm, Tensor& x,
+                          cudaStream_t stream);
+
+/**
+ * Op: RMSNorm residual update followed by RMSNorm + INT8 activation quantization of the result.
+ *
+ * Math: `rmsnorm_residual_add(y, post, x)` and then
+ *   `rmsnorm_quantize_activation_int8(x, pre, act)` on the updated BF16 `x`; both contracts
+ *   apply unchanged (the second reads exactly the BF16 values the first stored).
+ *
+ * Domain / effects: the union of the two Ops; `act` overlaps neither `y` nor `x`. No workspace.
+ */
+void rmsnorm_residual_add_quantize_activation_int8(const Tensor& y, const RmsNormPrologue& post,
+                                                   Tensor& x, const RmsNormPrologue& pre,
+                                                   const Int8Activation& act,
+                                                   cudaStream_t stream);
+
+/**
  * Op: SwiGLU activation followed by dynamic per-token symmetric INT8 activation quantization.
  *
  * Math: with silu_mul() semantics,

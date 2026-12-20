@@ -80,6 +80,44 @@ void rmsnorm_quantize_activation_int8(const Tensor& x, const RmsNormPrologue& no
                                         static_cast<std::int32_t*>(act.group_sum.data), stream);
 }
 
+namespace {
+
+detail::Fq4NormArgs norm_args(const RmsNormPrologue& norm, std::int32_t k) {
+    require(is_plain(norm.weight, DType::BF16, k, 1), "norm weight must be BF16 [K]");
+    require(norm.eps > 0.0F && std::isfinite(norm.eps), "norm eps must be positive and finite");
+    return {norm.weight.data, norm.eps, norm.unit_offset};
+}
+
+void validate_residual(const Tensor& y, const Tensor& x) {
+    require(x.ne[2] == 1 && x.ne[3] == 1 && x.ne[0] > 0 && x.ne[0] % 256 == 0 && x.ne[1] > 0 &&
+                x.ne[0] <= kFusedQuantizeMaxK,
+            "x must be [K,T] with K a multiple of 256 inside the fused domain");
+    require(is_plain(x, DType::BF16, x.ne[0], x.ne[1]) && is_plain(y, DType::BF16, x.ne[0], x.ne[1]),
+            "y/x must be same-shaped contiguous 16-byte-aligned BF16 [K,T]");
+}
+
+} // namespace
+
+void rmsnorm_residual_add(const Tensor& y, const RmsNormPrologue& norm, Tensor& x,
+                          cudaStream_t stream) {
+    validate_residual(y, x);
+    detail::launch_fq4_rmsnorm_residual(y.data, norm_args(norm, x.ne[0]), x.data, x.ne[0], x.ne[1],
+                                        nullptr, nullptr, nullptr, nullptr, stream);
+}
+
+void rmsnorm_residual_add_quantize_activation_int8(const Tensor& y, const RmsNormPrologue& post,
+                                                   Tensor& x, const RmsNormPrologue& pre,
+                                                   const Int8Activation& act,
+                                                   cudaStream_t stream) {
+    validate_residual(y, x);
+    validate_activation(act, x.ne[0], x.ne[1]);
+    const detail::Fq4NormArgs pre_args = norm_args(pre, x.ne[0]);
+    detail::launch_fq4_rmsnorm_residual(y.data, norm_args(post, x.ne[0]), x.data, x.ne[0], x.ne[1],
+                                        &pre_args, static_cast<std::int8_t*>(act.q.data),
+                                        act.scale.data,
+                                        static_cast<std::int32_t*>(act.group_sum.data), stream);
+}
+
 void silu_mul_quantize_activation_int8(const Tensor& gate, const Tensor& up,
                                        const Int8Activation& act, cudaStream_t stream) {
     const auto columns = [](const Tensor& t) {

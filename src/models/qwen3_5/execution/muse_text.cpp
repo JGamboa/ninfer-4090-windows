@@ -1,7 +1,6 @@
 #include "models/qwen3_5/execution/muse_text.h"
 
 #include "ninfer/ops/logit_softcap.h"
-#include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
 
 #include <stdexcept>
@@ -48,8 +47,7 @@ void require_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::i
 std::size_t muse_layer_workspace_bytes(const MuseLayerGeometry& g, std::int32_t max_tokens,
                                        std::int32_t batch, std::uint32_t max_keys) {
     const std::int64_t c = std::int64_t(max_tokens) * batch;
-    std::size_t scratch  = bf16_bytes(g.hidden, c)               // n (also post-norm output)
-                          + ops::int8_activation_bytes(g.hidden, max_tokens * batch) + 3U * 256U +
+    std::size_t scratch  = ops::int8_activation_bytes(g.hidden, max_tokens * batch) + 3U * 256U +
                           bf16_bytes(kQWidth, c)                 // q
                           + bf16_bytes(kKvWidth, c) * 2U         // k, v
                           + bf16_bytes(kQWidth, c) * 2U          // gate, attention out
@@ -77,7 +75,6 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
     }
     auto scope = work.scope();
 
-    Tensor n = work.alloc(DType::BF16, {g.hidden, columns});
     Tensor y = work.alloc(DType::BF16, {g.hidden, columns});
 
     // ---- attention ------------------------------------------------------------------------
@@ -110,11 +107,12 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
 
     Tensor attended2 = attended.view({kQWidth, columns});
     ops::linear_fq4(attended2, w.o, y, work, stream);
-    ops::rmsnorm(y, w.post_attention_norm, g.post_eps, true, n, stream);
-    ops::residual_add(n, x, stream);
+    // Residual update and the feed-forward input (norm + INT8) in one pass over x.
+    ops::rmsnorm_residual_add_quantize_activation_int8(
+        y, {w.post_attention_norm, g.post_eps, true}, x, {w.pre_feedforward_norm, g.eps, true}, act,
+        stream);
 
     // ---- feed-forward ---------------------------------------------------------------------
-    ops::rmsnorm_quantize_activation_int8(x, {w.pre_feedforward_norm, g.eps, true}, act, stream);
     const ops::Int8Activation h = ops::int8_activation_alloc(work, g.intermediate, columns);
     if (w.gate_up.codes != nullptr) {
         Tensor gu = work.alloc(DType::BF16, {2 * g.intermediate, columns});
@@ -130,8 +128,7 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
         ops::silu_mul_quantize_activation_int8(gate_out, up_out, h, stream);
     }
     ops::linear_fq4(h, w.down, y, stream);
-    ops::rmsnorm(y, w.post_feedforward_norm, g.post_eps, true, n, stream);
-    ops::residual_add(n, x, stream);
+    ops::rmsnorm_residual_add(y, {w.post_feedforward_norm, g.post_eps, true}, x, stream);
 }
 
 void muse_embed_norm(const Tensor& gathered, const Tensor& zero_weight, float eps, Tensor& out,

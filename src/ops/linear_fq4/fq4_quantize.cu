@@ -244,7 +244,118 @@ __global__ void __launch_bounds__(Warps * 32)
                                      group_sum);
 }
 
+__device__ __forceinline__ std::uint32_t bf16_pair(float lo, float hi) {
+    const __nv_bfloat162 p = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const std::uint32_t*>(&p);
+}
+
+// x += rmsnorm(y, post); with Quantize also act = quantize(rmsnorm(x, pre)) of the updated BF16 x,
+// which is still in registers.
+template <int Warps, int MaxGroups, bool Quantize>
+__global__ void __launch_bounds__(Warps * 32)
+    fq4_rmsnorm_residual_kernel(const __nv_bfloat16* __restrict__ y,
+                                const __nv_bfloat16* __restrict__ post_weight, float post_eps,
+                                float post_offset, __nv_bfloat16* __restrict__ x, int k,
+                                const __nv_bfloat16* __restrict__ pre_weight, float pre_eps,
+                                float pre_offset, std::int8_t* __restrict__ q,
+                                __half* __restrict__ scale, std::int32_t* __restrict__ group_sum) {
+    __shared__ float red_post[Warps];
+    __shared__ float red_pre[Warps];
+    __shared__ float red_max[Warps];
+    const int token  = blockIdx.x;
+    const int warp   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int groups = k >> 8;
+
+    const uint4* yt = reinterpret_cast<const uint4*>(y + static_cast<std::size_t>(token) * k);
+    uint4* xt       = reinterpret_cast<uint4*>(x + static_cast<std::size_t>(token) * k);
+    float v[MaxGroups][8];
+    uint4 xr[MaxGroups];
+    float sum = 0.0F;
+#pragma unroll
+    for (int i = 0; i < MaxGroups; ++i) {
+        const int g = warp + i * Warps;
+        if (g < groups) {
+            unpack8(yt[g * 32 + lane], v[i]);
+            xr[i] = xt[g * 32 + lane];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) { sum += v[i][e] * v[i][e]; }
+        }
+    }
+    sum       = block_sum<Warps>(sum, red_post, warp, lane);
+    float inv = rsqrtf(sum / static_cast<float>(k) + post_eps);
+    sum       = 0.0F;
+#pragma unroll
+    for (int i = 0; i < MaxGroups; ++i) {
+        const int g = warp + i * Warps;
+        if (g < groups) {
+            float gain[8];
+            float r[8];
+            unpack8(reinterpret_cast<const uint4*>(post_weight)[g * 32 + lane], gain);
+            unpack8(xr[i], r);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                v[i][e] = round_bf16(r[e] + v[i][e] * inv * (gain[e] + post_offset));
+                sum += v[i][e] * v[i][e];
+            }
+            xt[g * 32 + lane] =
+                make_uint4(bf16_pair(v[i][0], v[i][1]), bf16_pair(v[i][2], v[i][3]),
+                           bf16_pair(v[i][4], v[i][5]), bf16_pair(v[i][6], v[i][7]));
+        }
+    }
+    if constexpr (Quantize) {
+        sum = block_sum<Warps>(sum, red_pre, warp, lane);
+        inv = rsqrtf(sum / static_cast<float>(k) + pre_eps);
+#pragma unroll
+        for (int i = 0; i < MaxGroups; ++i) {
+            const int g = warp + i * Warps;
+            if (g < groups) {
+                float gain[8];
+                unpack8(reinterpret_cast<const uint4*>(pre_weight)[g * 32 + lane], gain);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    v[i][e] = round_bf16(v[i][e] * inv * (gain[e] + pre_offset));
+                }
+            }
+        }
+        quantize_units<Warps, MaxGroups>(v, groups, k, token, warp, lane, red_max, q, scale,
+                                         group_sum);
+    }
+}
+
 } // namespace
+
+void launch_fq4_rmsnorm_residual(const void* y_bf16, const Fq4NormArgs& post, void* x_bf16,
+                                 std::int32_t k, std::int32_t tokens, const Fq4NormArgs* pre,
+                                 std::int8_t* q, void* scale_f16, std::int32_t* group_sum,
+                                 cudaStream_t stream) {
+    const auto* y  = static_cast<const __nv_bfloat16*>(y_bf16);
+    auto* x        = static_cast<__nv_bfloat16*>(x_bf16);
+    const auto* pw = static_cast<const __nv_bfloat16*>(post.weight_bf16);
+    const float po = post.unit_offset ? 1.0F : 0.0F;
+    auto* scale    = static_cast<__half*>(scale_f16);
+    const bool small = k <= 8 * 4 * 256;
+    if (pre == nullptr) {
+        if (small) {
+            fq4_rmsnorm_residual_kernel<8, 4, false><<<tokens, 8 * 32, 0, stream>>>(
+                y, pw, post.eps, po, x, k, nullptr, 0.0F, 0.0F, nullptr, nullptr, nullptr);
+        } else {
+            fq4_rmsnorm_residual_kernel<32, 3, false><<<tokens, 32 * 32, 0, stream>>>(
+                y, pw, post.eps, po, x, k, nullptr, 0.0F, 0.0F, nullptr, nullptr, nullptr);
+        }
+    } else {
+        const auto* rw = static_cast<const __nv_bfloat16*>(pre->weight_bf16);
+        const float ro = pre->unit_offset ? 1.0F : 0.0F;
+        if (small) {
+            fq4_rmsnorm_residual_kernel<8, 4, true><<<tokens, 8 * 32, 0, stream>>>(
+                y, pw, post.eps, po, x, k, rw, pre->eps, ro, q, scale, group_sum);
+        } else {
+            fq4_rmsnorm_residual_kernel<32, 3, true><<<tokens, 32 * 32, 0, stream>>>(
+                y, pw, post.eps, po, x, k, rw, pre->eps, ro, q, scale, group_sum);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void launch_fq4_silu_mul_quantize(const void* gate_bf16, const void* up_bf16,
                                   std::int64_t gate_stride, std::int64_t up_stride, std::int32_t k,
