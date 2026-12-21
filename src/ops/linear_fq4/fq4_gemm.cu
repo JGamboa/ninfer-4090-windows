@@ -296,8 +296,8 @@ __device__ __forceinline__ uint4 ld_shared(unsigned addr) {
 // behind the MMAs of the current pass, so the tensor pipe never waits for shared memory. The only
 // barrier of a group stands before its last pass, when every warp has read the whole stage: it
 // waits for the next group, whose first vectors that pass prefetches, and frees the stage for the
-// group after it. Those copies are issued one per MMA step, the last of them in the first passes
-// of the next group, instead of as one burst that would hold the warp back.
+// group after it. Those copies are issued one per MMA step during the first chunk of the next
+// group (see kHead / kPerPass), instead of as one burst that would hold the warp back.
 //
 // The integer accumulators of a group are folded into the FP32 result during the first chunk of
 // the next group, each one right before the MMA that restarts it:
@@ -323,8 +323,15 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     static_assert(kRows * 8 % kThreads == 0 && kTok * 16 % kThreads == 0 && kSgWords <= kThreads);
     // A copy keeps the row parity of its thread (the bank swizzle below depends on it).
     static_assert((kThreads / 8) % 2 == 0 && (kThreads / 16) % 2 == 0);
-    // Copies 0..3 go out in the last pass of a group, the rest in the first chunk of the next.
-    static_assert(kCopies <= 4 + 4 * MT);
+    // Copy schedule: the 64 x 64 tile issues copies 0..3 of group g + 2 in the last pass of group g,
+    // right after its barrier, and the rest during the first chunk of group g + 1, four per pass.
+    // The 128 x 128 tile issues none behind the barrier, where every warp of the CTA reloads its
+    // operands from shared memory at once (measured +2..4% on the layer shapes): all of group g + 1
+    // go out during the first chunk of group g, three per pass, after MMA steps 0..2.
+    constexpr int kHead    = MT == 2 ? 4 : 0;
+    constexpr int kPerPass = MT == 2 ? 4 : 3;
+    static_assert(kHead <= kPerPass);
+    static_assert(kCopies <= kHead + kPerPass * MT);
 
     extern __shared__ __align__(16) std::uint8_t smem_raw[];
     const unsigned smem_base = smem_addr(smem_raw);
@@ -437,9 +444,9 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     for (int idx = 0; idx < kCopies; ++idx) { issue_copy(idx, 0, 0u); }
     cp_commit();
     if (groups > 1) {
-        // Group 1 starts like every later group: its first copies now, the rest during group 0.
+        // Group 1 starts like every later group: its head copies now, the rest during group 0.
 #pragma unroll
-        for (int idx = 0; idx < kCopies && idx < 4; ++idx) { issue_copy(idx, 1, 0u); }
+        for (int idx = 0; idx < kCopies && idx < kHead; ++idx) { issue_copy(idx, 1, 0u); }
     }
     cp_commit();
     cp_wait<1>();
@@ -531,7 +538,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
             // The B registers are refilled as soon as their last use has been issued.
             if (mt == MT - 1 && j == 1) { load_b(0, b_next + b_frag0); }
             if (mt == MT - 1 && j == 3) { load_b(1, b_next + b_frag1); }
-            if (issue_step0 >= 0 && issue_step0 + j < kCopies) {
+            if (issue_step0 >= 0 && j < kPerPass && issue_step0 + j < kCopies) {
                 issue_copy(issue_step0 + j, issue_grp,
                            static_cast<unsigned>(acc[mt][NT - 1][0] & opaque_zero));
             }
@@ -551,8 +558,8 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
         for (int mt = 0; mt < MT; ++mt) {
             const unsigned a_next = mt + 1 < MT ? stage + a_frag + static_cast<unsigned>((mt + 1) * 16 * 128)
                                                 : stage + (a_frag ^ 64u);
-            pass(mt, true, sg_prev, a_next, stage + 128u, next && 4 + 4 * mt < kCopies ? 4 + 4 * mt : -1,
-                 g + 1);
+            const int copy0 = kHead + kPerPass * mt;
+            pass(mt, true, sg_prev, a_next, stage + 128u, next && copy0 < kCopies ? copy0 : -1, g + 1);
         }
         // Chunk 1.
 #pragma unroll
@@ -568,7 +575,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
             }
             const unsigned a_next =
                 !last ? stage + (a_frag ^ 64u) + static_cast<unsigned>((mt + 1) * 16 * 128) : other + a_frag;
-            pass(mt, false, nullptr, a_next, other, last && next2 ? 0 : -1, g + 2);
+            pass(mt, false, nullptr, a_next, other, last && next2 && kHead > 0 ? 0 : -1, g + 2);
         }
     };
     // The loop body has no data-dependent branch, so each group is one basic block up to its

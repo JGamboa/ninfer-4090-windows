@@ -223,10 +223,10 @@ development; the table is from an idle-GPU run (8% utilization at start).
   one CTA per SM. Shared-memory staging of a 64 x 64 tile (the prefill kernel instantiated at
   that size) ties on the large shapes and loses on `T` that is not a multiple of 64.* Prefill (`T>=256`, shared-memory tiled route), T=1024: q_proj 436, o_proj 347, gate/up 468,
   down 375 TOPS INT8-equivalent (2*N*K*T / time), against 298 / 296 / 329 / 328 for the previous
-  register-only 128x64 tile; the pure-MMA ceiling measured on this card is about 680 TOPS. A
-  diagnostic build without the group fold, without the cp.async issue, and without the CTA
-  barrier gave +0%, +4% and +8% on gate/up, so the remaining gap is mostly pipeline structure
-  (one barrier per group, one CTA per SM). Wave quantization costs the 6656-row shapes at
+  register-only 128x64 tile; the pure-MMA ceiling measured on this card is about 680 TOPS.
+  (An early diagnostic reported +0% without the group fold; a later one on o_proj `T=2048`
+  measured +26% without the fold and +4.5% without the cp.async wait and barrier, see "Where the
+  rest goes" below.) Wave quantization costs the 6656-row shapes at
   `T=1024` (416 CTAs on 128 SMs); `--prefill-chunk 2048` removes most of it. For `65<=T<256` the
   register-only tile is faster than the 128-token tile (measured crossover about 200), so
   the shared-memory route starts at `T=256`.
@@ -245,6 +245,34 @@ development; the table is from an idle-GPU run (8% utilization at start).
   takes pipe time, I2F/FADD and one LDS.128 per four MMAs do not), which is why the fold is kept
   in one block per pass instead of being interleaved. ncu: L2 at 60% of its peak throughput, so
   the kernel is not L2 bound; the tensor pipe is about 70% busy.
+* Copy schedule (2026-12-21, RTX 4090, `T=2048`, interleaved A/B of two binaries, two rounds,
+  run-to-run spread under 1%): the 128 x 128 tile used to issue four copies right after the group
+  barrier, where all eight warps also reload their operands from shared memory (ncu: that tail is
+  about 12% of the loop's warp samples, mostly `stall_mio`). Issuing every copy of group g + 1 in
+  the first chunk of group g, three per pass, and none behind the barrier: q_proj 471 -> 485,
+  attention parent 462 -> 481, o_proj 429 -> 440, gate/up 482 -> 506, down 471 -> 507 TOPS
+  (+2.4..+7.8%, +5.4% FLOP-weighted: 470 -> 496). The 64 x 64 tile (6656/8704-row tails) keeps its
+  four copies behind the barrier: without them o_proj, the attention parent and down lose 2..3%.
+  Spreading the copies over six passes (two per pass, two passes of chunk 1) is 7% slower: the
+  late copies make the barrier wait. End to end (`ninfer_bench`, text artifact, INT4 KV,
+  `--prefill-chunk 2048`, 3 repetitions, GPU shared with other jobs between runs): baseline
+  7527 / 6940 / 5786 tok/s at 3.5K / 15.9K / 64K, new kernel 7729 / 7168 / 5851 and
+  7539 / 7077 / 5798 in two runs (+0.2..+3.3%).
+* The fold is not a placement problem (same session): folding each tile in the passes right after
+  its last MMA with the scale words two groups ahead (no extra shared memory: the words needed
+  after the recycling barrier stay in registers) measured 0% (ncu identical); additionally tying
+  each fold step to an MMA result -1%; spreading the units evenly over six passes -2..-3%; a
+  constant restart seed (dropping the `f & opaque_zero` dependency) spills 200 B. The SASS shows
+  why: ptxas regroups the folds into blocks whatever the source order. A microbenchmark (8 warps,
+  64 MMAs then a block of N FFMA per warp, half the warps phase-shifted or not) gives 641 / 601 /
+  515 / 447 TOPS for N = 64 / 128 / 256 / 512 independently of the shift and of 4, 8 or 16 warps:
+  FP32 instructions do not overlap the INT8 MMAs of other warps on the same SM sub-partition, so
+  the fold costs its FP instruction count (3 per accumulator per group, the minimum that keeps the
+  magic-number subtraction exact) wherever it is placed. Accumulator reuse is not a limit: one
+  warp per sub-partition reaches 676 TOPS cycling over 2 accumulators (452 with 1).
+* Per-CTA fixed cost (16384-row shapes, 16 integer waves, `T=2048`): 421 / 467 / 491 / 490 / 494
+  TOPS at K = 2048 / 4096 / 6656 / 13312 / 19968, so a persistent or stream-K kernel could recover
+  at most about 1% at K=6656 and about 5% on o_proj (K=4096); not done.
 * Measured and not kept: both chunks of A and B in registers (255 registers, the spilled cp.async
   pointers cost 9%); a lazy fold serialized between two MMAs (-3..-5%); folding each pass behind
   the MMAs of the next one (-6..-10%); two or three copies per MMA step (+2..-7%); B copies before
