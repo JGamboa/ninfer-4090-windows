@@ -214,7 +214,19 @@ tables). `muse_global_kv_storage()` resolves the user's choice: `bf16` becomes `
 artifacts (the model was trained with INT4 global KV) is a launcher decision; the engine does not
 distinguish "default bf16" from "explicit bf16".
 
-Bytes per token across the 13 global layers: 13312 (BF16), 4160 (INT4). Page-group bytes and the
+**Block-sparse global attention (opt-in).** `EngineOptions::global_attention`
+(`--global-attention sparse`) makes `muse_run_layers` call `muse_key_summary_update` and
+`muse_sparse_attention` in the global layers instead of `muse_attention`; the default `exact`
+leaves every route as it was. It is a training-free approximation of the model: selection rule,
+kernels, measured quality and speed are in [muse-attention.md](muse-attention.md), section 9.
+`DecoderStateSpec::global_attention` adds one FP16 key-summary plane per global layer to the Main
+pool, after every other plane (`PagedKVCache::summary_pages`), so summaries share the pages,
+frontier, replicas, prefix reuse and slot snapshots of the K/V they describe; a snapshot written
+in one mode is rejected in the other by the plane-count check. `validate_target_options` rejects
+`sparse` for non-Muse artifacts and out-of-range budgets.
+
+Bytes per token across the 13 global layers: 13312 (BF16), 4160 (INT4); sparse global attention
+adds 104, 208 or 416 (`summary_tokens` 64, 32, 16). Page-group bytes and the
 capacity curve come from the layout planners, so `resolve_kv_capacity` needs no Muse-specific code
 (tested through the real planners in `test_muse_config.cpp`).
 

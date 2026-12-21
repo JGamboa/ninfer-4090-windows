@@ -871,6 +871,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--kv-host` | Qwen4 only (`--kv-dtype fp8`): K/V and raw index-key planes in pinned host memory read over PCIe, so `--max-context` is bounded by host RAM; same semantics as the CLI option in [cli.md](cli.md) | off |
 | `--kv-host-cache-blocks N` | with `--kv-host`: Device block cache size per attention layer in 4-token blocks (`0` disables it, otherwise at least 64) | `8192` |
 | `--kv-host-stage-blocks N` | with `--kv-host`: Device staging cache slots for prefill chunks (see [cli.md](cli.md)) | `131072` |
+| `--global-attention exact\|sparse` | Muse Glimmer only: `sparse` replaces the exact global attention by a training-free block selection, an approximation that changes outputs (quality and speed in [muse-attention.md](maintainer/muse-attention.md), section 9) | `exact` |
+| `--sparse-attention SPEC` | same as the CLI option in [cli.md](cli.md); with `--global-attention sparse`: `top=N,sink=N,local=N,tile=1\|2\|4\|8,summary=16\|32\|64` (64-token blocks: highest-scoring earlier blocks, leading blocks, most recent blocks; query columns sharing one selection; tokens per key summary). Contexts up to `(sink+top+local)*64` tokens stay exact | `top=223,sink=1,local=32,tile=8,summary=64` (16384 tokens) |
 | `--spec mtp\|dflash\|dflash2` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` | unset |
 | `--lm-head-draft` | optimized proposal head | off |

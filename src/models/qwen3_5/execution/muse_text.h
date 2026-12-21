@@ -11,6 +11,7 @@
 #include "core/tensor.h"
 #include "ninfer/ops/linear_fq4.h"
 #include "ninfer/ops/muse_attention.h"
+#include "ninfer/ops/muse_sparse_attention.h"
 
 #include <cuda_runtime.h>
 
@@ -57,22 +58,34 @@ struct MuseLayerWeights {
     ops::Fq4Weight down;
 };
 
+// Opt-in block-sparse attention of one global layer (ninfer/ops/muse_sparse_attention.h): the
+// layer's key summary plane, kept current by muse_layer after every cache write, and the
+// startup-fixed selection. A training-free approximation of the layer's exact attention.
+struct MuseSparseGlobal {
+    Tensor summary; // FP16 [128, R, pages, 2]
+    ops::MuseSparseSelection selection;
+};
+
 // Transient workspace one muse_layer call needs for `max_tokens` columns per row, `batch` rows and
-// at most `max_keys` visible keys.
+// at most `max_keys` visible keys. `sparse` (optional) is the selection of a block-sparse global
+// layer.
 [[nodiscard]] std::size_t muse_layer_workspace_bytes(const MuseLayerGeometry& geometry,
                                                      std::int32_t max_tokens, std::int32_t batch,
-                                                     std::uint32_t max_keys);
+                                                     std::uint32_t max_keys,
+                                                     const ops::MuseSparseSelection* sparse = nullptr);
 
 // Runs one layer in place over x. positions I32 [tokens,batch], rows I32 [batch] address the
 // layer's cache exactly as muse_qk_prepare / muse_attention define them. The cache is written
 // with this call's K/V before attention reads it. valid_columns (I32 [batch], optional): columns
 // t >= valid_columns[b] of row b do not write the cache (a speculative verify block's dead tail,
-// whose positions repeat the last live position).
+// whose positions repeat the last live position). sparse (optional, global layers only): the
+// layer runs muse_sparse_attention and updates its key summaries instead of exact attention.
 void muse_layer(const MuseLayerGeometry& geometry, const MuseLayerWeights& weights,
                 std::int32_t tokens, std::int32_t batch, const Tensor& positions,
                 const Tensor& rows, const ops::MuseKvCacheView& cache,
                 ops::MuseAttentionEnvelope envelope, Tensor& x, WorkspaceArena& work,
-                cudaStream_t stream, const Tensor* valid_columns = nullptr);
+                cudaStream_t stream, const Tensor* valid_columns = nullptr,
+                const MuseSparseGlobal* sparse = nullptr);
 
 // Embedding epilogue: weightless RMSNorm (eps) of the gathered rows. `zero_weight` is a BF16
 // [hidden] vector of zeros (gain 1 + 0); no sqrt(hidden) scaling. out must not alias gathered.

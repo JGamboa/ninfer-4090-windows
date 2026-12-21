@@ -30,6 +30,7 @@ struct Options {
     std::uint32_t kv_host_cache_blocks = 8192;
     std::uint32_t kv_host_stage_blocks = 131072;
     SpeculativeOptions speculative;
+    GlobalAttentionOptions global_attention;
     bool enable_vision              = false;
     std::uint32_t vision_max_tokens = 8192;
     bool use_cuda_graph             = true;

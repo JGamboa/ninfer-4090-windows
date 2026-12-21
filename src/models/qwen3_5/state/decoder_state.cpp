@@ -18,7 +18,8 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
                               std::int32_t kv_heads, std::int32_t head_dim, KvCacheStorage storage,
                               std::int32_t table_rows, std::uint32_t physical_page_groups,
                               std::int32_t index_head_dim, std::int32_t index_compress_ratio,
-                              bool host_resident = false, LayoutBuilder* host_builder = nullptr) {
+                              bool host_resident = false, LayoutBuilder* host_builder = nullptr,
+                              const GlobalAttentionOptions& global_attention = {}) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0 || index_head_dim < 0) {
@@ -66,6 +67,21 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     for (std::uint32_t layer = 0; index_head_dim > 0 && layer < layers; ++layer) {
         geometry.planes.push_back({DType::BF16, index_head_dim / index_compress_ratio, 1, 256});
     }
+    // Key summary planes (block-sparse global attention) follow every other plane.
+    std::int32_t summary_sub_blocks = 0;
+    if (global_attention.sparse()) {
+        const std::uint32_t tokens = global_attention.summary_tokens;
+        if (storage != KvCacheStorage::MuseBFloat16 && storage != KvCacheStorage::Int4Group32) {
+            throw std::invalid_argument("Sparse global attention requires a Muse KV storage");
+        }
+        if (tokens != 16 && tokens != 32 && tokens != 64) {
+            throw std::invalid_argument("Sparse global attention summary_tokens must be 16, 32 or 64");
+        }
+        summary_sub_blocks = kPagedKVPageSize / static_cast<std::int32_t>(tokens);
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            geometry.planes.push_back({DType::FP16, 2 * summary_sub_blocks, kv_heads, 256});
+        }
+    }
     std::vector<std::uint8_t> host_planes;
     if (host_resident) {
         // K/V data and scale planes, then the raw index keys; the pooled keys stay on the Device.
@@ -91,6 +107,7 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         .layer_storage  = layer_storage,
         .index_head_dim = index_head_dim,
         .index_compress_ratio = index_head_dim > 0 ? index_compress_ratio : 0,
+        .global_attention     = global_attention,
     };
 }
 
@@ -102,6 +119,10 @@ std::size_t PagedKVCacheLayout::bytes_per_token_layer() const {
            (index_head_dim > 0
                 ? static_cast<std::size_t>(index_head_dim / index_compress_ratio) *
                       dtype_size(DType::BF16)
+                : 0U) +
+           (global_attention.sparse()
+                ? static_cast<std::size_t>(2 * kPagedKVPageSize / global_attention.summary_tokens) *
+                      static_cast<std::size_t>(kv_heads) * dtype_size(DType::FP16)
                 : 0U);
 }
 
@@ -111,7 +132,7 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
                                 spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
                                 spec.text_physical_page_groups, spec.index_head_dim,
                                 spec.index_compress_ratio, spec.text_kv_host_resident,
-                                spec.host_builder);
+                                spec.host_builder, spec.global_attention);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_heads,
                                    spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
@@ -126,10 +147,12 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout,
     : pages_(backing, layout.pages, host_backing), execution_tables_(backing, layout.execution_tables, pages_),
       layers_(layout.layers), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
       layer_storage_(layout.layer_storage), index_head_dim_(layout.index_head_dim),
-      index_compress_ratio_(layout.index_compress_ratio) {
+      index_compress_ratio_(layout.index_compress_ratio),
+      global_attention_(layout.global_attention) {
     if (pages_.plane_count() !=
         static_cast<std::size_t>(layers_) *
-            (layer_storage_.planes_per_layer() + (index_head_dim_ > 0 ? 2U : 0U))) {
+            (layer_storage_.planes_per_layer() + (index_head_dim_ > 0 ? 2U : 0U) +
+             (global_attention_.sparse() ? 1U : 0U))) {
         throw std::invalid_argument("Paged KV layer plane inventory is inconsistent");
     }
 }
@@ -200,6 +223,18 @@ Tensor PagedKVCache::pooled_index_pages(std::uint32_t layer) const {
     }
     return pages_.plane(static_cast<std::size_t>(layers_) * (layer_storage_.planes_per_layer() + 1U) +
                         layer);
+}
+
+Tensor PagedKVCache::summary_pages(std::uint32_t layer) const {
+    if (!global_attention_.sparse() || layer >= layers_) {
+        throw std::out_of_range("Paged KV has no key summary plane for this layer");
+    }
+    const Tensor& plane = pages_.plane(
+        static_cast<std::size_t>(layers_) *
+            (layer_storage_.planes_per_layer() + (index_head_dim_ > 0 ? 2U : 0U)) +
+        layer);
+    // Pool plane [2R, page_tokens, pages, kv_heads] holds 128 * R elements per (page, head).
+    return plane.view({128, plane.ne[0] / 2, plane.ne[2], plane.ne[3]});
 }
 
 std::size_t DecoderStateLayout::kv_payload_bytes() const noexcept {

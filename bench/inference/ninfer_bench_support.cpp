@@ -1,4 +1,5 @@
 #include "ninfer_bench_support.h"
+#include "product/global_attention_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -307,6 +308,8 @@ std::string usage_text(std::string_view program) {
         << " (default: " << kDefaultPrefillChunk << ")\n"
         << "  --kv-dtype <bf16|int8|int4|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8>  KV cache "
            "storage (default: bf16)\n"
+        << "  --global-attention <exact|sparse>  Muse Glimmer global attention (default: exact)\n"
+        << "  --sparse-attention <spec>   top=N,sink=N,local=N,tile=N,summary=N,shrink=F\n"
         << "  --spec <mtp|dflash|dflash2> speculative backend (default: none)\n"
         << "  --draft-tokens <n>         MTP 1..5; DFlash/DFlash2 1..15\n"
         << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
@@ -361,6 +364,12 @@ BenchOptions parse_args(int argc, char** argv) {
             options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value("--kv-dtype"));
+        } else if (arg == "--global-attention") {
+            options.global_attention.mode =
+                product::parse_global_attention_mode(value("--global-attention"));
+        } else if (arg == "--sparse-attention") {
+            product::parse_sparse_attention_spec(value("--sparse-attention"),
+                                                 options.global_attention);
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value("--spec"));
         } else if (arg == "--draft-tokens") {

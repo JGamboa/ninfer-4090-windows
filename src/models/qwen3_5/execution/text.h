@@ -360,7 +360,9 @@ private:
 
 // Transient workspace of a Muse text pass (one layer's scratch at the wider of the two layer
 // kinds) for `tokens` columns per row, `batch` rows and at most `max_keys` visible keys.
+// `global_attention` is the Program's startup-fixed global-layer attention (exact or block-sparse).
 [[nodiscard]] std::size_t muse_text_workspace_bytes(const TextConfig& config, std::int32_t tokens,
-                                                    std::int32_t batch, std::uint32_t max_keys);
+                                                    std::int32_t batch, std::uint32_t max_keys,
+                                                    const GlobalAttentionOptions& global_attention);
 
 } // namespace ninfer::models::qwen3_5::execution

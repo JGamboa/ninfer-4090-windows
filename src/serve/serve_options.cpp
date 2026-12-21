@@ -1,4 +1,5 @@
 #include "serve/serve_options.h"
+#include "product/global_attention_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -96,6 +97,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--request-log-jsonl FILE] [--slot-save-path DIR] [--auto-save-evicted] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N] [--kv-host-stage-blocks N]] "
+           "[--global-attention exact|sparse [--sparse-attention top=N,sink=N,local=N,...]] "
            "[--spec mtp|dflash|dflash2 --draft-tokens N] "
            "[--ngram chain [--ngram-max V] [--ngram-n N] [--ngram-min N] [--ngram-pool-mib M]] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
@@ -339,6 +341,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
+        } else if (arg == "--global-attention") {
+            options.global_attention.mode =
+                product::parse_global_attention_mode(require_value("--global-attention"));
+        } else if (arg == "--sparse-attention") {
+            product::parse_sparse_attention_spec(require_value("--sparse-attention"),
+                                                 options.global_attention);
         } else if (arg == "--kv-host") {
             options.kv_host = true;
         } else if (arg == "--kv-host-stage-blocks") {

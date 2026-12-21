@@ -1,4 +1,5 @@
 #include "options.h"
+#include "product/global_attention_options.h"
 #include "product/speculative_options.h"
 
 #include <cerrno>
@@ -90,6 +91,7 @@ std::string usage_text(const char* argv0) {
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
            "       [--kv-dtype bf16|int8|int4|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N] [--kv-host-stage-blocks N]]\n"
+           "       [--global-attention exact|sparse [--sparse-attention top=N,sink=N,local=N,...]]\n"
            "       [--spec mtp|dflash|dflash2 --draft-tokens N]\n"
            "       [--lm-head-draft]\n"
            "       [--ngram chain [--ngram-max V] [--ngram-n N] [--ngram-min N]\n"
@@ -116,6 +118,7 @@ std::string usage_text(const char* argv0) {
            "--kv-host-cache-blocks sets the Device block cache per attention layer (4-token "
            "blocks, default 8192, 0 disables it); --kv-host-stage-blocks sizes the Device staging "
            "cache that prefill chunks fill per layer (default 131072, 0 disables it).\n"
+           + std::string(product::kSparseAttentionUsage) +
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of sizing headroom.\n"
@@ -165,6 +168,10 @@ Options parse_options(int argc, char** argv) {
             options.kv_host_stage_blocks = parse_u32(value(arg), "kv-host-stage-blocks");
         } else if (arg == "--kv-host-cache-blocks") {
             options.kv_host_cache_blocks = parse_u32(value(arg), "kv-host-cache-blocks");
+        } else if (arg == "--global-attention") {
+            options.global_attention.mode = product::parse_global_attention_mode(value(arg));
+        } else if (arg == "--sparse-attention") {
+            product::parse_sparse_attention_spec(value(arg), options.global_attention);
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {

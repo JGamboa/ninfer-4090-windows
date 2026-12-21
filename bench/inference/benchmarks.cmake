@@ -6,3 +6,9 @@ ninfer_internal_includes(ninfer_bench)
 target_include_directories(ninfer_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(ninfer_bench PRIVATE NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_link_libraries(ninfer_bench PRIVATE ninfer_engine ${NINFER_CUDART_TARGET})
+
+# Quality/speed harness for the Muse Glimmer block-sparse global attention.
+add_executable(ninfer_muse_sparse_eval "${CMAKE_CURRENT_LIST_DIR}/muse_sparse_eval.cpp")
+ninfer_internal_includes(ninfer_muse_sparse_eval)
+target_link_libraries(ninfer_muse_sparse_eval PRIVATE ninfer_engine ninfer::json
+  ${NINFER_CUDART_TARGET})

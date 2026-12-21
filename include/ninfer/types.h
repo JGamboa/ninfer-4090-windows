@@ -114,6 +114,32 @@ struct SpeculativeOptions {
     NgramOptions ngram;
 };
 
+// Global (NoPE) attention of a Muse Glimmer model. Exact is the model's own mathematics and the
+// default. Sparse is an opt-in, training-free approximation: every tile of up to `tile_columns`
+// query columns attends `sink_blocks` leading 64-token blocks, the `local_blocks` most recent
+// blocks and the `top_blocks` highest-scoring earlier blocks (scored from per-block key
+// summaries) instead of every key. Contexts of at most (sink + top + local) * 64 tokens are
+// exact. See docs/maintainer/muse-attention.md, "Block-sparse global attention".
+enum class GlobalAttentionMode : std::uint8_t {
+    Exact,
+    Sparse,
+};
+
+struct GlobalAttentionOptions {
+    GlobalAttentionMode mode = GlobalAttentionMode::Exact;
+    // Sparse only. top_blocks in [1, 262144]; local_blocks >= 1; tile_columns in {1, 2, 4, 8};
+    // summary_tokens (tokens per mean-key summary) in {16, 32, 64}.
+    std::uint32_t top_blocks     = 223;
+    std::uint32_t sink_blocks    = 1;
+    std::uint32_t local_blocks   = 32;
+    std::uint32_t tile_columns   = 8;
+    std::uint32_t summary_tokens = 64;
+
+    [[nodiscard]] bool sparse() const noexcept { return mode == GlobalAttentionMode::Sparse; }
+
+    friend bool operator==(const GlobalAttentionOptions&, const GlobalAttentionOptions&) = default;
+};
+
 enum class StartupPhase : std::uint8_t {
     EngineStartup,
     CudaInitialize,
@@ -244,6 +270,8 @@ struct EngineOptions {
     // instead of once per column (0 disables it; needs kv_host_cache_blocks != 0).
     std::uint32_t kv_host_stage_blocks = 131072;
     SpeculativeOptions speculative;
+    // Muse Glimmer only; every other model requires the default (Exact).
+    GlobalAttentionOptions global_attention;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
     // Zero selects a bounded worker count from the detected host concurrency.

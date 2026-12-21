@@ -3,6 +3,7 @@
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
 #include "product/prompt_input/prompt_input.h"
+#include "product/global_attention_options.h"
 #include "product/speculative_options.h"
 
 #include "ninfer/engine.h"
@@ -326,6 +327,7 @@ int main(int argc, char** argv) {
         engine_options.kv_host_cache_blocks = cli.kv_host_cache_blocks;
         engine_options.kv_host_stage_blocks = cli.kv_host_stage_blocks;
         engine_options.speculative        = cli.speculative;
+        engine_options.global_attention   = cli.global_attention;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_max_tokens  = cli.vision_max_tokens;
         engine_options.use_cuda_graph     = cli.use_cuda_graph;

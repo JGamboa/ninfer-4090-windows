@@ -269,6 +269,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         };
     }
     engine_options.kv_cache                 = options_.kv_cache;
+    engine_options.global_attention         = options_.global_attention;
     engine_options.kv_host                  = options_.kv_host;
     engine_options.kv_host_cache_blocks     = options_.kv_host_cache_blocks;
     engine_options.kv_host_stage_blocks     = options_.kv_host_stage_blocks;
