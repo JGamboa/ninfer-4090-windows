@@ -68,6 +68,46 @@ int main() {
     failures += check(insufficient_rejected,
                       "automatic KV capacity accepted less than the minimum reservation");
 
+    // A costlier plan of the same capacity axis (a wider prefill unit: +100 bytes everywhere) is
+    // taken only when it reaches the base capacity out of slack.
+    {
+        using ninfer::KvCapacityPolicy;
+        using ninfer::runtime::resolve_kv_capacity;
+        using ninfer::runtime::resolve_without_capacity_loss;
+        ninfer::runtime::SequenceCapacityCurve wide = curve;
+        wide.minimum_device_reservation_bytes       = 1100;
+        const auto policy = KvCapacityPolicy::automatic(50);
+        // Base reaches the maximum (6 pages, 1512 bytes); wide needs 1612 + 50 headroom.
+        const auto roomy = resolve_kv_capacity(policy, curve, 1662);
+        const auto taken = resolve_without_capacity_loss(policy, roomy, wide, 1662);
+        failures += check(roomy.main_page_groups == 6 && taken && taken->main_page_groups == 6 &&
+                              taken->runtime_reservation_bytes == 1612,
+                          "costlier plan was not taken although it keeps capacity and headroom");
+        const auto tight = resolve_kv_capacity(policy, curve, 1661);
+        failures += check(tight.main_page_groups == 6 &&
+                              !resolve_without_capacity_loss(policy, tight, wide, 1661),
+                          "costlier plan was taken out of the automatic headroom");
+        // Base grows to 4 pages; the wide plan would reach only 3.
+        const auto shared = resolve_kv_capacity(policy, curve, 1360);
+        failures += check(shared.main_page_groups == 4 &&
+                              !resolve_without_capacity_loss(policy, shared, wide, 1360),
+                          "costlier plan was taken at the price of KV capacity");
+        // Base fits only its minimum; the wide plan does not fit at all and must not throw.
+        const auto minimal = resolve_kv_capacity(policy, curve, 1049);
+        failures += check(!resolve_without_capacity_loss(policy, minimal, wide, 1049),
+                          "costlier plan was taken although it does not fit");
+        // Explicit capacity: same pages, taken exactly when the reservation fits.
+        const auto fixed_policy = KvCapacityPolicy::explicit_capacity(192);
+        const auto fixed        = resolve_kv_capacity(fixed_policy, curve, 1228);
+        const auto fixed_wide   = resolve_without_capacity_loss(fixed_policy, fixed, wide, 1228);
+        failures += check(fixed.main_page_groups == 3 && fixed_wide &&
+                              fixed_wide->main_page_groups == 3 &&
+                              fixed_wide->runtime_reservation_bytes == 1228,
+                          "explicit capacity did not take a fitting costlier plan");
+        failures += check(!resolve_without_capacity_loss(fixed_policy, fixed, wide, 1227),
+                          "explicit capacity took a costlier plan that does not fit");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

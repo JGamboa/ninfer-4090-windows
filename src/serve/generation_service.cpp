@@ -244,6 +244,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.max_pending_requests     = options_.max_pending_requests;
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
     engine_options.prefill_chunk            = options_.prefill_chunk;
+    engine_options.stable_session_layout    = !options_.slot_save_path.empty();
     engine_options.decode_rounds_per_prefill = options_.decode_rounds_per_prefill;
     engine_options.decode_share_percent      = options_.decode_share_percent;
     engine_options.prefill_step_target_ms    = options_.prefill_step_target_ms;
