@@ -537,6 +537,11 @@ conversation"）：嵌套的 structural frontier 之间仍按 marginal value 竞
 trailing 候选（`DefaultAutomatic`、`RequestedAutomatic`、`EngineObserved`）不再把它遮蔽。该 credit 只
 影响调度时的 projection；capture 时它仍然只能使用空余的 shared 终态，不参与 pressure。
 
+Active lane 的 capture 在它结束之前被该 lane pin 住：admission planner 既不能 demote 也不能 evict 它。
+所以 capture 的 State placement 给尚未运行的 lane 各留一个 Device image：当 Device 上只剩这些 image 且
+Host State 仍有空位时，checkpoint 直接以 Host snapshot 发布（复用时多一次 State upload），而不是占用一个
+idle lane 启动所需的 Device image。Host 已满时仍使用空闲的 Device image。
+
 Selected private reuse base 若来自保留的 checkpoint（例如 private long anchor），active lane 在零-prefill
 promotion 时仍是一个未写入的 open Fork。Shared publication 就地冻结 active State，所以 Program 在给出该
 capture offer 之前先用第一次写入本来要做的那一次 State copy 关闭 Fork。
