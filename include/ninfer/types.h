@@ -567,8 +567,8 @@ struct ContextCacheHints {
     std::optional<std::string> session_key;
     CacheRetentionHint retention = CacheRetentionHint::Default;
     std::vector<PromptCacheMarker> markers;
-    // Protocols with their own automatic/explicit write policy disable the Engine's structural
-    // candidates. Exact reads from already-published shared prefixes remain enabled.
+    // A protocol request that restricts cache writes to its own breakpoints disables the Engine's
+    // structural candidates. Exact reads from already-published shared prefixes remain enabled.
     bool allow_engine_automatic_shared_prefixes = true;
     // Advance the named session lineage when session_key is present. This does not require an
     // anonymous content-matched source to be retained.

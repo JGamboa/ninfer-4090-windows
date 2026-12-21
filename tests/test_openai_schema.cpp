@@ -178,6 +178,19 @@ int test_standard_field_policy() {
     failures += check(parse(neutral).generation.messages.size() == 1,
                       "neutral controls and advisory hints are accepted");
 
+    // Automatic caching covers any repeated prefix, so the Engine's structural shared prefixes
+    // stay enabled for it; only writes restricted to the caller's breakpoints turn them off.
+    failures += check(parse(base_request()).generation.allow_engine_automatic_shared_prefixes,
+                      "default automatic caching disabled the Engine's structural prefixes");
+    Json implicit_cache                    = base_request();
+    implicit_cache["prompt_cache_options"] = Json{{"mode", "implicit"}};
+    failures += check(parse(implicit_cache).generation.allow_engine_automatic_shared_prefixes,
+                      "implicit caching disabled the Engine's structural prefixes");
+    Json explicit_cache                    = base_request();
+    explicit_cache["prompt_cache_options"] = Json{{"mode", "explicit"}};
+    failures += check(!parse(explicit_cache).generation.allow_engine_automatic_shared_prefixes,
+                      "explicit-only caching kept the Engine's structural prefixes");
+
     Json zero_limit                     = base_request();
     zero_limit["max_completion_tokens"] = 0;
     const OpenAIChatRequest zero        = parse(zero_limit);

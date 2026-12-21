@@ -172,9 +172,14 @@ void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCa
             *automatic_target = CacheBoundary{.evidence = evidence};
         }
     }
-    // OpenAI already defines the automatic/explicit write policy for every request. Existing
-    // exact shared residents are still considered by the Engine independently of this switch.
-    request.allow_engine_automatic_shared_prefixes = false;
+    // OpenAI's automatic caching reuses any repeated prompt prefix, so the Engine's structural
+    // candidates (after the tools, after the leading system/developer messages) belong to it:
+    // they are where independent conversations of one application share a prefix, which the
+    // trailing boundary above cannot cover because those conversations end differently. Only
+    // `mode: "explicit"` restricts writes to the caller's own breakpoints. Existing exact shared
+    // residents are still considered by the Engine independently of this switch.
+    request.allow_engine_automatic_shared_prefixes =
+        policy.automatic != OpenAIPromptCacheAutomatic::Disabled;
 }
 
 std::string make_models_list(const std::string& model_id, std::int64_t created,

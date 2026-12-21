@@ -1031,6 +1031,18 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 staged.capture_groups[staged.next_capture].long_anchor) {
                 throw std::logic_error("zero-prefill capture is not a shared base promotion");
             }
+            // A base selected from a retained checkpoint (a private long anchor) is still an
+            // open Fork here: the lane reads the immutable checkpoint and has written nothing.
+            // A shared publication freezes the active state in place, so close the Fork with
+            // the one state copy its first write would have made.
+            if (sequence.state.fork_pending) {
+                const StateImageSelectors fork = state_selectors(sequence);
+                state_images->copy_slot(fork.source, fork.destination, device.stream);
+                timing.begin_wait();
+                device.synchronize();
+                timing.end_wait();
+                settle_state_fork(sequence);
+            }
             if (++next_capture_offer_id_ == 0) { ++next_capture_offer_id_; }
             staged.pending_capture_offer = next_capture_offer_id_;
             return runtime::PrefillStepResult{

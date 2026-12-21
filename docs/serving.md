@@ -415,6 +415,21 @@ coincides with an explicit target; the remaining slots contain the latest explic
 Earlier schema-valid historical breakpoints are accepted but are not new write candidates. Exact
 reads of already-published prefixes do not require the request to repeat a marker.
 
+Automatic caching also covers the prefix that independent conversations of one application
+share. Unless the request says `mode:"explicit"`, the Engine adds its structural candidates: the
+frontier after the tool definitions and the frontier after the leading system/developer messages.
+The implicit candidate above sits at the end of the prompt, which differs between agents; the
+structural ones are what lets N agents with the same instructions and tools prefill that prefix
+once and fork it (`prefix_reuse_path: shared_stable_prefix`). The first request that brings the
+prefix publishes it as a shared prefix when its prefill reaches that frontier, provided a shared
+slot is vacant (`--max-shared-prefixes`); any number of later requests fork it concurrently, also
+while the first one is still generating. A request that arrives while another one is still
+prefilling the same prefix waits for that publication instead of recomputing it, so it must be
+allowed to wait that long: raise `--pending-timeout-ms` above the prefill time of the longest
+shared prefix (a 200K-token prefix takes about a minute on Muse Glimmer; the default is 30 s).
+These candidates do not count against the four writes and need no request field;
+`mode:"explicit"` restricts writes to the request's own breakpoints.
+
 These fields are optimization hints. A legal boundary that cannot be represented as an exact
 rendered-token frontier is ignored without changing prompt content. `prompt_cache_key` is not an
 Engine session key or prefix identity. Valid TTL/retention values are accepted, but NInfer does not

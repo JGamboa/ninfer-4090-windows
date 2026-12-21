@@ -530,6 +530,17 @@ identity。候选创建 source 的顺序为：exact shared owner 直接 dedup；
 第一次模型 mutation 前做零-prefill promotion；更晚 frontier 由 active prefill capture。早于 selected
 reuse base 且没有现成 exact source 的候选只保留为需求观察，不回滚状态或重新 prefill。
 
+首次观察时唯一的需求就是提出候选的请求自己，而它总是被最深的候选满足得最好。`EngineStructural`
+frontier（tools 之后、leading system/developer messages 之后）服务的是尚未到达的请求：同一应用的其他
+对话只共享到这里。因此 projection 给被选中的 structural 候选一个共同的 credited owner（"sibling
+conversation"）：嵌套的 structural frontier 之间仍按 marginal value 竞争（只保留最深的一个），但更深的
+trailing 候选（`DefaultAutomatic`、`RequestedAutomatic`、`EngineObserved`）不再把它遮蔽。该 credit 只
+影响调度时的 projection；capture 时它仍然只能使用空余的 shared 终态，不参与 pressure。
+
+Selected private reuse base 若来自保留的 checkpoint（例如 private long anchor），active lane 在零-prefill
+promotion 时仍是一个未写入的 open Fork。Shared publication 就地冻结 active State，所以 Program 在给出该
+capture offer 之前先用第一次写入本来要做的那一次 State copy 关闭 Fork。
+
 Shared candidate 必须在 prefill 前决定是否增加 split，而物理状态只能在 frontier 到达时确定。因此实现
 分为两步：
 

@@ -2897,6 +2897,32 @@ void test_projected_nested_shared_candidates_use_marginal_value() {
     (void)finish_active(manager, program, active);
 }
 
+// The trailing automatic boundary is deeper than the structural one, so the proposing request
+// alone values it more. The structural frontier is the only one another conversation of the same
+// application can reuse and must still be scheduled on first sight.
+void test_structural_candidate_is_not_hidden_by_deeper_trailing_candidate() {
+    FakeManager manager = make_manager(1, 2, 2);
+    FakeProgram program;
+    FakeRequestBasePlan base = make_base(62);
+    base.cache.opportunities = {
+        FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = ninfer::SharedCandidateEvidence::EngineStructural,
+            .frontier = 48,
+        },
+        FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+            .frontier = 64,
+        },
+    };
+    const ActiveRequest active = start_active(manager, program, 62, base, 1);
+    const auto& selected       = program.selected_shared_capture_frontiers;
+    require(std::find(selected.begin(), selected.end(), 48U) != selected.end(),
+            "a deeper trailing candidate hid the structural shared prefix");
+    (void)finish_active(manager, program, active);
+}
+
 void test_observed_shared_candidate_requires_independent_domains() {
     const auto observed_base = [](std::optional<FakeCacheSessionKey> session) {
         FakeRequestBasePlan base = make_base(71, session);
@@ -3700,6 +3726,8 @@ int main() {
              test_projected_nested_shared_candidates_use_marginal_value);
     run_test("observed shared independent domains",
              test_observed_shared_candidate_requires_independent_domains);
+    run_test("structural prefix beside trailing candidate",
+             test_structural_candidate_is_not_hidden_by_deeper_trailing_candidate);
     run_test("zero-prefill private promotion",
              test_repeated_private_reuse_selects_zero_prefill_shared_promotion);
     run_test("shared fanout owner edges",

@@ -1902,11 +1902,21 @@ private:
         if (shared_candidates.size() > 7U) {
             throw std::logic_error("prepared shared candidates exceeded the fixed subset bound");
         }
+        // The proposing request is the only demand a first observation has, and that demand is
+        // always served best by the deepest candidate. A structural frontier (after the tools,
+        // after the leading system messages) exists for the requests that have not arrived yet:
+        // other conversations of the same application, which share the prompt up to there and
+        // nothing after it. They are represented by one credited owner that holds every selected
+        // structural candidate, so nested structural frontiers still compete by marginal value
+        // while a deeper trailing candidate no longer hides them.
+        const PlanningOwnerId sibling_owner{
+            .value = next_projected_owner + static_cast<std::uint32_t>(shared_candidates.size())};
         const std::uint32_t subset_count = 1U << shared_candidates.size();
         for (std::uint32_t mask = 1; mask < subset_count; ++mask) {
             const std::uint32_t selected_count = std::popcount(mask);
             if (selected_count > shared_catalog_count_) { continue; }
             std::uint32_t surplus_only_count = 0;
+            bool structural_selected         = false;
             std::vector<std::uint32_t> frontiers;
             frontiers.reserve(selected_count);
             std::vector<ContextPortfolioOwnerPolicy> owners          = projected_owners;
@@ -1934,8 +1944,25 @@ private:
                     .baseline_recovery_ns = candidate.rebuild_ns,
                     .target_recovery_ns   = 0,
                 });
+                if (has_shared_candidate_evidence(candidate.evidence,
+                                                  SharedCandidateEvidence::EngineStructural)) {
+                    structural_selected = true;
+                    checkpoints.push_back(ContextPortfolioCheckpointValue{
+                        .owner                = sibling_owner,
+                        .demand_mask          = 0,
+                        .rebuild_ns           = candidate.rebuild_ns,
+                        .baseline_recovery_ns = candidate.rebuild_ns,
+                        .target_recovery_ns   = 0,
+                    });
+                }
             }
             if (surplus_only_count > vacant_shared_slots) { continue; }
+            if (structural_selected) {
+                owners.push_back(ContextPortfolioOwnerPolicy{
+                    .owner                  = sibling_owner,
+                    .explicit_shared_credit = true,
+                });
+            }
             std::sort(frontiers.begin(), frontiers.end());
             const ContextPortfolioValueResult value = projected_value.fold(owners, checkpoints);
             const std::uint64_t schedule_cost       = split_cost(frontiers);
