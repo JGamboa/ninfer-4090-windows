@@ -2,6 +2,7 @@
 #include "evaluation.h"
 
 #include "ninfer/engine.h"
+#include "product/global_attention_options.h"
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
@@ -48,6 +49,7 @@ struct Options {
     std::uint32_t stride                = 2048;
     int device                          = 0;
     ninfer::KvCacheStorage kv           = ninfer::KvCacheStorage::Fp8E4M3Row256;
+    ninfer::GlobalAttentionOptions global_attention;
     bool quick                          = false;
     ninfer::product::LogLevel log_level = ninfer::product::LogLevel::Info;
 };
@@ -57,6 +59,7 @@ std::string usage_text() {
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
            "       [--context N] [--stride N] [--device N]\n"
            "       [--kv-dtype bf16|int8|int4|fp8|nvfp4|k8v4] [--output <directory>]\n"
+           "       [--global-attention exact|sparse [--sparse-attention top=N,sink=N,local=N,...]]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n";
 }
 
@@ -118,6 +121,12 @@ Options parse_options(int argc, char** argv) {
             } else {
                 usage_error("--kv-dtype must be bf16, int8, int4, fp8, nvfp4, or k8v4");
             }
+        } else if (option == "--global-attention") {
+            out.global_attention.mode =
+                ninfer::product::parse_global_attention_mode(value("--global-attention"));
+        } else if (option == "--sparse-attention") {
+            ninfer::product::parse_sparse_attention_spec(value("--sparse-attention"),
+                                                         out.global_attention);
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
         } else if (option == "--log-level") {
@@ -225,6 +234,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.device           = options.device;
     engine_options.max_context      = options.context;
     engine_options.kv_cache         = options.kv;
+    engine_options.global_attention = options.global_attention;
     engine_options.startup_observer = startup_log.observer();
     ninfer::Engine engine(std::move(engine_options));
     const ninfer::LoadSummary load = engine.load_summary();

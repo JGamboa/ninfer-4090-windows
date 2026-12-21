@@ -97,6 +97,7 @@ struct SequencePlanningInputs {
     bool kv_host                       = false;
     std::uint32_t kv_host_cache_blocks = 0;
     std::uint32_t kv_host_stage_blocks = 0;
+    GlobalAttentionOptions global_attention;
 };
 
 } // namespace ninfer::models::qwen3_5::detail
@@ -126,6 +127,7 @@ struct SequencePlanImpl {
     bool kv_host                       = false;
     std::uint32_t kv_host_cache_blocks = 0;
     std::uint32_t kv_host_stage_blocks = 0;
+    GlobalAttentionOptions global_attention;
     PersistentLayout persistent;
     WorkspacePlan workspace;
     std::size_t graph_allowance_bytes    = 0;

@@ -148,6 +148,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                          config.qsa ? dimension(config.qsa->compress_ratio) : 4,
                      .text_kv_host_resident = plan.kv_host,
                      .host_builder          = plan.kv_host ? &host_builder : nullptr,
+                     .global_attention      = plan.global_attention,
                  });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =
@@ -435,7 +436,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             {
                 auto stage = layout.scope();
                 scratch(layout, execution::muse_text_workspace_bytes(
-                                    config, max_width, batch_size, envelope.max_visible_keys));
+                                    config, max_width, batch_size, envelope.max_visible_keys,
+                                    plan.global_attention));
             }
             {
                 auto stage = layout.scope();
@@ -962,6 +964,22 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             throw std::invalid_argument(
                 "Muse Glimmer supports DFlash2 speculative decoding over the full output head only");
         }
+        if (options.global_attention.sparse()) {
+            const GlobalAttentionOptions& g = options.global_attention;
+            const std::uint32_t limit       = 1U << 18U;
+            if (g.top_blocks < 1 || g.top_blocks > limit || g.sink_blocks > limit ||
+                g.local_blocks < 1 || g.local_blocks > limit ||
+                (g.tile_columns != 1 && g.tile_columns != 2 && g.tile_columns != 4 &&
+                 g.tile_columns != 8) ||
+                (g.summary_tokens != 16 && g.summary_tokens != 32 && g.summary_tokens != 64)) {
+                throw std::invalid_argument(
+                    "sparse global attention: top_blocks in [1,262144], sink_blocks <= 262144, "
+                    "local_blocks in [1,262144], tile_columns in {1,2,4,8} and summary_tokens in "
+                    "{16,32,64} are required");
+            }
+        }
+    } else if (options.global_attention.sparse()) {
+        throw std::invalid_argument("sparse global attention requires a Muse Glimmer model");
     }
     if (parameters.model.options() != models::load_options(options)) {
         throw std::invalid_argument(
@@ -1127,6 +1145,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_host             = inputs.kv_host;
     impl->kv_host_cache_blocks = inputs.kv_host_cache_blocks;
     impl->kv_host_stage_blocks = inputs.kv_host_stage_blocks;
+    impl->global_attention     = inputs.global_attention;
     impl->persistent          = persistent_layout(*impl);
     impl->workspace           = build_workspace_plan(*impl);
     if (impl->use_cuda_graph) {
@@ -1247,6 +1266,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .kv_host             = options.kv_host,
         .kv_host_cache_blocks = options.kv_host_cache_blocks,
         .kv_host_stage_blocks = options.kv_host_stage_blocks,
+        .global_attention     = options.global_attention,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);

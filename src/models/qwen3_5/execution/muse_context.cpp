@@ -99,13 +99,26 @@ void TextContext::muse_run_layers(Tensor& x, std::int32_t tokens, std::int32_t b
                                   const Tensor* valid_columns, DFlashFeatureSink* sink) {
     const ops::MuseAttentionEnvelope envelope{max_keys};
     const MuseProbe& probe = muse_probe();
+    const bool sparse_global =
+        batch_text_kv_ != nullptr && batch_text_kv_->global_attention().sparse();
     for (std::size_t layer = 0; layer < parameters_.text.muse_layers.size(); ++layer) {
         const MuseLayerGeometry geometry = muse_geometry(layer);
         const ops::MuseKvCacheView cache = muse_cache_view(layer);
+        MuseSparseGlobal sparse;
+        if (sparse_global && !geometry.sliding) {
+            const GlobalAttentionOptions& g = batch_text_kv_->global_attention();
+            sparse.summary = batch_text_kv_->summary_pages(
+                static_cast<std::uint32_t>(config_.compact_layer_indices[layer]));
+            sparse.selection      = ops::MuseSparseSelection{.top_blocks   = g.top_blocks,
+                                                             .sink_blocks  = g.sink_blocks,
+                                                             .local_blocks = g.local_blocks,
+                                                             .tile_columns = g.tile_columns};
+        }
         try {
             muse_layer(geometry, parameters_.text.muse_layers[layer], tokens, batch, positions,
                        geometry.sliding ? ring_rows : kv_rows, cache, envelope, x, work_,
-                       ctx_.stream, valid_columns);
+                       ctx_.stream, valid_columns,
+                       sparse_global && !geometry.sliding ? &sparse : nullptr);
         } catch (const std::exception& error) {
             throw std::runtime_error("text/layers/" + std::to_string(layer) +
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
@@ -282,7 +295,8 @@ void TextContext::muse_verify_batch(const Tensor& ids, const Tensor& cache_posit
 }
 
 std::size_t muse_text_workspace_bytes(const TextConfig& config, std::int32_t tokens,
-                                      std::int32_t batch, std::uint32_t max_keys) {
+                                      std::int32_t batch, std::uint32_t max_keys,
+                                      const GlobalAttentionOptions& global_attention) {
     MuseLayerGeometry sliding;
     sliding.hidden       = dimension(config.hidden_size);
     sliding.intermediate = dimension(std::get<DenseConfig>(config.ffn).intermediate_size);
@@ -290,8 +304,13 @@ std::size_t muse_text_workspace_bytes(const TextConfig& config, std::int32_t tok
     sliding.sliding      = true;
     MuseLayerGeometry global = sliding;
     global.sliding           = false;
+    const ops::MuseSparseSelection selection{.top_blocks   = global_attention.top_blocks,
+                                             .sink_blocks  = global_attention.sink_blocks,
+                                             .local_blocks = global_attention.local_blocks,
+                                             .tile_columns = global_attention.tile_columns};
     return std::max(muse_layer_workspace_bytes(sliding, tokens, batch, max_keys),
-                    muse_layer_workspace_bytes(global, tokens, batch, max_keys));
+                    muse_layer_workspace_bytes(global, tokens, batch, max_keys,
+                                               global_attention.sparse() ? &selection : nullptr));
 }
 
 } // namespace ninfer::models::qwen3_5::execution

@@ -49,7 +49,8 @@ void require_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::i
 } // namespace
 
 std::size_t muse_layer_workspace_bytes(const MuseLayerGeometry& g, std::int32_t max_tokens,
-                                       std::int32_t batch, std::uint32_t max_keys) {
+                                       std::int32_t batch, std::uint32_t max_keys,
+                                       const ops::MuseSparseSelection* sparse) {
     const std::int64_t c = std::int64_t(max_tokens) * batch;
     std::size_t scratch  = ops::int8_activation_bytes(g.hidden, max_tokens * batch) + 3U * 256U +
                           bf16_bytes(kQWidth, c)                 // q
@@ -63,6 +64,11 @@ std::size_t muse_layer_workspace_bytes(const MuseLayerGeometry& g, std::int32_t 
     nested = std::max(nested, ops::muse_attention_workspace_capacity_bytes(
                                   g.sliding ? g.window : 0U, ops::MuseAttentionEnvelope{max_keys},
                                   1, max_tokens, batch));
+    if (sparse != nullptr && !g.sliding) {
+        nested = std::max(nested, ops::muse_sparse_attention_workspace_capacity_bytes(
+                                      *sparse, ops::MuseAttentionEnvelope{max_keys}, 1, max_tokens,
+                                      batch));
+    }
     return scratch + nested + 16U * 256U;
 }
 
@@ -70,8 +76,11 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
                 std::int32_t batch, const Tensor& positions, const Tensor& rows,
                 const ops::MuseKvCacheView& cache, ops::MuseAttentionEnvelope envelope,
                 Tensor& x, WorkspaceArena& work, cudaStream_t stream,
-                const Tensor* valid_columns) {
+                const Tensor* valid_columns, const MuseSparseGlobal* sparse) {
     require_layer(g, w, tokens, batch);
+    if (sparse != nullptr && g.sliding) {
+        throw std::invalid_argument("muse_layer: sparse attention applies to global layers only");
+    }
     const std::int32_t columns = tokens * batch;
     if (x.dtype != DType::BF16 || x.ne[0] != g.hidden || x.ne[1] != columns ||
         !x.is_contiguous()) {
@@ -111,8 +120,17 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
     ops::muse_qk_prepare(positions, rows, q, k, v, prepare, cache, stream);
 
     Tensor attended = work.alloc(DType::BF16, {kHeadDim, ops::kMuseQueryHeads, tokens, batch});
-    ops::muse_attention(q, gate, positions, rows, cache, g.sliding ? g.window : 0U,
-                        g.attention_scale, envelope, work, attended, stream);
+    if (sparse != nullptr) {
+        Tensor summary = sparse->summary;
+        ops::muse_key_summary_update(positions, rows, cache,
+                                     {.valid_columns = valid_columns},
+                                     summary, stream);
+        ops::muse_sparse_attention(q, gate, positions, rows, cache, summary, sparse->selection,
+                                   g.attention_scale, envelope, work, attended, stream);
+    } else {
+        ops::muse_attention(q, gate, positions, rows, cache, g.sliding ? g.window : 0U,
+                            g.attention_scale, envelope, work, attended, stream);
+    }
 
     Tensor attended2 = attended.view({kQWidth, columns});
     ops::linear_fq4(attended2, w.o, y, work, stream);

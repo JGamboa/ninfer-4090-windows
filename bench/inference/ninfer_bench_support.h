@@ -63,6 +63,7 @@ struct BenchOptions {
     std::uint32_t prefill_chunk = kDefaultPrefillChunk;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     SpeculativeOptions speculative;
+    GlobalAttentionOptions global_attention;
     int device            = 0;
     bool use_cuda_graph   = true;
     bool profile_measured = false;

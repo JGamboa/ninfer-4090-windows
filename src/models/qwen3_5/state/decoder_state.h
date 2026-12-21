@@ -40,6 +40,12 @@ struct DecoderStateSpec {
     // pooled-key planes stay on the Device. The MTP pool is always Device-resident.
     bool text_kv_host_resident  = false;
     LayoutBuilder* host_builder = nullptr;
+    // Muse Glimmer block-sparse global attention (Main pool only). Sparse adds one FP16 key
+    // summary plane per layer after every other plane: leading extent 2 * R per token with
+    // R = 64 / summary_tokens sub-blocks per page, i.e. 128 * R elements per (page, kv head),
+    // addressed as [128, R, pages, kv_heads] (ninfer/ops/muse_sparse_attention.h). Like the index
+    // planes it shares the layer's pages, frontier, replicas and prefix reuse.
+    GlobalAttentionOptions global_attention;
 };
 
 struct PagedKVCacheLayout {
@@ -51,6 +57,7 @@ struct PagedKVCacheLayout {
     PagedKVStorageLayout layer_storage;
     std::int32_t index_head_dim       = 0;
     std::int32_t index_compress_ratio = 0; // 0 without an index plane
+    GlobalAttentionOptions global_attention; // Sparse: one key summary plane per layer
 
     // Physical bytes one token occupies in one layer: K and V planes (with scales) of every KV
     // head plus the index key and its share of the pooled key plane. Page payload is this times
@@ -122,6 +129,13 @@ public:
     // I32 [logical_pages, rows] block tables shared by every plane of every layer.
     [[nodiscard]] const Tensor& block_tables() const { return execution_tables_.matrix(); }
 
+    // Muse Glimmer block-sparse global attention: the startup-fixed selection and, when sparse,
+    // the FP16 [128, R, pages, kv_heads] key summary plane of one layer.
+    [[nodiscard]] const GlobalAttentionOptions& global_attention() const noexcept {
+        return global_attention_;
+    }
+    [[nodiscard]] Tensor summary_pages(std::uint32_t layer) const;
+
 private:
     friend class PagedKVCacheView;
     [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, Tensor block_table) const;
@@ -134,6 +148,7 @@ private:
     PagedKVStorageLayout layer_storage_;
     std::int32_t index_head_dim_       = 0;
     std::int32_t index_compress_ratio_ = 0;
+    GlobalAttentionOptions global_attention_;
 };
 
 struct DecoderStateLayout {

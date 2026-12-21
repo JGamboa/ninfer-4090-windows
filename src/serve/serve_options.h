@@ -57,6 +57,7 @@ struct ServeOptions {
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;
     int device                             = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
+    GlobalAttentionOptions global_attention;
     bool kv_host                           = false;
     std::uint32_t kv_host_cache_blocks     = 8192;
     std::uint32_t kv_host_stage_blocks     = 131072;
