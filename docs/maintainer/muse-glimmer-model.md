@@ -770,6 +770,32 @@ or `--device-state-slots 1`, or `--max-context` 40960 and above (3.24 GB), start
 "runtime reservation ... bytes available". On an otherwise idle 24 GB card there is ample room for
 `--max-context 65536` (3.31 GB at K=15) with four lanes.
 
+The tables above predate the wide-decode work of 2026-12-20 (32-token fq4 GEMM tiles for 33..255
+columns, one GEMM for q/k/v/gate, one attention CTA per SM for verify blocks, vectorized drafter
+top-16, the 6656-wide RMSNorm route) and were not re-measured. Measured for that work on an idle
+4090 through `ninfer-serve` (`--max-context 16384`, INT4 KV, `--device-state-slots 0`, eight
+different chat and code-writing prompts, 768 new tokens each, medians; before = the same tree
+without those five changes):
+
+| lanes x K (verify columns) | round time before -> after | aggregate decode tok/s before -> after |
+|---|---|---|
+| 4 x K=7 (32) | 22.6 -> 21.4 ms | 432 -> 464 |
+| 3 x K=15 (48) | 28.2 -> 23.7 ms | 358 -> 468 |
+| 4 x K=15 (64) | 30.3 -> 23.9 ms | 390 -> 447 |
+| 8 x K=7 (64) | 30.3 -> 24.1 ms | 669 -> 772 |
+
+Round time is tokens per round divided by the per-request decode rate and does not depend on the
+generated text; the aggregate does (the changes reorder FP32 sums, so greedy outputs diverge at
+near ties and the accepted length of a given prompt moves by up to 20 % in either direction; on
+the fixed token sequences of `ninfer_muse_spec_equivalence_test` the accepted length and the
+verify-versus-reference logit error are unchanged). A 64-column round now costs 1.12x a 32-column
+one instead of 1.34x, so K=15 no longer pays 1.3x the round time of K=7 with four lanes. One lane
+(`ninfer`, 3.9k- and 15k-token prompts, 256 new tokens, round time): K=7 21.2 -> 20.5 ms and
+21.8 -> 20.4 ms, K=15 22.1 -> 20.9 ms and 22.7 -> 21.4 ms; plain decode 58.7 -> 59.7 tok/s. A
+DFlash2 round at K=7 is now 15.0 ms of target fq4 weight stream (at 915 GB/s), 2.5 ms of drafter
+weight stream (its second `lm_head` pass is 0.73 ms of it), about 1.1 ms of fused norm / quantize
+/ SwiGLU kernels, 0.9 ms of attention and 0.3 ms of everything else.
+
 Decisions: `embedding_norm=false` (raw gathered embedding) is the default and was confirmed by an
 A/B on the three prompts at K=7 (raw vs normed acceptance length 2.95 vs 2.78 chat, 7.98 vs 7.82
 code edit, 3.35 vs 2.93 long), in line with the reference model's comment that the DFlash path
