@@ -84,27 +84,49 @@ to `sum_k W[n,k] x[k,t]`.
   rows come from DRAM once and from L2 for the other token tiles. With fewer than 2048 rows a
   128-row tile leaves most SMs without a CTA: `T<=64` then keeps 16 rows x 64 tokens with 4 warps
   splitting K, and `65<=T<256` uses 64 rows x 32 tokens.
-* Prefill route (`fq4_gemm_tiled_kernel`, large `T`): 128 rows x 128 tokens per CTA, 8 warps
+* Prefill route (`fq4_gemm_tiled_kernel`, `T>=256`): 128 rows x 128 tokens per CTA, 8 warps
   (2 x 4, each 64 rows x 32 tokens), full K per CTA. A double-buffered cp.async pipeline stages one
   256-weight group per stage in shared memory: 128 bytes of A per row and 256 bytes of B per token
   (A unit index XOR 4 on odd rows, B unit index XOR 1 on odd rows, so the LDS.128 fragment reads
   are bank-conflict free), plus the group's scale/offset words and group sums (4-byte cp.async,
-  read by the fold). The INT32 group accumulators are seeded with the bit pattern of 1.5*2^23
+  two slots). The INT32 group accumulators are seeded with the bit pattern of 1.5*2^23
   (`0x4B400000`); the group sum is bounded by 256*15*127 < 2^22, so the accumulator reinterpreted
-  as FP32 is exactly `1.5*2^23 + sum` and the fold needs no INT->FP conversion (same arithmetic as
-  before: one FADD removes the constant, then `f += scale * (acc + offset * group_sum)`).
-  255 registers, 99 KB shared memory, one CTA per SM. Token tiles of one row tile are adjacent in
-  the grid so each weight tile is read from DRAM once and re-read from L2 by the other token
-  tiles. When that grid would cover at most half of the SMs (`2 * ceil(N/128) * ceil(T/128) <=
-  SM count`: the 256-row k/v projections at any `T`, 4096 rows at `T=256`) the same kernel
-  runs as a 64 x 64 tile (8 warps of 32 x 16, 49 KB, two CTAs per SM): four times the CTAs at
-  twice the operand bytes per MAC. Measured crossover: the small tile wins at 64 large-tile CTAs
-  (+40..48%) and loses at 104 (-8%). A large grid whose last wave fills at most half of the SMs
-  (6656 rows: 832 CTAs = 6.5 waves at `T=2048`, 416 = 3.25 at `T=1024`) is split by rows: the
-  whole waves run as 128 x 128 tiles and the remaining row tiles as a second launch of 64 x 64
-  tiles (`out_stride` in the launch arguments keeps the output addressing of the full tensor).
-  o_proj / down: +4.6% / +4.5% at `T=2048`, +13% / +18% at `T=1024`.
+  as FP32 is exactly `1.5*2^23 + sum` and the fold needs no INT->FP conversion (one FADD removes
+  the constant, then `f += scale * (acc + offset * group_sum)`).
 
+  A warp walks a group as 8 passes (one 16-row tile over one 128-weight chunk: 16 MMAs fed from
+  registers). The two A vectors of the next pass are loaded at the start of the current one and
+  the eight B vectors of the next chunk behind the last MMAs that use the current ones, so no MMA
+  waits for a shared-memory load. The only barrier of a group stands before its last pass, when
+  every warp has read the whole stage; that pass prefetches the first vectors of the next group.
+  The 16 operand copies of group `g+2` are issued one per MMA step (4 in the last pass of group
+  `g`, 12 in the first chunk of group `g+1`) and the scale words of group `g+1` right after the
+  barrier of group `g`. The accumulators of group `g` are folded in the first chunk of group
+  `g+1`, each tile right before the MMA that restarts it.
+
+  ptxas reorders freely inside a basic block, and three of its choices cost throughput here, so
+  the source pins them with data dependencies on a run-time zero (`k & 1`): the seed of a
+  restarted accumulator depends on the folded value (otherwise the fold sinks below the MMAs,
+  both accumulator generations stay live and the kernel spills; a spilling build measured -9%); each
+  spread copy depends on the MMA it follows (otherwise the copies are hoisted into one burst);
+  and every flag of a pass is a compile-time constant, with the first/last groups peeled off the
+  loop (a run-time `fold` or `last group` test splits the group into basic blocks and predicates
+  the MMAs). Operand addresses are 32-bit byte offsets from the plane bases, one register each
+  instead of a spilled 64-bit pointer per copy. 245 registers, no spills, 98 KB shared memory,
+  one CTA per SM.
+
+  A partial last row or token tile is shifted back inside the extent and stores only its own
+  rows / tokens, so no load is clamped; the route therefore needs at least one full tile in each
+  direction (64 rows, 128 tokens) and operand planes below 4 GiB, and anything else falls back to
+  the register tiles. Token tiles of one row tile are adjacent in the grid so each weight tile is
+  read from DRAM once and re-read from L2 by the other token tiles. When the grid would cover at
+  most half of the SMs (`2 * ceil(N/128) * ceil(T/128) <= SM count`: 256 rows at any `T`, 4096
+  rows at `T=256`) the same kernel runs as a 64 x 64 tile (8 warps of 32 x 16, 49 KB, two CTAs
+  per SM): four times the CTAs at twice the operand bytes per MAC. Measured crossover: the small
+  tile wins at 64 large-tile CTAs (+40..48%) and loses at 104 (-8%). A large grid whose last wave
+  fills at most half of the SMs (6656 rows: 832 CTAs = 6.5 waves at `T=2048`) is split by rows:
+  the whole waves run as 128 x 128 tiles and the remaining row tiles as a second launch of 64 x 64
+  tiles (`row_begin` / `row_end` in the launch arguments).
 ## Qualification (`tests/ops/test_linear_fq4.cpp`, ctest `ninfer_linear_fq4_test`)
 
 Test-owned fixtures generate random packed planes (including all-0 and all-15 rows, positive
@@ -123,17 +145,23 @@ offsets, scale at the FP16 floor 2^-24), decode them independently into FP64, an
 * the whole output is checked for unwritten (NaN-prefilled) elements and for writes past the end.
 * `linear_fq4_split` against the same FP64 dot, part by part (rows on both sides of every part
   boundary are always compared; each part buffer has its own guard): the attention parent
-  8704x6656 as `[4096, 256, 256, 4096]` for `T` in {1,5,9,17,33,64,65,200,300} (every register
-  route and the per-range prefill launches), 512x512 as `[128, 384]` and a single part.
+  8704x6656 as `[4096, 256, 256, 4096]` for `T` in {1,5,9,17,33,64,65,200,256,257,300,1000,2048}
+  (every register route and the tiled prefill route), 512x512 as `[128, 384]` up to `T=1500`,
+  6656x6656 as `[128, 6400, 128]` at `T=2048` (parts inside the split last wave) and a single
+  part.
 
 Shapes (N x K): 4096x6656 (q_proj / attention gate), 256x6656 (k_proj / v_proj), 6656x4096
 (o_proj), 19968x6656 (mlp gate / up), 6656x19968 (mlp down), 202048x6656 (lm_head, partial last
 row tile). `T` in {1,2,3,4,8,17,64,200}, plus 9, 16, 32, 33, 65 (route boundaries) on the q, k/v and
-gate/up shapes, `T` in {256, 300} on the five layer shapes (tiled prefill route, both tile
-sizes, partial token tiles) and `T=1000` on 6656x4096 and 6592x4096 (row-split launch, partial
-last row tile). Rows compared: all rows for N=256, otherwise 16 first, 16 last and 64 random
-(sampled, with the full output checked for finiteness). Not covered: CUDA graph capture of the
-public entries (the benchmark replays them as graphs), `T` > 1000 in the test.
+gate/up shapes, `T` in {255, 256, 257, 300, 1000} on the five layer shapes (last register-route
+`T`, then the tiled prefill route with both tile sizes and exact / shifted partial token tiles),
+`T=1000` on 6656x4096 and 6592x4096 (row-split launch, shifted last row tile), `T=2048` on
+gate/up, down and 4096x512, and the edges of the tiled route: 64 and 96 rows (one 64-row tile,
+shifted second tile), 48 rows (register fallback), 144x512, 2000x256 (one group). Rows compared:
+all rows up to N=512, otherwise 16 first, 16 last and 64 random (sampled, with the full output
+checked for finiteness). Not covered: CUDA graph capture of the public entries (the benchmark
+replays them as graphs), `T` > 2048 and operand planes of 4 GiB or more (register fallback) in
+the test.
 
 Fused producers: an independent FP64 oracle evaluates the unfused chain (RMSNorm with the
 unit-offset weight, SwiGLU, residual add) per token. The BF16 intermediate is only known up to its
@@ -200,15 +228,36 @@ development; the table is from an idle-GPU run (8% utilization at start).
   `T=1024` (416 CTAs on 128 SMs); `--prefill-chunk 2048` removes most of it. For `65<=T<256` the
   register-only tile is faster than the 128-token tile (measured crossover about 200), so
   the shared-memory route starts at `T=256`.
-* Prefill at `T=2048` (current kernel): q_proj 452, o_proj 412, gate/up 476-490, down 426 TOPS
-  (o_proj 394 and down 408 before the row split); k_proj/v_proj 275 TOPS (24 us) with the 64 x 64 tile against 112 TOPS (59 us)
-  with the 128 x 128 one. ncu on gate/up: tensor pipe 67% busy, no register spills. On this card
-  warps `w` and `w+4` of a CTA share one tensor pipe (four per SM): four warps already reach the
-  roof, so the 8-warp tile is not short of MMA issue capacity. Scheduling variants that did not
-  help (measured, not kept): folding half of the warps one group late (anti-phase, both by upper
-  half and by parity; +0..1%), issuing the cp.async copies from half of the threads (-18%), issuing
-  them between the two 128-weight chunks (-17%), spreading them among the MMA steps (-5..-10%).
-* Fused producers at `T=2048`, K=6656 (nsys, inside a prefill): norm + quantize 24 us, residual +
+* Prefill, current kernel against the previous one (burst issue at the group barrier, A and B
+  loaded per chunk, fold at the group end), same binary harness and session, TOPS at
+  `T=512 / 1024 / 2048`: q_proj 433/454/470 -> 419/470/491, o_proj 345/413/438 -> 341/423/449,
+  gate/up 454/465/476 -> 470/490/503, down 359/440/444 -> 393/476/490 (+3..+10% from `T=1024`;
+  a single wave such as q_proj at `T=512` is 3% slower, the standalone 256-row 64 x 64 launch
+  3..5% slower). The run-to-run spread of this benchmark is about 4%. End to end
+  (`ninfer_bench`, text artifact, BF16 KV, `--prefill-chunk 2048`, 3 repetitions): 3.5K tokens
+  7006 -> 7295 tok/s, 15.6K 6443 -> 6642, 64K 4978 -> 5056.
+* Where the rest goes (standalone harness, gate/up `T=2048`, pure-MMA roof 680 TOPS with 8
+  warps): the kernel without its cp.async copies runs at 560, without the barrier and its wait
+  at 538, against 489 with both; three FFMA per MMA cost the roof 11% by themselves (an FFMA
+  takes pipe time, I2F/FADD and one LDS.128 per four MMAs do not), which is why the fold is kept
+  in one block per pass instead of being interleaved. ncu: L2 at 60% of its peak throughput, so
+  the kernel is not L2 bound; the tensor pipe is about 70% busy.
+* Measured and not kept: both chunks of A and B in registers (255 registers, the spilled cp.async
+  pointers cost 9%); a lazy fold serialized between two MMAs (-3..-5%); folding each pass behind
+  the MMAs of the next one (-6..-10%); two or three copies per MMA step (+2..-7%); B copies before
+  A copies (same); passes over two 16-row tiles for the 64 x 64 tile (-1..-6%); dropping the nibble
+  split as a diagnostic (+1%: not worth a format with pre-split nibbles). Not possible on sm_89:
+  a 256 x 128 tile or 16 warps per CTA (the accumulators and results of 8 warps already need the
+  whole register file) and two 128 x 128 CTAs per SM (98 KB of the 100 KB each).
+* `--prefill-chunk 4096` gives integer waves for every layer shape (13, 39 and 17 waves) and one
+  chunk for a 3.5K prompt: 7295 -> 7486 tok/s at 3.5K, 6642 -> 6639 at 15.6K, 5056 -> 5022 at
+  64K, for 311 MiB more workspace. 2048 stays the default; 4096 only pays for prompts of a few
+  thousand tokens.
+* Ceiling: the linear layers are 50.3 GFLOP INT8-equivalent per token. At the 680 TOPS roof they
+  alone take 74 us per token (13.5K tok/s with nothing else), and the non-GEMM prefill work
+  measured today (attention, elementwise: about 26 us per token at short context) puts
+  short-context prefill near 10K tok/s at the roof; 15K tok/s is beyond this arithmetic on this
+  card.* Fused producers at `T=2048`, K=6656 (nsys, inside a prefill): norm + quantize 24 us, residual +
   norm 59 us, residual + norm + next norm + quantize 54 us, SwiGLU + quantize of the 19968 hidden
   rows 203 us (reads 164 MB, writes 41 MB). End to end the three fusions took the 15.6K-token
   prefill from 2538 to 2409 ms of kernel time.

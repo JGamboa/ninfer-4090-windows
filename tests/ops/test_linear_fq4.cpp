@@ -752,8 +752,9 @@ int main() {
     std::vector<std::int32_t> with_boundaries = core;
     for (const std::int32_t t : {9, 16, 32, 33, 65}) with_boundaries.push_back(t);
     std::sort(with_boundaries.begin(), with_boundaries.end());
-    // The tiled prefill route: both tile sizes, with partial token and row tiles.
-    const std::vector<std::int32_t> prefill{256, 300};
+    // The tiled prefill route: both tile sizes, the last register-route T, exact and partial
+    // token tiles (a partial tile is shifted back inside the extent and stores only its own part).
+    const std::vector<std::int32_t> prefill{255, 256, 257, 300, 1000};
 
     failures += run_gemm_case({4096, 6656, 101u}, with_boundaries); // q_proj / attention gate
     failures += run_gemm_case({256, 6656, 103u}, with_boundaries);  // k_proj / v_proj
@@ -769,9 +770,21 @@ int main() {
     // 416 and 412 large tiles on 128 SMs: the last row tiles run as a second, small-tile launch.
     failures += run_gemm_case({6656, 4096, 157u}, {1000});
     failures += run_gemm_case({6592, 4096, 163u}, {1000});
+    // Whole 2048-token chunks: 128-row tiles in full waves, and the split last wave.
+    failures += run_gemm_case({19968, 6656, 167u}, {2048});
+    failures += run_gemm_case({6656, 19968, 173u}, {2048});
+    // Few rows: one exact 64-row tile, a shifted second tile, rows below one tile (register
+    // route), a partial 128-row tile on the large grid, and a single 256-weight group.
+    failures += run_gemm_case({64, 6656, 179u}, {256, 300});
+    failures += run_gemm_case({96, 6656, 181u}, {257});
+    failures += run_gemm_case({48, 6656, 191u}, {300});
+    failures += run_gemm_case({144, 512, 193u}, {300});
+    failures += run_gemm_case({2000, 256, 197u}, {1100});
+    failures += run_gemm_case({4096, 512, 199u}, {2048});
     // attention parent: q, k, v, gate (every register route, and the per-range prefill launches)
-    failures += run_split_case(6656, {4096, 256, 256, 4096}, {1, 5, 9, 17, 33, 64, 65, 200, 300}, 131u);
-    failures += run_split_case(512, {128, 384}, {3, 40, 70}, 137u); // few rows: narrow tiles
+    failures += run_split_case(6656, {4096, 256, 256, 4096}, {1, 5, 9, 17, 33, 64, 65, 200, 256, 257, 300, 1000, 2048}, 131u);
+    failures += run_split_case(512, {128, 384}, {3, 40, 70, 300, 1500}, 137u); // few rows: narrow tiles
+    failures += run_split_case(6656, {128, 6400, 128}, {2048}, 141u); // parts inside the split last wave
     failures += run_split_case(256, {2048}, {2}, 139u);            // one part
     std::cout << (failures ? "FAIL" : "OK") << " linear_fq4\n";
     return failures ? 1 : 0;

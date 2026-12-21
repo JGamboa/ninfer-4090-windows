@@ -6,7 +6,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
-#include <stdexcept>
+#include <cstddef>
 
 // Fractional-Q4 weight x INT8 activation GEMM on INT8 tensor cores (mma.m16n8k32.s8).
 //
@@ -17,8 +17,8 @@
 // a0/a1 registers, the high nibbles (odd weights) the a2/a3 registers. The activation is stored
 // as e0,e2,e4,e6,e1,e3,e5,e7 per 8-element unit so that its two 32-bit words are exactly b0/b1.
 //
-// Per 256-weight group the integer accumulator starts at zero and is folded into the FP32 result
-// with the group scale and the fractional zero point:
+// Per 256-weight group the integer accumulator restarts and is folded into the FP32 result with
+// the group scale and the fractional zero point:
 //     f += scale * (acc + offset * group_sum)
 
 namespace ninfer::ops::detail {
@@ -276,30 +276,55 @@ __global__ void __launch_bounds__(32 * WM * WN * WK)
     }
 }
 
-// Prefill GEMM: the CTA stages a (16*MT*WM) x 128-weight tile of A and a (8*NT*WN) x 128-element
-// tile of B in shared memory through a cp.async pipeline of STAGES chunks, so every operand byte is
-// fetched from L2 once per CTA instead of once per warp. A fragments are read straight from the
-// staged 64-byte row segments (quad member tq reads its own 16-byte vector, conflict free); B rows
-// are 128 bytes with the 16-byte unit index XOR-ed with the row parity so the two token rows of a
-// quarter-warp land in complementary bank groups. Group scale folding is identical to the decode
-// kernel above (per 256-weight group: f += scale * (acc + offset * group_sum)).
-template <int MT, int NT, int WM, int WN, int STAGES>
+__device__ __forceinline__ uint4 ld_shared(unsigned addr) {
+    uint4 v;
+    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "r"(addr));
+    return v;
+}
+
+// Prefill GEMM: the CTA stages one 256-weight group of a (16*MT*WM)-row tile of A and of a
+// (8*NT*WN)-token tile of B in shared memory through a cp.async double buffer, so every operand
+// byte is fetched from L2 once per CTA instead of once per warp. A fragments are read straight
+// from the staged 64-byte row segments (quad member tq reads its own 16-byte vector, conflict
+// free); B rows are 128 bytes with the 16-byte unit index XOR-ed with the row parity so the two
+// token rows of a quarter-warp land in complementary bank groups.
+//
+// A warp walks a group as 2*MT passes: one 16-row tile over one 128-weight chunk, 4*NT MMAs fed
+// from registers. The A vectors of the next pass and the B vectors of the next chunk are loaded
+// behind the MMAs of the current pass, so the tensor pipe never waits for shared memory. The only
+// barrier of a group stands before its last pass, when every warp has read the whole stage: it
+// waits for the next group, whose first vectors that pass prefetches, and frees the stage for the
+// group after it. Those copies are issued one per MMA step, the last of them in the first passes
+// of the next group, instead of as one burst that would hold the warp back.
+//
+// The integer accumulators of a group are folded into the FP32 result during the first chunk of
+// the next group, each one right before the MMA that restarts it:
+//     f += scale * (acc + offset * group_sum)
+//
+// The kernel covers parent rows [row_begin, row_end). A partial last tile is shifted back inside
+// the extent and stores only its own rows / tokens, so row_end - row_begin >= 16*MT*WM and
+// tokens >= 8*NT*WN are required. Operand addresses are 32-bit byte offsets (one register each).
+template <int MT, int NT, int WM, int WN>
 __global__ void __launch_bounds__(32 * WM * WN, 1)
     fq4_gemm_tiled_kernel(Fq4GemmArgs args) {
-    constexpr int kThreads    = 32 * WM * WN;
-    constexpr int kRowsPerCta = 16 * MT * WM;
-    constexpr int kTokPerCta  = 8 * NT * WN;
-    // A stage is one 256-weight group: 128 bytes of A per row and 256 bytes of B per token.
-    constexpr int kAStage     = kRowsPerCta * 128;
-    constexpr int kBStage     = kTokPerCta * 256;
+    constexpr int kThreads     = 32 * WM * WN;
+    constexpr int kRows        = 16 * MT * WM;
+    constexpr int kTok         = 8 * NT * WN;
+    constexpr int kAStage      = kRows * 128; // 128 bytes of A per row
+    constexpr int kBStage      = kTok * 256;  // 256 bytes of B per token
     constexpr int kStageBytes  = kAStage + kBStage;
-    constexpr int kSgWords     = kRowsPerCta + kTokPerCta;
-    constexpr int kSgSlotBytes = 4 * kSgWords; // scale/offset words of the rows, then group sums
-    constexpr int kSgSlots     = 2;
-    constexpr int kSgCopies    = (kSgWords + kThreads - 1) / kThreads;
-    constexpr int kACopies     = (kRowsPerCta * 8 + kThreads - 1) / kThreads;
-    constexpr int kBCopies     = (kTokPerCta * 16 + kThreads - 1) / kThreads;
-    static_assert(STAGES == 2, "the group pipeline is a double buffer");
+    constexpr int kSgWords     = kRows + kTok; // scale/offset words of the rows, then group sums
+    constexpr int kSgSlotBytes = 4 * kSgWords;
+    constexpr int kACopies     = kRows * 8 / kThreads;
+    constexpr int kBCopies     = kTok * 16 / kThreads;
+    constexpr int kCopies      = kACopies + kBCopies;
+    static_assert(kRows * 8 % kThreads == 0 && kTok * 16 % kThreads == 0 && kSgWords <= kThreads);
+    // A copy keeps the row parity of its thread (the bank swizzle below depends on it).
+    static_assert((kThreads / 8) % 2 == 0 && (kThreads / 16) % 2 == 0);
+    // Copies 0..3 go out in the last pass of a group, the rest in the first chunk of the next.
+    static_assert(kCopies <= 4 + 4 * MT);
 
     extern __shared__ __align__(16) std::uint8_t smem_raw[];
     const unsigned smem_base = smem_addr(smem_raw);
@@ -312,233 +337,292 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     const int gq   = lane >> 2;
     const int tq   = lane & 3;
 
-    const int n      = args.n;
     const int k      = args.k;
     const int tokens = args.tokens;
     const int groups = k >> 8;
-    const int chunks = k >> 7;
 
-    const int row_block = blockIdx.y * kRowsPerCta;
-    const int tok_block = blockIdx.x * kTokPerCta;
+    const int row_nominal = args.row_begin + blockIdx.y * kRows;
+    const int tok_nominal = blockIdx.x * kTok;
+    const int row_block   = min(row_nominal, args.row_end - kRows);
+    const int tok_block   = min(tok_nominal, tokens - kTok);
 
-    // cp.async sources (rows/tokens past the extent re-read the last valid one; their results are
-    // never stored).
-    // A rows: 8 16-byte units; the unit index is XOR-ed with 4 on odd rows so the two rows of a
-    // quarter-warp read complementary halves of the bank space. B tokens: 16 units XOR-ed with 1
-    // on odd rows.
-    const std::uint8_t* a_src[kACopies];
-    unsigned a_dst[kACopies];
-#pragma unroll
-    for (int i = 0; i < kACopies; ++i) {
-        const int idx = tid + i * kThreads;
-        const int row = idx >> 3;
-        const int u   = idx & 7;
-        const int g   = min(row_block + row, n - 1);
-        a_src[i]      = args.codes + static_cast<std::size_t>(g) * (k >> 1) + 16 * u;
-        a_dst[i]      = static_cast<unsigned>(row * 128 + 16 * (u ^ ((row & 1) << 2)));
-    }
-    const std::int8_t* b_src[kBCopies];
-    unsigned b_dst[kBCopies];
-#pragma unroll
-    for (int i = 0; i < kBCopies; ++i) {
-        const int idx  = tid + i * kThreads;
-        const int trow = idx >> 4;
-        const int u    = idx & 15;
-        const int t    = min(tok_block + trow, tokens - 1);
-        b_src[i]       = args.xq + static_cast<std::size_t>(t) * k + 16 * u;
-        b_dst[i]       = static_cast<unsigned>(kAStage + trow * 256 + 16 * (u ^ (trow & 1)));
-    }
+    // cp.async plan. A rows: 8 16-byte units per chunk pair; the unit index is XOR-ed with 4 on
+    // odd rows so the two rows of a quarter-warp read complementary halves of the bank space.
+    // B tokens: 16 units XOR-ed with 1 on odd rows.
+    const int a_row       = tid >> 3;
+    const int a_u         = tid & 7;
+    const unsigned a_off  = static_cast<unsigned>(row_block + a_row) * static_cast<unsigned>(k >> 1) + 16u * a_u;
+    const unsigned a_step = static_cast<unsigned>(kThreads / 8) * static_cast<unsigned>(k >> 1);
+    const unsigned a_dst  = static_cast<unsigned>(a_row * 128 + 16 * (a_u ^ ((a_row & 1) << 2)));
+    const int b_row       = tid >> 4;
+    const int b_u         = tid & 15;
+    const unsigned b_off  = static_cast<unsigned>(tok_block + b_row) * static_cast<unsigned>(k) + 16u * b_u;
+    const unsigned b_step = static_cast<unsigned>(kThreads / 16) * static_cast<unsigned>(k);
+    const unsigned b_dst  = static_cast<unsigned>(kAStage + b_row * 256 + 16 * (b_u ^ (b_row & 1)));
+    const bool sg_is_row  = tid < kRows;
+    const unsigned sg_off = sg_is_row ? static_cast<unsigned>(row_block + tid) * static_cast<unsigned>(groups)
+                                      : static_cast<unsigned>(tok_block + tid - kRows) * static_cast<unsigned>(groups);
+    const std::int32_t* sg_plane =
+        sg_is_row ? reinterpret_cast<const std::int32_t*>(args.scale_offset) : args.group_sum;
+    const unsigned sg_base = smem_base + static_cast<unsigned>(2 * kStageBytes);
 
-    // Scale/offset words (rows) and group sums (tokens) of one 256-weight group are staged with
-    // the first chunk of the group and read by the group fold.
-    const unsigned sg_base = smem_base + static_cast<unsigned>(STAGES * kStageBytes);
-    const std::int32_t* sg_src[kSgCopies];
-    unsigned sg_dst[kSgCopies];
-#pragma unroll
-    for (int i = 0; i < kSgCopies; ++i) {
-        const int idx = tid + i * kThreads;
-        if (idx < kRowsPerCta) {
-            const int row = min(row_block + idx, n - 1);
-            sg_src[i] = reinterpret_cast<const std::int32_t*>(args.scale_offset) +
-                        static_cast<std::size_t>(row) * groups;
+    // Scale/offset words and group sums of group `grp` into scale slot grp & 1.
+    auto issue_scales = [&](int grp) {
+        if (kSgWords == kThreads || tid < kSgWords) {
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
+                         :
+                         : "r"(sg_base + static_cast<unsigned>((grp & 1) * kSgSlotBytes + 4 * tid)),
+                           "l"(sg_plane + (sg_off + static_cast<unsigned>(grp))));
+        }
+    };
+    // Operand copy `idx` of group `grp` into stage grp & 1. `tie` is zero at run time; it makes
+    // the copy depend on an MMA result so that it is scheduled after that MMA, not hoisted into
+    // one burst.
+    auto issue_copy = [&](int idx, int grp, unsigned tie) {
+        const unsigned stage = smem_base + static_cast<unsigned>((grp & 1) * kStageBytes);
+        if (idx < kACopies) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         :
+                         : "r"(stage + a_dst + static_cast<unsigned>(idx * (kThreads / 8) * 128) + tie),
+                           "l"(args.codes + (a_off + idx * a_step + static_cast<unsigned>(grp) * 128u)));
         } else {
-            const int t = min(tok_block + idx - kRowsPerCta, tokens - 1);
-            sg_src[i]   = args.group_sum + static_cast<std::size_t>(t) * groups;
-        }
-        sg_dst[i] = static_cast<unsigned>(4 * idx);
-    }
-
-    auto issue_group = [&](int grp, int slot) {
-        const unsigned base = smem_base + static_cast<unsigned>(slot * kStageBytes);
-        const unsigned sg   = sg_base + static_cast<unsigned>(slot * kSgSlotBytes);
-#pragma unroll
-        for (int i = 0; i < kSgCopies; ++i) {
-            if (kSgWords % kThreads == 0 || tid + i * kThreads < kSgWords) {
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
-                             :
-                             : "r"(sg + sg_dst[i]), "l"(sg_src[i] + grp));
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < kACopies; ++i) {
-            if (kRowsPerCta * 8 % kThreads == 0 || tid + i * kThreads < kRowsPerCta * 8) {
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                             :
-                             : "r"(base + a_dst[i]), "l"(a_src[i] + static_cast<std::size_t>(grp) * 128));
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < kBCopies; ++i) {
-            if (kTokPerCta * 16 % kThreads == 0 || tid + i * kThreads < kTokPerCta * 16) {
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                             :
-                             : "r"(base + b_dst[i]), "l"(b_src[i] + static_cast<std::size_t>(grp) * 256));
-            }
+            const int i = idx - kACopies;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         :
+                         : "r"(stage + b_dst + static_cast<unsigned>(i * (kThreads / 16) * 256) + tie),
+                           "l"(args.xq + (b_off + i * b_step + static_cast<unsigned>(grp) * 256u)));
         }
     };
 
-    // Per-thread fragment addressing inside a stage (chunk 0; chunk 1 is a_frag ^ 64 / b_frag + 128).
-    unsigned a_frag[MT][2];
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-        for (int r = 0; r < 2; ++r)
-            a_frag[mt][r] = static_cast<unsigned>(((wm * MT + mt) * 16 + gq + 8 * r) * 128 +
-                                                  16 * (tq ^ ((gq & 1) << 2)));
-    unsigned b_frag[NT][2];
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        const int trow = (wn * NT + nt) * 8 + gq; // trow & 1 == gq & 1
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-            b_frag[nt][h] = static_cast<unsigned>(kAStage + trow * 256 + 16 * ((2 * tq + h) ^ (gq & 1)));
-    }
+    // Per-thread fragment addressing inside a stage (chunk 0; chunk 1 is a_frag ^ 64, b_frag + 128).
+    const unsigned a_frag =
+        static_cast<unsigned>(((wm * MT) * 16 + gq) * 128 + 16 * (tq ^ ((gq & 1) << 2)));
+    const unsigned b_frag0 =
+        static_cast<unsigned>(kAStage + ((wn * NT) * 8 + gq) * 256 + 16 * ((2 * tq) ^ (gq & 1)));
+    const unsigned b_frag1 =
+        static_cast<unsigned>(kAStage + ((wn * NT) * 8 + gq) * 256 + 16 * ((2 * tq + 1) ^ (gq & 1)));
 
-    int tok_c[NT];
+    uint4 a_cur[2];    // rows gq, gq + 8 of the current 16-row tile
+    uint4 a_nxt[2];    // the same for the next pass
+    uint4 bv[NT][2];   // bytes 0..15 / 16..31 of every token tile, current chunk
+    auto load_b = [&](int v, unsigned addr) {
 #pragma unroll
-    for (int nt = 0; nt < NT; ++nt) { tok_c[nt] = tok_block + (wn * NT + nt) * 8 + 2 * tq; }
+        for (int nt = 0; nt < NT; ++nt) { bv[nt][v] = ld_shared(addr + static_cast<unsigned>(nt * 8 * 256)); }
+    };
 
+    // The group sum is bounded by 256 * 15 * 127 < 2^22, so seeding the integer accumulators with
+    // the bit pattern of 1.5 * 2^23 makes each of them the exact float 1.5 * 2^23 + sum: the fold
+    // needs no int->float conversion (a quarter-rate instruction) and only one FADD.
+    constexpr int kMagicBits = 0x4B400000;
+    constexpr float kMagic   = 12582912.0F;
     float f[MT][NT][4];
+    int acc[MT][NT][4];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) f[mt][nt][e] = 0.0F;
-
-    issue_group(0, 0);
-    cp_commit();
-
-    for (int g = 0; g < groups; ++g) {
-        cp_wait<0>();
-        __syncthreads();
-        if (g + 1 < groups) { issue_group(g + 1, (g + 1) & 1); }
-        cp_commit();
-        const unsigned base = smem_base + static_cast<unsigned>((g & 1) * kStageBytes);
-
-        // The group sum is bounded by 256 * 15 * 127 < 2^22, so seeding the integer accumulators with
-        // the bit pattern of 1.5 * 2^23 makes each of them the exact float 1.5 * 2^23 + sum: the
-        // fold needs no int->float conversion (a quarter-rate instruction) and only one FADD.
-        constexpr int kMagicBits = 0x4B400000;
-        constexpr float kMagic   = 12582912.0F;
-        int acc[MT][NT][4];
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) acc[mt][nt][e] = kMagicBits;
-
-#pragma unroll 1
-        for (int c = 0; c < 2; ++c) {
-            uint4 av[MT][2];
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                                 : "=r"(av[mt][r].x), "=r"(av[mt][r].y), "=r"(av[mt][r].z), "=r"(av[mt][r].w)
-                                 : "r"(base + (a_frag[mt][r] ^ (c * 64))));
-                }
-#pragma unroll
-            for (int jp = 0; jp < 2; ++jp) {
-                uint4 bv[NT];
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                                 : "=r"(bv[nt].x), "=r"(bv[nt].y), "=r"(bv[nt].z), "=r"(bv[nt].w)
-                                 : "r"(base + b_frag[nt][jp] + c * 128));
-                }
-#pragma unroll
-                for (int jj = 0; jj < 2; ++jj) {
-                    const int j = 2 * jp + jj;
-#pragma unroll
-                    for (int mt = 0; mt < MT; ++mt) {
-                        const unsigned w0 = reinterpret_cast<const unsigned*>(&av[mt][0])[j];
-                        const unsigned w1 = reinterpret_cast<const unsigned*>(&av[mt][1])[j];
-                        const unsigned a0 = lo_nibbles(w0);
-                        const unsigned a1 = lo_nibbles(w1);
-                        const unsigned a2 = hi_nibbles(w0);
-                        const unsigned a3 = hi_nibbles(w1);
-#pragma unroll
-                        for (int nt = 0; nt < NT; ++nt) {
-                            const unsigned* bw = reinterpret_cast<const unsigned*>(&bv[nt]);
-                            mma_s8(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3], a0,
-                                   a1, a2, a3, bw[jj * 2], bw[jj * 2 + 1]);
-                        }
-                    }
-                }
+            for (int e = 0; e < 4; ++e) {
+                f[mt][nt][e]   = 0.0F;
+                acc[mt][nt][e] = kMagicBits;
             }
-        }
 
-        const std::uint8_t* sgs = smem_raw + STAGES * kStageBytes + (g & 1) * kSgSlotBytes;
-        float gf[NT][2];
+    // Group 0 also runs the fold of its (absent) predecessor, on scale slot 1: zero words make
+    // it add exactly zero. The words of group 1 are copied there after the barrier of group 0.
+    if (kSgWords == kThreads || tid < kSgWords) {
+        *reinterpret_cast<std::uint32_t*>(smem_raw + 2 * kStageBytes + kSgSlotBytes + 4 * tid) = 0u;
+    }
+    issue_scales(0);
+#pragma unroll
+    for (int idx = 0; idx < kCopies; ++idx) { issue_copy(idx, 0, 0u); }
+    cp_commit();
+    if (groups > 1) {
+        // Group 1 starts like every later group: its first copies now, the rest during group 0.
+#pragma unroll
+        for (int idx = 0; idx < kCopies && idx < 4; ++idx) { issue_copy(idx, 1, 0u); }
+    }
+    cp_commit();
+    cp_wait<1>();
+    __syncthreads();
+    a_cur[0] = ld_shared(smem_base + a_frag);
+    a_cur[1] = ld_shared(smem_base + a_frag + 8 * 128);
+    load_b(0, smem_base + b_frag0);
+    load_b(1, smem_base + b_frag1);
+
+    auto fold_tile = [&](int mt, int nt, float s0, float o0, float s1, float o1, float g0, float g1) {
+        f[mt][nt][0] += s0 * (__int_as_float(acc[mt][nt][0]) - kMagic + o0 * g0);
+        f[mt][nt][1] += s0 * (__int_as_float(acc[mt][nt][1]) - kMagic + o0 * g1);
+        f[mt][nt][2] += s1 * (__int_as_float(acc[mt][nt][2]) - kMagic + o1 * g0);
+        f[mt][nt][3] += s1 * (__int_as_float(acc[mt][nt][3]) - kMagic + o1 * g1);
+    };
+    struct RowScale {
+        float s0, o0, s1, o1;
+    };
+    auto row_scale = [&](const std::uint8_t* sg, int mt) {
+        const std::uint32_t so0 =
+            *reinterpret_cast<const std::uint32_t*>(sg + 4 * ((wm * MT + mt) * 16 + gq));
+        const std::uint32_t so1 =
+            *reinterpret_cast<const std::uint32_t*>(sg + 4 * ((wm * MT + mt) * 16 + gq + 8));
+        RowScale r;
+        r.s0 = __half2float(__ushort_as_half(static_cast<unsigned short>(so0 & 0xffffu)));
+        r.o0 = __half2float(__ushort_as_half(static_cast<unsigned short>(so0 >> 16)));
+        r.s1 = __half2float(__ushort_as_half(static_cast<unsigned short>(so1 & 0xffffu)));
+        r.o1 = __half2float(__ushort_as_half(static_cast<unsigned short>(so1 >> 16)));
+        return r;
+    };
+    float gf[NT][2];
+    auto load_group_sums = [&](const std::uint8_t* sg) {
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
-            const int2 gsv = *reinterpret_cast<const int2*>(
-                sgs + 4 * kRowsPerCta + 4 * ((wn * NT + nt) * 8 + 2 * tq));
+            const int2 gsv =
+                *reinterpret_cast<const int2*>(sg + 4 * kRows + 4 * ((wn * NT + nt) * 8 + 2 * tq));
             gf[nt][0] = static_cast<float>(gsv.x);
             gf[nt][1] = static_cast<float>(gsv.y);
         }
+    };
+
+    // Zero at run time (K is a multiple of 256), opaque to the compiler: it expresses the
+    // scheduling constraints below as data dependencies.
+    const int opaque_zero = k & 1;
+
+    // One pass. `fold` (with the scale slot `fold_sg` of the previous group) folds each
+    // accumulator of the tile before the MMA that restarts it. `a_next` / `b_next` address the A
+    // vectors of the next pass and, in the last pass of a chunk, the stage of the next chunk.
+    // After MMA step j, copy `issue_step0 + j` of group `issue_grp` is issued (none if negative).
+    // Every flag is a compile-time constant at each call.
+    auto pass = [&](const int mt, const bool fold, const std::uint8_t* fold_sg, unsigned a_next,
+                    unsigned b_next, const int issue_step0, const int issue_grp) {
+        a_nxt[0] = ld_shared(a_next);
+        a_nxt[1] = ld_shared(a_next + 8 * 128);
+        RowScale rs{};
+        if (fold) {
+            if (mt == 0) { load_group_sums(fold_sg); }
+            rs = row_scale(fold_sg, mt);
+        }
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const std::uint32_t so0 =
-                *reinterpret_cast<const std::uint32_t*>(sgs + 4 * ((wm * MT + mt) * 16 + gq));
-            const std::uint32_t so1 =
-                *reinterpret_cast<const std::uint32_t*>(sgs + 4 * ((wm * MT + mt) * 16 + gq + 8));
-            const float s0 = __half2float(__ushort_as_half(static_cast<unsigned short>(so0 & 0xffffu)));
-            const float o0 = __half2float(__ushort_as_half(static_cast<unsigned short>(so0 >> 16)));
-            const float s1 = __half2float(__ushort_as_half(static_cast<unsigned short>(so1 & 0xffffu)));
-            const float o1 = __half2float(__ushort_as_half(static_cast<unsigned short>(so1 >> 16)));
+        for (int j = 0; j < 4; ++j) {
+            const unsigned w0 = reinterpret_cast<const unsigned*>(&a_cur[0])[j];
+            const unsigned w1 = reinterpret_cast<const unsigned*>(&a_cur[1])[j];
+            const unsigned a0 = lo_nibbles(w0);
+            const unsigned a1 = lo_nibbles(w1);
+            const unsigned a2 = hi_nibbles(w0);
+            const unsigned a3 = hi_nibbles(w1);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
-                const float g0 = gf[nt][0];
-                const float g1 = gf[nt][1];
-                f[mt][nt][0] += s0 * (__int_as_float(acc[mt][nt][0]) - kMagic + o0 * g0);
-                f[mt][nt][1] += s0 * (__int_as_float(acc[mt][nt][1]) - kMagic + o0 * g1);
-                f[mt][nt][2] += s1 * (__int_as_float(acc[mt][nt][2]) - kMagic + o1 * g0);
-                f[mt][nt][3] += s1 * (__int_as_float(acc[mt][nt][3]) - kMagic + o1 * g1);
+                const unsigned* bw = reinterpret_cast<const unsigned*>(&bv[nt][j >> 1]);
+                const unsigned b0  = bw[(j & 1) * 2];
+                const unsigned b1  = bw[(j & 1) * 2 + 1];
+                if (fold && j == 0) {
+                    fold_tile(mt, nt, rs.s0, rs.o0, rs.s1, rs.o1, gf[nt][0], gf[nt][1]);
+                    // The seed depends on the folded value, so the fold is scheduled before the
+                    // MMA that overwrites its accumulator; otherwise both accumulator generations
+                    // stay live and the kernel spills registers.
+                    const int c0 = (__float_as_int(f[mt][nt][0]) & opaque_zero) | kMagicBits;
+                    const int c1 = (__float_as_int(f[mt][nt][1]) & opaque_zero) | kMagicBits;
+                    const int c2 = (__float_as_int(f[mt][nt][2]) & opaque_zero) | kMagicBits;
+                    const int c3 = (__float_as_int(f[mt][nt][3]) & opaque_zero) | kMagicBits;
+                    mma_s8_from(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3], a0, a1,
+                                a2, a3, b0, b1, c0, c1, c2, c3);
+                } else {
+                    mma_s8(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3], a0, a1, a2,
+                           a3, b0, b1);
+                }
+            }
+            // The B registers are refilled as soon as their last use has been issued.
+            if (mt == MT - 1 && j == 1) { load_b(0, b_next + b_frag0); }
+            if (mt == MT - 1 && j == 3) { load_b(1, b_next + b_frag1); }
+            if (issue_step0 >= 0 && issue_step0 + j < kCopies) {
+                issue_copy(issue_step0 + j, issue_grp,
+                           static_cast<unsigned>(acc[mt][NT - 1][0] & opaque_zero));
+            }
+        }
+        a_cur[0] = a_nxt[0];
+        a_cur[1] = a_nxt[1];
+    };
+
+    // One group. `next` says that group g + 1 exists, `next2` that group g + 2 does.
+    auto group = [&](const int g, const bool next, const bool next2) {
+        const unsigned stage = smem_base + static_cast<unsigned>((g & 1) * kStageBytes);
+        const unsigned other = smem_base + static_cast<unsigned>(((g & 1) ^ 1) * kStageBytes);
+        // Chunk 0: folds group g - 1, whose scale words are in the other slot, and issues the
+        // remaining copies of group g + 1.
+        const std::uint8_t* sg_prev = smem_raw + 2 * kStageBytes + ((g & 1) ^ 1) * kSgSlotBytes;
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const unsigned a_next = mt + 1 < MT ? stage + a_frag + static_cast<unsigned>((mt + 1) * 16 * 128)
+                                                : stage + (a_frag ^ 64u);
+            pass(mt, true, sg_prev, a_next, stage + 128u, next && 4 + 4 * mt < kCopies ? 4 + 4 * mt : -1,
+                 g + 1);
+        }
+        // Chunk 1.
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const bool last = mt == MT - 1;
+            if (last && next) {
+                cp_commit();
+                cp_wait<0>();
+                __syncthreads();
+                // Every warp has folded group g - 1: the scale words of group g + 1 may replace
+                // it. They are read after the next barrier.
+                issue_scales(g + 1);
+            }
+            const unsigned a_next =
+                !last ? stage + (a_frag ^ 64u) + static_cast<unsigned>((mt + 1) * 16 * 128) : other + a_frag;
+            pass(mt, false, nullptr, a_next, other, last && next2 ? 0 : -1, g + 2);
+        }
+    };
+    // The loop body has no data-dependent branch, so each group is one basic block up to its
+    // barrier.
+    for (int g = 0; g + 2 < groups; ++g) { group(g, true, true); }
+    if (groups >= 2) { group(groups - 2, true, false); }
+    group(groups - 1, false, false);
+    if (groups >= 2) {
+        // The scale words of the last group were issued after the last barrier.
+        cp_commit();
+        cp_wait<0>();
+        __syncthreads();
+    }
+    {
+        const std::uint8_t* sg = smem_raw + 2 * kStageBytes + ((groups - 1) & 1) * kSgSlotBytes;
+        load_group_sums(sg);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const RowScale rs = row_scale(sg, mt);
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                fold_tile(mt, nt, rs.s0, rs.o0, rs.s1, rs.o1, gf[nt][0], gf[nt][1]);
             }
         }
     }
-    cp_wait<0>();
 
+    // Output part of this row tile (part boundaries are multiples of the tile height).
     __nv_bfloat16* out = static_cast<__nv_bfloat16*>(args.out);
-    const __half* xs   = static_cast<const __half*>(args.x_scale);
+    int part_begin     = 0;
+    int part_end       = args.parts > 1 ? args.part_end[0] : args.n;
+#pragma unroll
+    for (int p = 1; p < kFq4MaxParts; ++p) {
+        if (p < args.parts && row_nominal >= args.part_end[p - 1]) {
+            out        = static_cast<__nv_bfloat16*>(args.part_out[p - 1]);
+            part_begin = args.part_end[p - 1];
+            part_end   = (p + 1 < args.parts) ? args.part_end[min(p, kFq4MaxParts - 2)] : args.n;
+        }
+    }
+    const int part_rows = part_end - part_begin;
+    const __half* xs    = static_cast<const __half*>(args.x_scale);
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
-            const int tok = tok_c[nt] + c;
-            if (tok >= tokens) { continue; }
+            const int tok = tok_block + (wn * NT + nt) * 8 + 2 * tq + c;
+            if (tok < tok_nominal) { continue; }
             const float sa = __half2float(xs[tok]);
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     const int row = row_block + (wm * MT + mt) * 16 + gq + 8 * r;
-                    if (row >= n) { continue; }
-                    out[static_cast<std::size_t>(tok) * args.out_stride + row] =
+                    if (row < row_nominal) { continue; }
+                    out[static_cast<std::size_t>(tok) * part_rows + (row - part_begin)] =
                         __float2bfloat16_rn(f[mt][nt][2 * r + c] * sa);
                 }
             }
@@ -546,23 +630,25 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     }
 }
 
-template <int MT, int NT, int WM, int WN, int STAGES>
-void launch_tiled(const Fq4GemmArgs& args, cudaStream_t stream) {
+template <int MT, int NT, int WM, int WN>
+void launch_tiled(Fq4GemmArgs args, std::int32_t row_begin, std::int32_t row_end, cudaStream_t stream) {
     constexpr int kRows    = 16 * MT * WM;
     constexpr int kTok     = 8 * NT * WN;
     constexpr int kThreads = 32 * WM * WN;
-    constexpr std::size_t kSmem = static_cast<std::size_t>(STAGES) * (kRows * 128 + kTok * 256) +
-                                  2 * 4 * (kRows + kTok);
+    constexpr std::size_t kSmem =
+        2 * static_cast<std::size_t>(kRows * 128 + kTok * 256) + 2 * 4 * (kRows + kTok);
     static bool configured = false;
     if (!configured) {
-        CUDA_CHECK(cudaFuncSetAttribute(fq4_gemm_tiled_kernel<MT, NT, WM, WN, STAGES>,
+        CUDA_CHECK(cudaFuncSetAttribute(fq4_gemm_tiled_kernel<MT, NT, WM, WN>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(kSmem)));
         configured = true;
     }
+    args.row_begin = row_begin;
+    args.row_end   = row_end;
     const dim3 grid(static_cast<unsigned>((args.tokens + kTok - 1) / kTok),
-                    static_cast<unsigned>((args.n + kRows - 1) / kRows));
-    fq4_gemm_tiled_kernel<MT, NT, WM, WN, STAGES><<<grid, kThreads, kSmem, stream>>>(args);
+                    static_cast<unsigned>((row_end - row_begin + kRows - 1) / kRows));
+    fq4_gemm_tiled_kernel<MT, NT, WM, WN><<<grid, kThreads, kSmem, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -595,37 +681,45 @@ void launch_fq4_gemm(Fq4Route route, const Fq4GemmArgs& args, cudaStream_t strea
     case Fq4Route::MidNarrow: launch<1, 4, 4, 1, 1>(args, stream); return;
     case Fq4Route::Mid: launch<1, 4, 8, 1, 1>(args, stream); return;
     case Fq4Route::Prefill: {
-        if (args.parts > 1) { throw std::logic_error("fq4 prefill route has one output"); }
+        // The tiled kernel needs one full tile in each direction and 32-bit operand offsets;
+        // anything else runs on the register route, which has no such limit.
+        constexpr std::int64_t kOffsetLimit = std::int64_t{1} << 32;
+        const bool addressable =
+            static_cast<std::int64_t>(args.n) * (args.k >> 1) <= kOffsetLimit &&
+            static_cast<std::int64_t>(args.tokens) * args.k <= kOffsetLimit;
+        if (args.n < 64 || args.tokens < 128 || !addressable) {
+            if (args.n >= kFq4MidMinRows) {
+                launch<1, 4, 8, 1, 1>(args, stream);
+            } else {
+                launch<1, 4, 4, 1, 1>(args, stream);
+            }
+            return;
+        }
         // A 128x128 tile runs one CTA per SM. When its grid covers at most half of the SMs
-        // (k/v projections, short chunks) the 64x64 tile, two CTAs per SM, quadruples the CTA
-        // count; it moves twice the operand bytes per MAC, so the large tile wins beyond that.
-        const std::int64_t large_ctas =
-            static_cast<std::int64_t>((args.n + 127) / 128) * ((args.tokens + 127) / 128);
-        Fq4GemmArgs a = args;
-        a.out_stride  = args.n;
-        const int sms = device_sm_count();
-        if (2 * large_ctas <= sms) {
-            launch_tiled<2, 2, 2, 4, 2>(a, stream);
+        // (few rows, short chunks) the 64x64 tile, two CTAs per SM, quadruples the CTA count;
+        // it moves twice the operand bytes per MAC, so the large tile wins beyond that.
+        const std::int64_t row_tiles   = (args.n + 127) / 128;
+        const std::int64_t token_tiles = (args.tokens + 127) / 128;
+        const std::int64_t large_ctas  = row_tiles * token_tiles;
+        const int sms                  = device_sm_count();
+        if (args.n < 128 || 2 * large_ctas <= sms) {
+            launch_tiled<2, 2, 2, 4>(args, 0, args.n, stream);
             return;
         }
         // A last wave that fills at most half of the SMs (6656 rows at T=2048: 832 CTAs, 6.5
         // waves) leaves the other half idle for a whole tile time. Those row tiles run as a
         // second launch of 64x64 tiles instead, which occupies every SM for about 0.6 of it.
-        const std::int64_t token_tiles = (args.tokens + 127) / 128;
-        const std::int64_t tail_ctas   = large_ctas % sms;
+        const std::int64_t tail_ctas = large_ctas % sms;
         if (large_ctas > sms && tail_ctas != 0 && 2 * tail_ctas <= sms && tail_ctas % token_tiles == 0) {
             const std::int32_t head_rows =
-                static_cast<std::int32_t>((args.n + 127) / 128 - tail_ctas / token_tiles) * 128;
-            a.n = head_rows;
-            launch_tiled<4, 4, 2, 4, 2>(a, stream);
-            a.codes        = args.codes + static_cast<std::size_t>(head_rows) * (args.k >> 1);
-            a.scale_offset = args.scale_offset + static_cast<std::size_t>(head_rows) * (args.k >> 8);
-            a.out          = static_cast<__nv_bfloat16*>(args.out) + head_rows;
-            a.n            = args.n - head_rows;
-            launch_tiled<2, 2, 2, 4, 2>(a, stream);
-            return;
+                static_cast<std::int32_t>(row_tiles - tail_ctas / token_tiles) * 128;
+            if (args.n - head_rows >= 64) {
+                launch_tiled<4, 4, 2, 4>(args, 0, head_rows, stream);
+                launch_tiled<2, 2, 2, 4>(args, head_rows, args.n, stream);
+                return;
+            }
         }
-        launch_tiled<4, 4, 2, 4, 2>(a, stream);
+        launch_tiled<4, 4, 2, 4>(args, 0, args.n, stream);
         return;
     }
     }

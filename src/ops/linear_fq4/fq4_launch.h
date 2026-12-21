@@ -15,7 +15,7 @@ enum class Fq4Route : std::uint8_t {
     Decode8,   // T <= 64 and fewer than kFq4MidMinRows rows
     MidNarrow, // T below the tiled threshold, few rows: 64 rows x 32 tokens, registers only
     Mid,       // T below the tiled threshold: 128 rows x 32 tokens, registers only
-    Prefill,   // otherwise: shared-memory pipelined 128 x 128 tile
+    Prefill,   // otherwise: shared-memory pipelined 128 x 128 / 64 x 64 tiles
 };
 
 // Below this many rows a 128-row tile leaves most SMs without a CTA.
@@ -37,7 +37,7 @@ constexpr Fq4Route select_fq4_route(std::int32_t rows, std::int32_t tokens) {
 }
 
 inline constexpr int kFq4MaxParts              = 4;
-inline constexpr std::int32_t kFq4SplitRowAlign = 128; // the largest register-route row tile
+inline constexpr std::int32_t kFq4SplitRowAlign = 128; // the largest row tile of any route
 
 struct Fq4GemmArgs {
     const std::uint8_t* codes;
@@ -49,10 +49,10 @@ struct Fq4GemmArgs {
     std::int32_t n;
     std::int32_t k;
     std::int32_t tokens;
-    // Tiled route only, set by launch_fq4_gemm: rows of the output tensor, which exceeds n when a
-    // launch covers a row range.
-    std::int32_t out_stride;
-    // Split output (register routes only): with parts > 1, rows [part_end[p-1], part_end[p]) go to
+    // Tiled route only, set by launch_fq4_gemm: the rows [row_begin, row_end) of one launch.
+    std::int32_t row_begin;
+    std::int32_t row_end;
+    // Split output: with parts > 1, rows [part_end[p-1], part_end[p]) go to
     // part_out[p-1] as a dense [T][rows] matrix for p = 1..parts-1 (the last part ends at n) and
     // rows [0, part_end[0]) go to `out`. Every boundary is a multiple of kFq4SplitRowAlign.
     std::int32_t parts;
