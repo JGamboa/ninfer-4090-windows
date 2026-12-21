@@ -100,7 +100,15 @@ dtype/geometry, and speculative configuration, and restore refuses anything mism
 Sizing: roughly the configured KV bytes per token times session depth, plus a fixed GDN
 state block (about 300 MiB with a held turn checkpoint on Qwen3.8-27B); a 6.9k-token
 session measures 416 MiB, saving in ~0.24 s and restoring in ~0.12 s on NVMe. The DFlash
-backend is not supported.
+backend is not supported. DFlash-2 is: the snapshot (format version 4) records how far the
+drafter context inside the saved state is valid, and a version 3 file is refused under a
+masked-draft backend. A 213,689-token Muse Glimmer session with INT4 KV and DFlash-2 measures
+1,326 MiB, saves in 1.2 s and restores in 1.0 s after a server restart; its next turn then
+reuses 213,639 tokens and answers in 0.55 s where the prefill takes 73 s. At 981,428 tokens the
+file is 4,396 MiB, saves in 3.8 s and restores in 3.5 s, and the next turn answers in 1.5 s
+where the prefill takes 1,002 s. A snapshot holds one
+conversation: a shared prefix published by the Engine is not part of it, so after a restart a new
+conversation on the same system prompt prefills that prompt once more.
 
 When `--turn-checkpoints` is active, a snapshot also carries the slot's checkpoint ring at
 about 147 MiB per entry (format version 2; a snapshot with an empty ring stays version 1,
@@ -414,6 +422,21 @@ One request carries at most four distinct writes. An implicit target occupies on
 coincides with an explicit target; the remaining slots contain the latest explicit boundaries.
 Earlier schema-valid historical breakpoints are accepted but are not new write candidates. Exact
 reads of already-published prefixes do not require the request to repeat a marker.
+
+Automatic caching also covers the prefix that independent conversations of one application
+share. Unless the request says `mode:"explicit"`, the Engine adds its structural candidates: the
+frontier after the tool definitions and the frontier after the leading system/developer messages.
+The implicit candidate above sits at the end of the prompt, which differs between agents; the
+structural ones are what lets N agents with the same instructions and tools prefill that prefix
+once and fork it (`prefix_reuse_path: shared_stable_prefix`). The first request that brings the
+prefix publishes it as a shared prefix when its prefill reaches that frontier, provided a shared
+slot is vacant (`--max-shared-prefixes`); any number of later requests fork it concurrently, also
+while the first one is still generating. A request that arrives while another one is still
+prefilling the same prefix waits for that publication instead of recomputing it, so it must be
+allowed to wait that long: raise `--pending-timeout-ms` above the prefill time of the longest
+shared prefix (a 200K-token prefix takes about a minute on Muse Glimmer; the default is 30 s).
+These candidates do not count against the four writes and need no request field;
+`mode:"explicit"` restricts writes to the request's own breakpoints.
 
 These fields are optimization hints. A legal boundary that cannot be represented as an exact
 rendered-token frontier is ignored without changing prompt content. `prompt_cache_key` is not an
@@ -865,6 +888,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--max-private-continuations N` | private continuation descriptor capacity | `2 * max-concurrency` |
 | `--max-shared-prefixes N` | Engine-wide shared stable-prefix descriptor capacity | `max(max-concurrency, 4)` |
 | `--max-long-anchors-per-continuation N` | private long-anchor limit per continuation | `2` |
+| `--anchor-interval-tokens N` | also propose a private long anchor at every N tokens inside the prompt, so a long message is recoverable inside its body: a prompt that shares the first part of a long document, or a prefill that was cancelled, resumes at the deepest anchor below the divergence. Retained anchors are bounded by `--max-long-anchors-per-continuation`, deepest first | `0` (off) |
 | `--auto-long-anchors N` | propose a private long anchor at each of the last N message boundaries of every prompt; clamped to the anchor limit, `0` disables | anchor limit |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |

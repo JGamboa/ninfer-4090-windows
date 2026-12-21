@@ -141,6 +141,13 @@ public:
         ReservedCapture,
     };
 
+    // A checkpoint an admitted request will capture while it prefills, and the latest time a later
+    // request sharing that prefix still waits for it instead of recomputing the same tokens.
+    struct InFlightCapture {
+        PrefixShortlistKey key;
+        std::uint64_t deadline_ns = 0;
+    };
+
     class Choice {
     public:
         Choice(Choice&&) noexcept        = default;
@@ -186,6 +193,7 @@ public:
         std::uint64_t publication_order_ = 0;
         MaterializationDiagnostics diagnostics_;
         PrefixDemandRecord demand_;
+        std::vector<InFlightCapture> in_flight_;
 
         friend class ResourceManager;
     };
@@ -243,6 +251,9 @@ public:
     struct Inspection {
         Readiness readiness = Readiness::TemporarilyBlocked;
         std::optional<Choice> choice;
+        // TemporarilyBlocked because an active request is still computing a prefix this prompt
+        // shares (single-flight); the capture that resolves it requests a new admission check.
+        bool awaiting_in_flight_prefix = false;
     };
 
     ResourceManager(std::uint32_t lane_count, std::uint32_t private_catalog_capacity,
@@ -395,6 +406,11 @@ public:
             }
         }
 
+        if (cache_enabled_ && awaits_in_flight_prefix(base, candidates)) {
+            saturating_increment(context_stats_.in_flight_prefix_waits);
+            return {.readiness = Readiness::TemporarilyBlocked, .awaiting_in_flight_prefix = true};
+        }
+
         std::optional<Choice> selected =
             plan_materialization(program, prompt, base, *destination, candidates, publication_order,
                                  planning_started, provisional_demand, allowance);
@@ -513,6 +529,8 @@ public:
             throw std::logic_error("capture observes inconsistent transaction ownership");
         }
         if (program_transaction) {
+            // The skipped frontier is unknown here; nothing this lane still owes may be awaited.
+            active_[lane.value].in_flight.clear();
             program.skip_capture(std::move(offer));
             return ActiveCaptureReserveResult::Skipped;
         }
@@ -520,6 +538,11 @@ public:
 
         CaptureAssessment private_baseline =
             program.inspect_capture(offer, nullptr, nullptr, std::nullopt, false);
+        // Offers arrive in frontier order: whatever this one publishes or skips, no later request
+        // has a reason to wait for a capture at or before it.
+        std::erase_if(active_[lane.value].in_flight, [&](const InFlightCapture& capture) {
+            return capture.key.frontier <= private_baseline.frontier;
+        });
         std::optional<CheckpointRef> private_replacement;
         if (!private_baseline.private_replacement_candidates.empty()) {
             private_replacement =
@@ -1101,6 +1124,7 @@ public:
         out.pressure_search_budget_exhaustions = context_stats_.pressure_search_budget_exhaustions;
         out.pressure_maximal_fallback_selections =
             context_stats_.pressure_maximal_fallback_selections;
+        out.in_flight_prefix_waits = context_stats_.in_flight_prefix_waits;
         out.historical_fork_hits            = context_stats_.historical_fork_hits;
         out.actual_context_transfer_seconds = context_stats_.actual_context_transfer_seconds;
 
@@ -1309,6 +1333,7 @@ private:
         std::uint64_t publication_order = 0;
         std::optional<ActiveOwnerEdge> retained_private_source;
         std::vector<ActiveOwnerEdge> shared_sources;
+        std::vector<InFlightCapture> in_flight;
     };
 
     struct MaterializationRecord {
@@ -1326,6 +1351,7 @@ private:
         std::uint64_t publication_order = 0;
         MaterializationDiagnostics diagnostics;
         PrefixDemandRecord demand;
+        std::vector<InFlightCapture> in_flight;
     };
 
     struct ActiveCaptureRecord {
@@ -1400,6 +1426,7 @@ private:
         active.update_session_index = true;
         active.publication_order    = 0;
         active.retained_private_source.reset();
+        active.in_flight.clear();
         active.shared_sources.clear();
     }
 
@@ -1875,11 +1902,21 @@ private:
         if (shared_candidates.size() > 7U) {
             throw std::logic_error("prepared shared candidates exceeded the fixed subset bound");
         }
+        // The proposing request is the only demand a first observation has, and that demand is
+        // always served best by the deepest candidate. A structural frontier (after the tools,
+        // after the leading system messages) exists for the requests that have not arrived yet:
+        // other conversations of the same application, which share the prompt up to there and
+        // nothing after it. They are represented by one credited owner that holds every selected
+        // structural candidate, so nested structural frontiers still compete by marginal value
+        // while a deeper trailing candidate no longer hides them.
+        const PlanningOwnerId sibling_owner{
+            .value = next_projected_owner + static_cast<std::uint32_t>(shared_candidates.size())};
         const std::uint32_t subset_count = 1U << shared_candidates.size();
         for (std::uint32_t mask = 1; mask < subset_count; ++mask) {
             const std::uint32_t selected_count = std::popcount(mask);
             if (selected_count > shared_catalog_count_) { continue; }
             std::uint32_t surplus_only_count = 0;
+            bool structural_selected         = false;
             std::vector<std::uint32_t> frontiers;
             frontiers.reserve(selected_count);
             std::vector<ContextPortfolioOwnerPolicy> owners          = projected_owners;
@@ -1907,8 +1944,25 @@ private:
                     .baseline_recovery_ns = candidate.rebuild_ns,
                     .target_recovery_ns   = 0,
                 });
+                if (has_shared_candidate_evidence(candidate.evidence,
+                                                  SharedCandidateEvidence::EngineStructural)) {
+                    structural_selected = true;
+                    checkpoints.push_back(ContextPortfolioCheckpointValue{
+                        .owner                = sibling_owner,
+                        .demand_mask          = 0,
+                        .rebuild_ns           = candidate.rebuild_ns,
+                        .baseline_recovery_ns = candidate.rebuild_ns,
+                        .target_recovery_ns   = 0,
+                    });
+                }
             }
             if (surplus_only_count > vacant_shared_slots) { continue; }
+            if (structural_selected) {
+                owners.push_back(ContextPortfolioOwnerPolicy{
+                    .owner                  = sibling_owner,
+                    .explicit_shared_credit = true,
+                });
+            }
             std::sort(frontiers.begin(), frontiers.end());
             const ContextPortfolioValueResult value = projected_value.fold(owners, checkpoints);
             const std::uint64_t schedule_cost       = split_cost(frontiers);
@@ -2184,6 +2238,7 @@ private:
             return typename Planner::LogicalGoal{.publication_slot = publication_slot};
         };
 
+        std::vector<std::uint32_t> scheduled_shared_frontiers;
         const auto final_schedule = [&](PlanningCandidateId candidate_id,
                                         const RequestPlanSummary& summary,
                                         const auto& split_cost) -> std::vector<std::uint32_t> {
@@ -2196,8 +2251,9 @@ private:
             }
             const Candidate& candidate =
                 candidates[static_cast<std::size_t>(selected - candidate_inputs.begin())];
-            return select_materialization_shared_captures(program, base, candidate, summary,
-                                                          provisional_demand, split_cost);
+            scheduled_shared_frontiers = select_materialization_shared_captures(
+                program, base, candidate, summary, provisional_demand, split_cost);
+            return scheduled_shared_frontiers;
         };
 
         std::optional<typename Planner::Result> planned =
@@ -2227,6 +2283,8 @@ private:
         choice.diagnostics_                    = planned->diagnostics;
         provisional_demand.selected_source_key = candidate.source_key;
         choice.demand_                         = std::move(provisional_demand);
+        choice.in_flight_ = in_flight_captures(base, choice.summary().reusable_prompt_tokens,
+                                               scheduled_shared_frontiers);
         for (const PressureOwnerOutcome& outcome : planned->owner_outcomes) {
             const auto record = std::find_if(
                 owner_records.begin(), owner_records.end(),
@@ -2265,6 +2323,72 @@ private:
             }
         }
         return choice;
+    }
+
+    // Single-flight. A request that prefills from `reused` tokens will offer a checkpoint at each
+    // scheduled shared frontier and each private long anchor beyond it. While that work is in
+    // flight, a later prompt with the same exact prefix would only recompute it beside the
+    // first one; it waits for the capture instead. The deadline is a liveness bound priced by the
+    // same cost model (three times the predicted rebuild of that prefix plus one second), so a
+    // capture the Program never offers cannot hold a waiter indefinitely.
+    [[nodiscard]] std::vector<InFlightCapture>
+    in_flight_captures(const RequestBasePlan& base, std::uint32_t reused,
+                       std::span<const std::uint32_t> shared_frontiers) const {
+        std::vector<InFlightCapture> captures;
+        if (!cache_enabled_) { return captures; }
+        const std::uint64_t now = planning_now_ns<typename Planner::Clock>();
+        for (const auto& opportunity : base.context_cache().opportunities) {
+            if (opportunity.frontier <= reused) { continue; }
+            const bool scheduled =
+                opportunity.kind == PromptCacheMarkerKind::PrivateLongAnchor ||
+                std::find(shared_frontiers.begin(), shared_frontiers.end(),
+                          opportunity.frontier) != shared_frontiers.end();
+            if (!scheduled) { continue; }
+            const std::optional<PrefixShortlistKey> key =
+                base.prefix_shortlist_key(opportunity.frontier);
+            const std::optional<PrefillWork> rebuild =
+                base.shared_candidate_rebuild_work(opportunity.frontier);
+            if (!key || !rebuild) { continue; }
+            if (std::any_of(captures.begin(), captures.end(),
+                            [&](const InFlightCapture& capture) { return capture.key == *key; })) {
+                continue;
+            }
+            std::uint64_t wait = cost_model_.prefill_ns(*rebuild);
+            wait               = wait > (std::numeric_limits<std::uint64_t>::max() - now) / 4U
+                                     ? std::numeric_limits<std::uint64_t>::max() - now
+                                     : 3U * wait + 1'000'000'000ULL;
+            captures.push_back(InFlightCapture{.key = *key, .deadline_ns = now + wait});
+        }
+        return captures;
+    }
+
+    // Waiting pays when the in-flight capture covers at least one prefill chunk more than the best
+    // source already offered; below that the fork saves less than the wait costs.
+    static constexpr std::uint32_t kMinimumInFlightGainTokens = 1024;
+
+    [[nodiscard]] bool awaits_in_flight_prefix(const RequestBasePlan& base,
+                                               std::span<const Candidate> candidates) const {
+        std::uint32_t offered = 0;
+        for (const Candidate& candidate : candidates) {
+            if (candidate.plan) {
+                offered = std::max(offered, candidate.plan->summary().reusable_prompt_tokens);
+            }
+        }
+        const std::uint64_t now = planning_now_ns<typename Planner::Clock>();
+        for (std::uint32_t lane = 0; lane < lane_count_; ++lane) {
+            const ActiveEntry& active = active_[lane];
+            if (!active.occupied) { continue; }
+            for (const InFlightCapture& capture : active.in_flight) {
+                if (now >= capture.deadline_ns || capture.key.frontier <= offered ||
+                    capture.key.frontier - offered < kMinimumInFlightGainTokens) {
+                    continue;
+                }
+                const std::optional<PrefixShortlistKey> incoming =
+                    base.prefix_shortlist_key(capture.key.frontier);
+                if (incoming && *incoming == capture.key) { return true; }
+            }
+        }
+        return false;
     }
 
     void validate_choice(const Choice& choice, ProgramResourceRevision revision) const {
@@ -2363,6 +2487,7 @@ private:
             .publication_order    = choice.publication_order_,
             .diagnostics          = choice.diagnostics_,
             .demand               = std::move(choice.demand_),
+            .in_flight            = std::move(choice.in_flight_),
         };
     }
 
@@ -3036,6 +3161,7 @@ private:
         active.retention            = record->retention;
         active.update_session_index = record->update_session_index;
         active.publication_order    = record->publication_order;
+        active.in_flight            = std::move(record->in_flight);
         if (retained_private_source) {
             active.retained_private_source =
                 active_edge(private_capability(record->private_source->slot));

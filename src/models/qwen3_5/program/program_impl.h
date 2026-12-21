@@ -592,6 +592,9 @@ public:
     const std::size_t dflash_kv_bytes;
     const std::size_t replay_records_bytes;
     const std::size_t graph_allowance_bytes;
+    // Device memory that preparing the CUDA Graphs took outside the planned arenas (0 until
+    // prepare_graphs ran). Startup reports it beside the allowance that reserves it.
+    std::size_t graph_measured_bytes = 0;
     const WorkspacePlan workspace_plan;
 
     DeviceArena persistent;

@@ -184,10 +184,24 @@ public:
             });
         }
 
+        // What optional search can still move: the incumbent against the cheapest source that only
+        // pressure can make available.
+        const auto reserve_stake = [&](std::uint64_t incumbent_total_ns) {
+            std::uint64_t best_bound = std::numeric_limits<std::uint64_t>::max();
+            for (const IdentityRoot& root : roots) {
+                if (root.expandable) { best_bound = std::min(best_bound, root.lower_bound_ns); }
+            }
+            if (incumbent_total_ns > best_bound) {
+                allowance.reserve_for_stake(planning_now_ns<Clock>(),
+                                            incumbent_total_ns - best_bound);
+            }
+        };
+
         if (identity_best) {
             const bool needs_optional_search =
                 std::any_of(roots.begin(), roots.end(),
                             [](const IdentityRoot& root) { return root.expandable; });
+            if (needs_optional_search) { reserve_stake(identity_best->cost.total_ns); }
             const bool no_allowance =
                 allowance.remaining(planning_now_ns<Clock>()) == 0 ||
                 identity_best->cost.total_ns / 20U / std::max(1U, allowance.affected_requests) == 0;
@@ -264,27 +278,60 @@ public:
             incumbent        = std::move(*identity_best);
             incumbent.target = session.identity_target(candidates[incumbent.candidate_index].id);
         } else {
-            PressureTargetHandle root_maximal =
-                session.root_maximal_target(candidates[root_candidate_index].id);
-            AssessedPressureTarget assessed            = session.assess(root_maximal);
-            const PressureTargetAssessment& assessment = assessed.assessment();
-            if (assessment.candidate != candidates[root_candidate_index].id) {
-                throw std::logic_error("maximal pressure target changed admission candidate");
+            const auto assess_maximal =
+                [&](PressureTargetHandle target,
+                    std::uint32_t candidate_index) -> std::optional<Incumbent> {
+                AssessedPressureTarget assessed            = session.assess(target);
+                const PressureTargetAssessment& assessment = assessed.assessment();
+                if (assessment.candidate != candidates[candidate_index].id) {
+                    throw std::logic_error("maximal pressure target changed admission candidate");
+                }
+                ++targets_evaluated;
+                planning_saturating_add(projection_work, assessment.projection_work);
+                mark_target(assessment.stable_target_ordinal, kTargetDiscovered | kTargetAssessed);
+                std::optional<LogicalGoal> goal;
+                if (assessment.physical_status == MaterializationPhysicalStatus::Feasible) {
+                    goal = logical_goal(assessment.candidate, assessment.source_mode,
+                                        assessment.owner_outcomes);
+                }
+                if (!goal) { return std::nullopt; }
+                mark_target(assessment.stable_target_ordinal, kTargetFeasible);
+                const FoldedCost cost =
+                    fold_assessment(candidates[candidate_index], assessment, pressure.owner_policy,
+                                    pressure.checkpoint_policy, machine_cost);
+                return make_incumbent(target, candidate_index, assessment, std::move(assessed),
+                                      cost, *goal);
+            };
+            std::optional<Incumbent> root_incumbent = assess_maximal(
+                session.root_maximal_target(candidates[root_candidate_index].id),
+                root_candidate_index);
+            if (!root_incumbent) { return std::nullopt; }
+            incumbent = std::move(*root_incumbent);
+
+            // Root-maximal proves the request can run; it is not the incumbent a reusable source
+            // deserves. The cheapest source that only pressure can admit gets the same mandatory
+            // assessment of its own maximal target (keep that source, release every other
+            // unprotected owner), so an exhausted optional budget falls back to reuse instead of
+            // a full recomputation. Optional search then restores what need not be released.
+            std::optional<std::uint32_t> reuse;
+            for (const IdentityRoot& root : roots) {
+                if (!root.expandable || root.candidate_index == root_candidate_index ||
+                    root.lower_bound_ns >= incumbent.cost.total_ns) {
+                    continue;
+                }
+                if (!reuse || root.lower_bound_ns < roots[*reuse].lower_bound_ns) {
+                    reuse = static_cast<std::uint32_t>(&root - roots.data());
+                }
             }
-            ++targets_evaluated;
-            planning_saturating_add(projection_work, assessment.projection_work);
-            std::optional<LogicalGoal> goal;
-            if (assessment.physical_status == MaterializationPhysicalStatus::Feasible) {
-                goal = logical_goal(assessment.candidate, assessment.source_mode,
-                                    assessment.owner_outcomes);
+            if (reuse) {
+                const std::uint32_t candidate_index = roots[*reuse].candidate_index;
+                std::optional<Incumbent> rescued    = assess_maximal(
+                    session.maximal_target(candidates[candidate_index].id), candidate_index);
+                if (rescued && rescued->cost.less(incumbent.cost)) {
+                    incumbent = std::move(*rescued);
+                }
             }
-            if (!goal) { return std::nullopt; }
-            const FoldedCost cost =
-                fold_assessment(candidates[root_candidate_index], assessment, pressure.owner_policy,
-                                pressure.checkpoint_policy, machine_cost);
-            incumbent = make_incumbent(root_maximal, root_candidate_index, assessment,
-                                       std::move(assessed), cost, *goal);
-            mark_target(assessment.stable_target_ordinal, kTargetDiscovered | kTargetAssessed);
+            reserve_stake(incumbent.cost.total_ns);
         }
 
         if (!identity_best) { search_started = Clock::now(); }

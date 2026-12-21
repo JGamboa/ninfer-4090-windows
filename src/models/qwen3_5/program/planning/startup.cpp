@@ -1191,12 +1191,24 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 }
             }
         } else {
+            // Muse Glimmer with DFlash-2, measured on the RTX 4090 (CUDA 13.4) as the lowest free
+            // device memory while the graphs are prepared (`cuda_graph_measured_bytes`): 38 MiB at
+            // one lane, 76 at two, 152 at four and 300 at eight with six topology classes per
+            // batch size, and 124 MiB at four lanes with five. That is 6.2-6.4 MiB per class,
+            // independent of the context capacity (32K to 1M) and of the draft window (7, 15).
+            // 12 MiB per class keeps 1.9x of the measured need for driver and toolkit variation.
+            // The 64/96 MiB classes below remain for the Qwen targets, which run a different
+            // graph (GDN layers, their own drafter) and were qualified at those values.
+            const bool muse_dflash2 =
+                impl->speculative_backend == SpeculativeBackend::DFlash2 &&
+                impl->parameters->model.config().text.architecture == Architecture::MuseGlimmer;
             const auto class_allowance = [&](std::uint32_t batch_size) {
                 const auto profiles = dflash_graph_profiles(
                     impl->speculative_backend, impl->capacity, impl->draft_window, batch_size);
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) {
+                        if (muse_dflash2) { return 12ULL * kMiB; }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
                             impl->capacity,
                             static_cast<std::uint64_t>(profile.max) + impl->draft_window + 1ULL);

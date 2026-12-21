@@ -20,6 +20,20 @@ constexpr ContextPrefillCost kNvfp4Fp8Prefill{
     .vision_item_ns        = 5'860'255,
     .vision_patch_ns_q32   = 23'832'529'381'413,
 };
+// Muse Glimmer 1.5 30B on the RTX 4090, fitted to whole root prefills through the server on
+// 2026-12-21 (chunk 1024, INT4 global KV): 20,765 tokens in 3.56 s, 188,918 in 60.13 s and 213,600
+// in 72.13 s. The per-chunk term is the measured cost of a short suffix step at a 213K frontier;
+// token and pair terms solve the two long points exactly and predict the short one 9% high. The
+// generic estimate priced the same prompts 3x too high (221 s for the 72 s one), which made every
+// reuse look worth more than it was. Refit after a change to the prefill kernels. The Engine runs
+// no Vision for this model; a preset must still price it, so the generic Vision terms stand in.
+constexpr ContextPrefillCost kMuseGlimmer4090Prefill{
+    .chunk_ns              = 40'000'000,
+    .token_ns_q32          = 559'952'864'843'473,
+    .attention_pair_ns_q32 = 6'763'114'323,
+    .vision_item_ns        = kGroupwise27bPrefill.vision_item_ns,
+    .vision_patch_ns_q32   = kGroupwise27bPrefill.vision_patch_ns_q32,
+};
 
 } // namespace
 
@@ -73,6 +87,17 @@ const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults() {
                      kNvfp4Fp8Prefill},
                     {"953e22d9b9a6639c09f7389d49084b059dea07720bc0121dfd9c154002459915",
                      kNvfp4Fp8Prefill},
+                },
+        },
+        ContextCostMachinePreset{
+            .hardware_class = "nvidia-geforce-rtx-4090-sm89",
+            // No transfer corpus was measured on this card; transfers keep the generic estimate.
+            .transfer = std::nullopt,
+            // One signature covers the text-only and the DFlash-2 Muse Glimmer artifacts.
+            .prefill =
+                {
+                    {"cd5eb984d7551c4f342ba3fa03bbf69384b63633e15e5d75259d83468b644cf2",
+                     kMuseGlimmer4090Prefill},
                 },
         },
     };

@@ -638,6 +638,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     }
     out.workspace_logical_peak_bytes = workspace_logical_peak_bytes;
     out.cuda_graph_allowance_bytes   = graph_allowance_bytes;
+    out.cuda_graph_measured_bytes    = graph_measured_bytes;
     out.kv_payload_bytes             = kv_payload_bytes;
     out.kv_host_resident_bytes       = host_kv_bytes;
     if (qwen4_state && qwen4_state->hot_scratch() != nullptr) {

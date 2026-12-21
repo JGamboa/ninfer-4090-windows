@@ -204,15 +204,26 @@ ProgramImpl::inspect_capture(const CaptureOffer& offer, const SharedPrefixHandle
     }
     const std::uint32_t device_state_after_preparation =
         state_store->device_occupied() - replaced_shared.device.state_slots;
+    // A lane that is not running yet needs one Device image to start, and what an active lane
+    // captures stays pinned by that lane until it finishes: the admission planner can neither
+    // demote nor evict it. Checkpoints therefore leave the idle lanes their images and go to Host
+    // once only those are left, while Host has room; a Host checkpoint costs one state upload
+    // when it is reused, an unstartable lane waits for a running request to end.
+    std::uint32_t idle_lanes = 0;
+    if (host_state_images != nullptr && state_store->host_occupied() < state_store->host_capacity()) {
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (active_continuations[lane] >= continuation_capacity) { ++idle_lanes; }
+        }
+    }
     const bool device_destination_available =
         assessment.recycles_private_state ||
-        device_state_after_preparation < state_store->device_capacity();
+        device_state_after_preparation + idle_lanes < state_store->device_capacity();
     if (device_destination_available || host_state_images == nullptr) {
         assessment.state_placement = qwen3_5::CaptureStatePlacement::DeviceFork;
         added.device.state_slots   = 1;
     } else {
-        // A capture must not require a third Device image when the active image and a retained
-        // checkpoint already occupy the C+H pool.  Snapshot the frozen logical checkpoint to
+        // A capture must not require a Device image beyond the C+H pool, nor one an idle lane
+        // needs.  Snapshot the frozen logical checkpoint to
         // Host, then transfer ownership of its unchanged Device replica to the continuing active
         // identity.  This preserves both logical checkpoints without assigning fixed slot roles.
         assessment.state_placement = qwen3_5::CaptureStatePlacement::HostSnapshot;

@@ -38,12 +38,17 @@
 // warm one. Restore degrades gracefully: checkpoints whose StateImage does not fit the state
 // pools, or whose anchor ordinal exceeds the server's configured capacity, are dropped while
 // the endpoint remains mandatory.
+// Version 4 appends the masked-draft context frontier to the session record. The DFlash local
+// state inside every saved StateImage is valid up to that frontier; without it a restored
+// DFlash-2 session could not prove that its checkpoints are materializable. Version 3 files are
+// still read when no masked-draft backend is configured, where the field is unused.
 
 namespace ninfer::models::qwen3_5::detail {
 namespace {
 
 constexpr char kSessionSnapshotMagic[8]         = {'N', 'I', 'N', 'F', 'S', 'E', 'S', '1'};
-constexpr std::uint32_t kSessionSnapshotVersion = 3;
+constexpr std::uint32_t kSessionSnapshotVersion        = 4;
+constexpr std::uint32_t kSessionSnapshotLegacyVersion  = 3;
 
 constexpr std::uint32_t kKvFlagPackedV   = 1U << 0;
 constexpr std::uint32_t kKvFlagRotateK   = 1U << 1;
@@ -246,7 +251,8 @@ struct SnapshotSession {
     std::uint32_t text_pages                 = 0;
     std::uint32_t backend_pages              = 0;
     runtime::PrefillWork rebuild_work;
-    std::uint32_t rebuild_tail_begin = 0;
+    std::uint32_t rebuild_tail_begin      = 0;
+    std::uint32_t dflash_context_frontier = 0; // version 4
 };
 
 void write_config(SnapshotWriter& writer, const SnapshotConfig& config) {
@@ -293,9 +299,10 @@ void write_session(SnapshotWriter& writer, const SnapshotSession& session) {
     writer.pod(session.backend_pages);
     writer.pod(session.rebuild_work);
     writer.pod(session.rebuild_tail_begin);
+    writer.pod(session.dflash_context_frontier);
 }
 
-SnapshotSession read_session(SnapshotReader& reader) {
+SnapshotSession read_session(SnapshotReader& reader, std::uint32_t version) {
     SnapshotSession session;
     session.tokens                     = reader.pod<std::uint32_t>();
     session.execution_frontier         = reader.pod<std::uint32_t>();
@@ -310,6 +317,7 @@ SnapshotSession read_session(SnapshotReader& reader) {
     session.backend_pages              = reader.pod<std::uint32_t>();
     session.rebuild_work               = reader.pod<runtime::PrefillWork>();
     session.rebuild_tail_begin         = reader.pod<std::uint32_t>();
+    if (version >= 4) { session.dflash_context_frontier = reader.pod<std::uint32_t>(); }
     return session;
 }
 
@@ -507,6 +515,7 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
     session.backend_pages              = backend_pages;
     session.rebuild_work               = sequence.rebuild_work;
     session.rebuild_tail_begin         = sequence.rebuild_tail_begin;
+    session.dflash_context_frontier    = sequence.dflash_context_frontier;
 
     qwen3_5::RetainedSessionSnapshot snapshot;
     snapshot.tokens         = session.tokens;
@@ -650,12 +659,17 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
         throw std::invalid_argument("file is not a session snapshot");
     }
     const std::uint32_t version = reader.pod<std::uint32_t>();
-    if (version < kSessionSnapshotVersion) {
+    if (version < kSessionSnapshotLegacyVersion) {
         throw std::invalid_argument(
             "session snapshot predates the context-cache reconciliation and cannot be restored");
     }
-    if (version != kSessionSnapshotVersion) {
+    if (version > kSessionSnapshotVersion) {
         throw std::invalid_argument("session snapshot version is unsupported");
+    }
+    if (version < kSessionSnapshotVersion && is_masked_draft_backend(speculative_backend)) {
+        throw std::invalid_argument(
+            "session snapshot predates masked-draft context persistence and cannot be restored "
+            "with this speculative backend");
     }
     const std::uint32_t binding_bytes = reader.pod<std::uint32_t>();
     if (binding_bytes > 4096) {
@@ -703,7 +717,7 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
         throw std::invalid_argument("session snapshot state geometry does not match the server");
     }
 
-    const SnapshotSession session = read_session(reader);
+    const SnapshotSession session = read_session(reader, version);
     if (session.tokens == 0 || session.tokens > capacity) {
         throw std::invalid_argument("session snapshot depth exceeds the server context");
     }
@@ -715,6 +729,7 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
         session.text_committed_frontier > capacity ||
         session.mtp_kv_valid > session.backend_committed_frontier ||
         session.backend_committed_frontier > capacity ||
+        session.dflash_context_frontier > session.execution_frontier ||
         session.rebuild_work.tokens != session.execution_frontier ||
         session.rebuild_tail_begin > session.execution_frontier) {
         throw std::invalid_argument("session snapshot frontiers are inconsistent");
@@ -976,7 +991,7 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
         sequence.ledger_frontier          = session.ledger_frontier;
         sequence.text_kv_valid            = session.text_kv_valid;
         sequence.mtp_kv_valid             = session.mtp_kv_valid;
-        sequence.dflash_context_frontier  = 0;
+        sequence.dflash_context_frontier  = session.dflash_context_frontier;
         sequence.rope_delta               = session.rope_delta;
         sequence.mtp_draft_count          = 0;
         sequence.tail_hidden_valid        = session.tail_hidden_valid != 0;

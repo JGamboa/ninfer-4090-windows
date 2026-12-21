@@ -85,6 +85,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--device-state-slots N] [--host-state-slots N] [--host-kv-mib N] "
            "[--max-private-continuations N] [--max-shared-prefixes N] "
            "[--max-long-anchors-per-continuation N] [--auto-long-anchors N] "
+           "[--anchor-interval-tokens N] "
            "[--request-log-jsonl FILE] [--slot-save-path DIR] [--auto-save-evicted] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N] [--kv-host-stage-blocks N]] "
@@ -114,6 +115,11 @@ std::string serve_usage_text(const char* argv0) {
            "--max-long-anchors-per-continuation and placed by --auto-long-anchors; the value is "
            "accepted and ignored so existing command lines keep starting, and the flag goes "
            "away in a later release\n"
+           "       --anchor-interval-tokens N also proposes a private long anchor at every N "
+           "tokens inside the prompt, so a long message is recoverable inside its body (a prompt "
+           "sharing the first part of a long document, or a cancelled prefill, resumes from the "
+           "deepest anchor below the divergence); anchors are retained up to "
+           "--max-long-anchors-per-continuation, deepest first; 0 (default) disables\n"
            "       --auto-long-anchors N proposes a private long anchor at each of the last N "
            "message boundaries of every prompt, so a client that rewrites recent history "
            "restores at the anchor below the edit instead of re-prefilling from zero; coverage "
@@ -281,6 +287,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_nonnegative_int(require_value("--max-long-anchors-per-continuation"),
                                       "max-long-anchors-per-continuation"));
             context_capacity_explicit = true;
+        } else if (arg == "--anchor-interval-tokens") {
+            options.anchor_interval_tokens = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--anchor-interval-tokens"), "anchor-interval-tokens"));
         } else if (arg == "--auto-long-anchors") {
             options.auto_long_anchors = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--auto-long-anchors"), "auto-long-anchors"));
@@ -407,6 +416,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         options.context_cache.host_state_slots       = 0;
         options.context_cache.host_kv_capacity_bytes = 0;
         options.auto_long_anchors                    = 0;
+        options.anchor_interval_tokens               = 0;
     }
     if (options.port <= 0 || options.port > 65535) {
         throw std::invalid_argument("--port must be in [1,65535]");

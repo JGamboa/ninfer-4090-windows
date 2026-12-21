@@ -55,6 +55,11 @@ int main() {
                       "retired --turn-checkpoints still requires its value");
     failures += check(!ring.auto_save_evicted, "auto-save-evicted is not disabled by default");
 
+    const ServeOptions interval =
+        parse({"ninfer-serve", "model.ninfer", "--anchor-interval-tokens", "32768"});
+    failures += check(defaults.anchor_interval_tokens == 0U &&
+                          interval.anchor_interval_tokens == 32768U,
+                      "--anchor-interval-tokens is not off by default or was not applied");
     // --auto-long-anchors: unset by default so it can follow the resolved anchor cap.
     failures += check(!defaults.auto_long_anchors.has_value(),
                       "--auto-long-anchors is not left to the anchor cap by default");

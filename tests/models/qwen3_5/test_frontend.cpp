@@ -1660,6 +1660,39 @@ int test_automatic_private_anchor_opportunities() {
         failures += check(anchors(FrontendFactory::inspect(prepared)).empty(),
                           "a one-message prompt produced an automatic anchor");
     }
+
+    // Interval anchors: every multiple of the interval strictly inside the prompt, inside a
+    // message body as well, merged with a boundary anchor that falls on the same frontier.
+    {
+        ninfer::PromptInput input                            = conversation();
+        input.context_cache.automatic_anchor_interval_tokens = 5;
+        const auto prepared                                  = frontend.prepare(std::move(input));
+        const auto& data                                     = FrontendFactory::inspect(prepared);
+        const auto interval                                  = anchors(data);
+        std::vector<std::uint32_t> expected;
+        for (std::uint32_t frontier = 5; frontier < data.token_ids.size(); frontier += 5) {
+            expected.push_back(frontier);
+        }
+        failures += check(!expected.empty() && interval == expected,
+                          "interval anchors are not the interior multiples of the interval");
+
+        ninfer::PromptInput both                            = conversation();
+        both.context_cache.automatic_private_anchors        = 2;
+        both.context_cache.automatic_anchor_interval_tokens = 5;
+        const auto merged = anchors(FrontendFactory::inspect(frontend.prepare(std::move(both))));
+        std::vector<std::uint32_t> united = expected;
+        united.insert(united.end(), two.begin(), two.end());
+        std::sort(united.begin(), united.end());
+        united.erase(std::unique(united.begin(), united.end()), united.end());
+        failures += check(merged == united,
+                          "interval and boundary anchors were duplicated or lost when combined");
+
+        ninfer::PromptInput wide                            = conversation();
+        wide.context_cache.automatic_anchor_interval_tokens = 1U << 20U;
+        failures += check(
+            anchors(FrontendFactory::inspect(frontend.prepare(std::move(wide)))).empty(),
+            "an interval longer than the prompt produced an anchor");
+    }
     return failures;
 }
 

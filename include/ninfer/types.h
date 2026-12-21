@@ -567,8 +567,8 @@ struct ContextCacheHints {
     std::optional<std::string> session_key;
     CacheRetentionHint retention = CacheRetentionHint::Default;
     std::vector<PromptCacheMarker> markers;
-    // Protocols with their own automatic/explicit write policy disable the Engine's structural
-    // candidates. Exact reads from already-published shared prefixes remain enabled.
+    // A protocol request that restricts cache writes to its own breakpoints disables the Engine's
+    // structural candidates. Exact reads from already-published shared prefixes remain enabled.
     bool allow_engine_automatic_shared_prefixes = true;
     // Advance the named session lineage when session_key is present. This does not require an
     // anonymous content-matched source to be retained.
@@ -583,6 +583,12 @@ struct ContextCacheHints {
     // boundaries. Automatic anchors are opportunities, not markers, so they do not count
     // against the explicit marker limit and merge with an explicit anchor at the same frontier.
     std::uint32_t automatic_private_anchors = 0;
+    // Engine-automatic interval anchors. Propose a PrivateLongAnchor capture at every multiple of
+    // this many tokens strictly inside the prompt, so a long message is recoverable inside its
+    // body and not only at its end: a prompt that shares the first part of a long document, or a
+    // prefill that was cancelled, resumes from the deepest anchor below the divergence. 0 (the
+    // default) proposes none. Retention and merging follow automatic_private_anchors.
+    std::uint32_t automatic_anchor_interval_tokens = 0;
 };
 
 struct PromptInput {
@@ -981,6 +987,9 @@ struct MemorySummary {
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
     std::size_t cuda_graph_allowance_bytes        = 0;
+    // Device memory that preparing the CUDA Graphs actually took (lowest free reading during
+    // preparation); the allowance above must cover it.
+    std::size_t cuda_graph_measured_bytes         = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::size_t kv_host_resident_bytes            = 0; // part of kv_payload_bytes in pinned host memory
     std::uint32_t kv_host_cache_blocks            = 0; // Device block cache slots per attention layer
@@ -1108,6 +1117,9 @@ struct RuntimeStats {
     std::uint64_t pressure_searches                    = 0;
     std::uint64_t pressure_search_budget_exhaustions   = 0;
     std::uint64_t pressure_maximal_fallback_selections = 0;
+    // Admission inspections that deferred a request because an active request was still computing
+    // a prefix the two prompts share (single-flight).
+    std::uint64_t in_flight_prefix_waits = 0;
     std::uint32_t shared_active_references             = 0;
     std::uint64_t historical_fork_hits                 = 0;
     double actual_context_transfer_seconds             = 0.0;

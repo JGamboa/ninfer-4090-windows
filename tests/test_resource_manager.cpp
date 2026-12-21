@@ -476,6 +476,7 @@ struct FakeCaptureAssessment {
     std::vector<ContextTransferRequirement> transfer_requirements;
     std::vector<CheckpointRecoveryAlternativeWork> projected_recovery_work{fake_recovery_work(0)};
     std::vector<CheckpointRef> private_replacement_candidates;
+    std::uint32_t frontier   = 0;
     bool publishes_private   = false;
     bool publishes_shared    = false;
     bool needs_transfer      = false;
@@ -2896,6 +2897,32 @@ void test_projected_nested_shared_candidates_use_marginal_value() {
     (void)finish_active(manager, program, active);
 }
 
+// The trailing automatic boundary is deeper than the structural one, so the proposing request
+// alone values it more. The structural frontier is the only one another conversation of the same
+// application can reuse and must still be scheduled on first sight.
+void test_structural_candidate_is_not_hidden_by_deeper_trailing_candidate() {
+    FakeManager manager = make_manager(1, 2, 2);
+    FakeProgram program;
+    FakeRequestBasePlan base = make_base(62);
+    base.cache.opportunities = {
+        FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = ninfer::SharedCandidateEvidence::EngineStructural,
+            .frontier = 48,
+        },
+        FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+            .frontier = 64,
+        },
+    };
+    const ActiveRequest active = start_active(manager, program, 62, base, 1);
+    const auto& selected       = program.selected_shared_capture_frontiers;
+    require(std::find(selected.begin(), selected.end(), 48U) != selected.end(),
+            "a deeper trailing candidate hid the structural shared prefix");
+    (void)finish_active(manager, program, active);
+}
+
 void test_observed_shared_candidate_requires_independent_domains() {
     const auto observed_base = [](std::optional<FakeCacheSessionKey> session) {
         FakeRequestBasePlan base = make_base(71, session);
@@ -3432,6 +3459,193 @@ void test_complete_search_against_small_exhaustive_oracle() {
     }
 }
 
+// N agents share one long prefix. Every Device slot is taken, so neither Root nor the shared
+// source is admissible without pressure, and other lanes are runnable. `allowance` decides how
+// much optional search the planner gets.
+struct SharedPrefixPressureOutcome {
+    bool planned               = false;
+    bool reused                = false;
+    bool maximal_fallback      = false;
+    bool evicted               = false;
+    std::size_t actions        = 0;
+    std::uint64_t granted_ns   = 0;
+    std::uint64_t predicted_ns = 0;
+};
+
+SharedPrefixPressureOutcome
+plan_shared_prefix_under_pressure(ninfer::runtime::PlanningAllowance allowance) {
+    using Planner = ninfer::runtime::MaterializationPlanner<FakeModelContract>;
+    constexpr std::uint64_t root_prefill_ns = 75'000'000'000ULL;
+
+    FakeProgram program;
+    program.required_pressure_actions         = 2;
+    program.eviction_pressure_action_units    = 2;
+    program.pressure_action_immediate_ns      = 7'000'000;
+    program.pressure_action_degradation_units = 1;
+    program.pressure_checkpoint_recovery_ns   = root_prefill_ns;
+
+    FakeAdmissionCandidate root;
+    set_fake_machine_costs(root.identity.machine_work, root_prefill_ns, root_prefill_ns);
+    root.identity.physical_status   = ninfer::runtime::MaterializationPhysicalStatus::Infeasible;
+    root.identity.source_mode       = PrivateSourceMode::ConsumeToActive;
+    root.identity.expandable        = true;
+    root.identity.assessment_digest = 101;
+
+    FakeAdmissionCandidate reuse;
+    reuse.value.reusable_prompt_tokens = 214'369;
+    reuse.private_source_id            = 1;
+    set_fake_machine_costs(reuse.identity.machine_work, 300'000'000, 300'000'000);
+    reuse.identity.machine_work.reused_prompt_tokens = 214'369;
+    reuse.identity.physical_status   = ninfer::runtime::MaterializationPhysicalStatus::Infeasible;
+    reuse.identity.source_mode       = PrivateSourceMode::Retain;
+    reuse.identity.expandable        = true;
+    reuse.identity.assessment_digest = 202;
+
+    std::array<Planner::CandidateInput, 2> candidates{
+        Planner::CandidateInput{.candidate      = &root,
+                                .id             = PlanningCandidateId{.value = 0},
+                                .stable_ordinal = 0},
+        Planner::CandidateInput{.candidate      = &reuse,
+                                .id             = PlanningCandidateId{.value = 1},
+                                .stable_ordinal = 1},
+    };
+    std::array<FakeContinuationHandle, 3> owner_handles{
+        FakeContinuationHandle{1, 0},
+        FakeContinuationHandle{2, 0},
+        FakeContinuationHandle{3, 0},
+    };
+    const std::array<const FakeContinuationHandle*, 3> private_owners{
+        &owner_handles[0], &owner_handles[1], &owner_handles[2]};
+    const std::array<PlanningOwnerId, 3> private_owner_ids{
+        PlanningOwnerId{.value = 0}, PlanningOwnerId{.value = 1}, PlanningOwnerId{.value = 2}};
+    std::array<ninfer::runtime::MaterializationOwnerPolicy, 3> owner_policy{};
+    std::array<ninfer::runtime::MaterializationCheckpointPolicy, 3> checkpoint_policy{};
+    for (std::uint32_t owner = 0; owner < 3; ++owner) {
+        owner_policy[owner] = ninfer::runtime::MaterializationOwnerPolicy{
+            .owner                    = PlanningOwnerId{.value = owner},
+            .retention_class          = RetentionClass::RecentPrivate,
+            .private_retention_weight = 4};
+        checkpoint_policy[owner] = ninfer::runtime::MaterializationCheckpointPolicy{
+            .owner      = PlanningOwnerId{.value = owner},
+            .checkpoint = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                        .frontier = 16,
+                                        .ordinal  = 0},
+            .rebuild_ns = root_prefill_ns};
+    }
+
+    Planner planner;
+    const auto pressure_inputs = [&]() -> Planner::PressureInputs {
+        return Planner::PressureInputs{
+            .private_owners    = private_owners,
+            .private_owner_ids = private_owner_ids,
+            .shared_owners     = {},
+            .shared_owner_ids  = {},
+            .owner_policy      = owner_policy,
+            .checkpoint_policy = checkpoint_policy,
+        };
+    };
+    const auto logical_goal = [](PlanningCandidateId, PrivateSourceMode,
+                                 std::span<const ninfer::runtime::PressureOwnerOutcome>)
+        -> std::optional<Planner::LogicalGoal> {
+        return Planner::LogicalGoal{.publication_slot = 0};
+    };
+    auto result = planner.plan(program, FakePreparedPrompt{}, test_cost_model(), candidates, 0,
+                               pressure_inputs, logical_goal, Planner::Clock::now(), allowance);
+    SharedPrefixPressureOutcome outcome;
+    if (!result || !result->plan) { return outcome; }
+    outcome.planned          = true;
+    outcome.reused           = result->candidate == PlanningCandidateId{.value = 1};
+    outcome.maximal_fallback = result->diagnostics.selected_maximal_fallback;
+    outcome.actions          = result->plan->private_actions.size();
+    outcome.evicted          = std::any_of(
+        result->plan->private_actions.begin(), result->plan->private_actions.end(),
+        [](const FakeTargetDecision& action) { return action.evicts_continuation; });
+    outcome.granted_ns   = result->diagnostics.search_granted_ns;
+    outcome.predicted_ns = result->diagnostics.predicted_total_ns;
+    return outcome;
+}
+
+void test_exhausted_boundary_keeps_shared_prefix_reuse() {
+    // No optional search at all (the control deadline has passed): the mandatory incumbent must
+    // already be the reusable source, never a 75 s recomputation.
+    auto none                = ninfer::runtime::PlanningAllowance::boundary(3);
+    none.control_deadline_ns = 1;
+    const SharedPrefixPressureOutcome fallback = plan_shared_prefix_under_pressure(none);
+    require(fallback.planned, "exhausted boundary lost the mandatory admission plan");
+    require(fallback.granted_ns == 0, "expired control deadline still granted optional search");
+    require(fallback.reused && !fallback.maximal_fallback,
+            "exhausted boundary recomputed a prefix that a resident source already held");
+}
+
+void test_stake_sized_window_releases_only_what_reuse_needs() {
+    // Identity checks of a 214K-token prompt outlast the 10 ms a busy boundary allows. The 75 s
+    // at stake must still buy the few milliseconds that find the preserving closure.
+    const std::uint64_t now = ninfer::runtime::planning_now_ns();
+    auto spent              = ninfer::runtime::PlanningAllowance::boundary(3, now - 40'000'000ULL);
+    require(spent.remaining(now) == 0, "fixture boundary was not exhausted");
+    const SharedPrefixPressureOutcome outcome = plan_shared_prefix_under_pressure(spent);
+    require(outcome.planned && outcome.reused && !outcome.maximal_fallback,
+            "exhausted busy boundary fell back to root recomputation");
+    require(outcome.granted_ns != 0, "work at stake did not size an optional search window");
+    require(outcome.actions == 2 && !outcome.evicted,
+            "reuse under pressure released more than the admission needed");
+    require(outcome.predicted_ns < 2'000'000'000ULL,
+            "selected target still carries recomputation or avoidable future loss");
+}
+
+void test_in_flight_prefix_is_awaited_not_recomputed() {
+    const auto agent_base = [](std::uint32_t digest) {
+        FakeRequestBasePlan base = make_base(digest);
+        base.value.prompt_tokens     = 8192;
+        base.value.service_work_quanta = 8192;
+        base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+            .frontier = 4096,
+        });
+        return base;
+    };
+    FakeManager manager = make_manager(2, 4, 2);
+    FakeProgram program;
+    const ActiveRequest first = start_active(manager, program, 91, agent_base(91), 1);
+    require(program.selected_shared_capture_frontiers == std::vector<std::uint32_t>{4096},
+            "single-flight fixture did not schedule the shared capture");
+
+    auto same = manager.inspect(program, FakePreparedPrompt{91}, agent_base(91), 2);
+    require(!same.choice && same.readiness == Readiness::TemporarilyBlocked &&
+                same.awaiting_in_flight_prefix,
+            "second agent recomputed a prefix the first one is still prefilling");
+    auto other = manager.inspect(program, FakePreparedPrompt{92}, agent_base(92), 3);
+    require(other.choice.has_value() && !other.awaiting_in_flight_prefix,
+            "unrelated prompt waited for a prefix it does not share");
+    RuntimeStats stats;
+    manager.populate_runtime_stats(program, stats);
+    require(stats.in_flight_prefix_waits == 1, "single-flight wait was not counted once");
+
+    program.capture_assessment = FakeCaptureAssessment{
+        .shortlist_key          = FakeShortlistKey{.digest = 91, .frontier = 4096},
+        .shared_evidence        = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+        .protected_rebuild_work = PrefillWork{.tokens = 4096},
+        .frontier               = 4096,
+        .publishes_shared       = true,
+        .physically_feasible    = true,
+    };
+    require(manager.reserve_active_capture(program, first.lane, FakeCaptureOffer{.id = 41}, 0,
+                                           {}) == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "single-flight fixture could not publish the awaited prefix");
+    auto progress      = manager.progress_context_transaction(program, {});
+    const auto capture = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
+    require(capture.status == ContextTransactionStatus::Published,
+            "single-flight fixture did not publish the awaited prefix");
+
+    auto resumed = manager.inspect(program, FakePreparedPrompt{91}, agent_base(91), 2);
+    require(resumed.choice.has_value() && !resumed.awaiting_in_flight_prefix,
+            "waiter stayed blocked after the awaited capture resolved");
+    require(resumed.choice->summary().reusable_prompt_tokens != 0,
+            "waiter did not fork the prefix it waited for");
+    (void)finish_active(manager, program, first);
+}
+
 void test_publication_only_pressure_constructs_adoptable_target() {
     constexpr unsigned owners = 7;
     FakeManager manager       = make_manager(1, owners);
@@ -3461,6 +3675,9 @@ int main() {
              test_complete_search_against_small_exhaustive_oracle);
     run_test("publication-only construction",
              test_publication_only_pressure_constructs_adoptable_target);
+    run_test("exhausted boundary keeps reuse", test_exhausted_boundary_keeps_shared_prefix_reuse);
+    run_test("stake-sized search window", test_stake_sized_window_releases_only_what_reuse_needs);
+    run_test("single-flight shared prefix", test_in_flight_prefix_is_awaited_not_recomputed);
     run_test("private checkpoint identity loss",
              test_private_portfolio_loss_keeps_checkpoint_identity_fixed);
     run_test("portfolio demand and owner aggregation", test_portfolio_demand_and_owner_aggregation);
@@ -3509,6 +3726,8 @@ int main() {
              test_projected_nested_shared_candidates_use_marginal_value);
     run_test("observed shared independent domains",
              test_observed_shared_candidate_requires_independent_domains);
+    run_test("structural prefix beside trailing candidate",
+             test_structural_candidate_is_not_hidden_by_deeper_trailing_candidate);
     run_test("zero-prefill private promotion",
              test_repeated_private_reuse_selects_zero_prefill_shared_promotion);
     run_test("shared fanout owner edges",
