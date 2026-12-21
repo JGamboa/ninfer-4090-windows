@@ -245,6 +245,8 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
     engine_options.prefill_chunk            = options_.prefill_chunk;
     engine_options.decode_rounds_per_prefill = options_.decode_rounds_per_prefill;
+    engine_options.decode_share_percent      = options_.decode_share_percent;
+    engine_options.prefill_step_target_ms    = options_.prefill_step_target_ms;
     engine_options.turn_checkpoint_ring     = options_.turn_checkpoint_ring;
     engine_options.auto_save_evicted        = options_.auto_save_evicted;
     if (options_.auto_save_evicted) {

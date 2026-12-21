@@ -191,6 +191,38 @@ int main() {
     } catch (const std::invalid_argument&) { zero_thinking_budget_rejected = true; }
     failures += check(zero_thinking_budget_rejected, "zero --default-thinking-budget was accepted");
 
+    // Prefill/decode sharing defaults: the model's prefill unit, a third of the GPU for decoding
+    // lanes, 200 ms prefill steps beside them, and a pending deadline that grows with the context.
+    failures += check(defaults.prefill_chunk == 0U && defaults.decode_share_percent == 33U &&
+                          defaults.prefill_step_target_ms == 200U,
+                      "prefill/decode sharing defaults changed");
+    failures += check(defaults.pending_timeout_ms == 30000U + 2U * defaults.max_context &&
+                          ninfer::serve::default_pending_timeout_ms(262144) == 554288U &&
+                          ninfer::serve::default_pending_timeout_ms(0xFFFFFFFFU) == 0xFFFFFFFFU,
+                      "default pending timeout does not follow --max-context");
+    const ServeOptions long_context =
+        parse({"ninfer-serve", "model.ninfer", "--max-context", "262144"});
+    failures += check(long_context.pending_timeout_ms == 554288U,
+                      "--max-context did not scale the default pending timeout");
+    const ServeOptions sharing =
+        parse({"ninfer-serve", "model.ninfer", "--decode-share-percent", "50",
+               "--prefill-step-target-ms", "0", "--prefill-chunk", "2048", "--max-context",
+               "262144", "--pending-timeout-ms", "45000"});
+    failures += check(sharing.decode_share_percent == 50U && sharing.prefill_step_target_ms == 0U &&
+                          sharing.prefill_chunk == 2048U && sharing.pending_timeout_ms == 45000U,
+                      "prefill/decode sharing options were not applied");
+    for (const std::vector<std::string>& arguments :
+         {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--decode-share-percent", "91"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--prefill-chunk", "0"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--prefill-chunk", "1000"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--pending-timeout-ms", "0"}}) {
+        bool rejected = false;
+        try {
+            (void)parse(arguments);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid prefill/decode sharing option was accepted");
+    }
+
     // --decode-rounds-per-prefill: one round per prefill chunk by default, [1,1024] otherwise.
     failures += check(defaults.decode_rounds_per_prefill == 1U,
                       "decode rounds per prefill chunk are not one by default");

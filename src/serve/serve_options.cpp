@@ -71,12 +71,19 @@ KvCapacityPolicy parse_kv_capacity(const char* text) {
 
 } // namespace
 
+std::uint32_t default_pending_timeout_ms(std::uint32_t max_context) noexcept {
+    const std::uint64_t timeout = 30000ULL + 2ULL * max_context;
+    return static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(timeout, std::numeric_limits<std::uint32_t>::max()));
+}
+
 std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " <model.ninfer> [--host H] [--port N] [--api-key KEY] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
-           "[--prefill-chunk N] [--decode-rounds-per-prefill N] "
+           "[--prefill-chunk N] [--decode-share-percent N] [--prefill-step-target-ms N] "
+           "[--decode-rounds-per-prefill N] "
            "[--turn-checkpoints N (retired)] [--log-stats-interval-ms N] "
            "[--device N] "
            "[--context-cost-presets FILE] "
@@ -149,7 +156,8 @@ std::string serve_usage_text(const char* argv0) {
 ServeOptions parse_serve_options(int argc, char** argv) {
     ServeOptions options;
     options.startup_argv.reserve(static_cast<std::size_t>(argc));
-    bool redact_next = false;
+    bool pending_timeout_given = false;
+    bool redact_next           = false;
     for (int i = 0; i < argc; ++i) {
         if (redact_next) {
             options.startup_argv.emplace_back("<redacted>");
@@ -200,9 +208,19 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--pending-timeout-ms") {
             options.pending_timeout_ms = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--pending-timeout-ms"), "pending-timeout-ms"));
+            pending_timeout_given = true;
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
+            if (options.prefill_chunk == 0) {
+                throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
+            }
+        } else if (arg == "--decode-share-percent") {
+            options.decode_share_percent = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--decode-share-percent"), "decode-share-percent"));
+        } else if (arg == "--prefill-step-target-ms") {
+            options.prefill_step_target_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--prefill-step-target-ms"), "prefill-step-target-ms"));
         } else if (arg == "--decode-rounds-per-prefill") {
             options.decode_rounds_per_prefill = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--decode-rounds-per-prefill"), "decode-rounds-per-prefill"));
@@ -422,14 +440,20 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (options.max_pending_requests == 0) {
         throw std::invalid_argument("--max-pending-requests must be positive");
     }
+    if (!pending_timeout_given) {
+        options.pending_timeout_ms = default_pending_timeout_ms(options.max_context);
+    }
     if (options.pending_timeout_ms == 0) {
         throw std::invalid_argument("--pending-timeout-ms must be positive");
     }
     if (options.max_request_bytes == 0) {
         throw std::invalid_argument("--max-request-mib must be positive");
     }
-    if (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0) {
+    if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
+    }
+    if (options.decode_share_percent > 90) {
+        throw std::invalid_argument("--decode-share-percent must be in [0,90]");
     }
     if (options.decode_rounds_per_prefill == 0 ||
         options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {

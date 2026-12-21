@@ -33,9 +33,12 @@ struct ServeOptions {
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
+    // Without --pending-timeout-ms the parser sets default_pending_timeout_ms(max_context).
     std::uint32_t pending_timeout_ms   = 30000;
-    std::uint32_t prefill_chunk        = 1024;
+    std::uint32_t prefill_chunk        = 0; // 0 => the model's default prefill unit
     std::uint32_t decode_rounds_per_prefill = 1; // see EngineOptions::decode_rounds_per_prefill
+    std::uint32_t decode_share_percent      = 33;  // see EngineOptions::decode_share_percent
+    std::uint32_t prefill_step_target_ms    = 200; // see EngineOptions::prefill_step_target_ms
     // Retired with the upstream merge: per-sequence rewrite checkpoints and long anchors
     // supersede the host turn-checkpoint ring. The field is dead everywhere and goes away
     // with the flag one release after the deprecation warning ships.
@@ -83,6 +86,10 @@ struct ServeOptions {
 };
 
 ServeOptions parse_serve_options(int argc, char** argv);
+// Default preparation-plus-admission wait: 30 s plus 2 ms per token of --max-context, so that a
+// request queued behind a cold prompt of the full context is not rejected while that prompt
+// prefills (60 s at 16K, 554 s at 262144, 2127 s at 1M).
+[[nodiscard]] std::uint32_t default_pending_timeout_ms(std::uint32_t max_context) noexcept;
 
 // The per-request ContextCacheHints::automatic_private_anchors value for this server: the
 // explicit --auto-long-anchors when given, else the resolved anchor cap, and never more than
