@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "ops/muse_attention/attention_int4_kernel.cuh"
 #include "ops/muse_attention/attention_kernel.cuh"
 #include "ops/muse_attention/launch.h"
 
@@ -32,15 +33,39 @@ void launch_kernel(const MuseAttnArgs& args, dim3 grid, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int QT, bool Direct>
+void launch_int4_kernel(const MuseAttnArgs& args, dim3 grid, cudaStream_t stream) {
+    constexpr int KT = kMuseInt4KeyTile;
+    using Shape      = MuseInt4Shape<QT, KT>;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        CUDA_CHECK(cudaFuncSetAttribute(muse_attention_int4_kernel<QT, Direct, KT>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(Shape::kSmemBytes)));
+    });
+    muse_attention_int4_kernel<QT, Direct, KT>
+        <<<grid, Shape::kThreads, Shape::kSmemBytes, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int QT, MuseKvStorage Storage, bool Direct>
+void launch_partial(const MuseAttnArgs& args, dim3 grid, cudaStream_t stream) {
+    if constexpr (Storage == MuseKvStorage::PagedInt4G32 && kMuseInt4CodeKernel<QT>) {
+        launch_int4_kernel<QT, Direct>(args, grid, stream);
+    } else {
+        launch_kernel<QT, Storage, Direct>(args, grid, stream);
+    }
+}
+
 template <int QT, MuseKvStorage Storage>
 void launch_storage(const MuseAttnArgs& args, const MuseAttentionPlan& plan, std::int32_t batch,
                     cudaStream_t stream) {
     const dim3 grid(plan.tiles, plan.nsplit, batch * 2);
     if (plan.nsplit == 1) {
-        launch_kernel<QT, Storage, true>(args, grid, stream);
+        launch_partial<QT, Storage, true>(args, grid, stream);
         return;
     }
-    launch_kernel<QT, Storage, false>(args, grid, stream);
+    launch_partial<QT, Storage, false>(args, grid, stream);
     muse_attention_reduce_kernel<QT><<<dim3(16 * QT, plan.tiles * 2, batch), 256, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }

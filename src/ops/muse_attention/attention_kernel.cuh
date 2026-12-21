@@ -205,6 +205,72 @@ __device__ __forceinline__ void muse_store_int4_regs(const MuseInt4Regs<Threads,
     }
 }
 
+// Finishes one CTA: normalizes, applies the sigmoid gate and writes BF16 (Direct), or writes the
+// (m, l, acc) partials of its rows for the reduce kernel.
+template <int QT, int MT, bool Direct>
+__device__ __forceinline__ void muse_attention_epilogue(const MuseAttnArgs& a, float (&acc)[MT][16][4],
+                                                        float (&m_run)[MT][2], float (&l_run)[MT][2],
+                                                        int b, int h, int tile, int split, int c0,
+                                                        int warp, int g, int tig) {
+    const int T = a.tokens;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float l = l_run[mt][half];
+            l += __shfl_xor_sync(0xffffffffu, l, 1);
+            l += __shfl_xor_sync(0xffffffffu, l, 2);
+            l_run[mt][half] = l;
+        }
+
+    if constexpr (Direct) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const int col = c0 + warp * MT + mt;
+            if (col >= T) continue;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int head  = h * 16 + g + 8 * half;
+                const float l   = l_run[mt][half];
+                const float inv = l > 0.0F ? 1.0F / l : 0.0F;
+                const std::int64_t base =
+                    ((static_cast<std::int64_t>(b) * T + col) * 32 + head) * 128;
+#pragma unroll
+                for (int nd = 0; nd < 16; ++nd) {
+                    const int d = nd * 8 + 2 * tig;
+                    const float2 gt = __bfloat1622float2(
+                        *reinterpret_cast<const __nv_bfloat162*>(a.gate + base + d));
+                    const float s0 = 1.0F / (1.0F + expf(-gt.x));
+                    const float s1 = 1.0F / (1.0F + expf(-gt.y));
+                    *reinterpret_cast<std::uint32_t*>(a.out + base + d) =
+                        pack_bf16(acc[mt][nd][half * 2] * inv * s0,
+                                  acc[mt][nd][half * 2 + 1] * inv * s1);
+                }
+            }
+        }
+    } else {
+        const int ntiles = gridDim.x;
+        constexpr int Rows = 16 * QT;
+        const std::int64_t part =
+            ((static_cast<std::int64_t>(b) * ntiles + tile) * 2 + h) * a.nsplit + split;
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int rl = (warp * MT + mt) * 16 + g + 8 * half;
+                if (tig == 0) {
+                    a.ws_m[part * Rows + rl] = m_run[mt][half];
+                    a.ws_l[part * Rows + rl] = l_run[mt][half];
+                }
+                float* dst = a.ws_acc + (part * Rows + rl) * 128;
+#pragma unroll
+                for (int nd = 0; nd < 16; ++nd)
+                    *reinterpret_cast<float2*>(dst + nd * 8 + 2 * tig) =
+                        make_float2(acc[mt][nd][half * 2], acc[mt][nd][half * 2 + 1]);
+            }
+    }
+}
+
 // grid: x = query-column tile, y = KV split, z = batch*2 + kv head.
 template <int QT, MuseKvStorage Storage, bool Direct>
 __launch_bounds__(MuseMmaShape<QT>::kThreads) __global__ void muse_attention_kernel(MuseAttnArgs a) {
@@ -449,62 +515,8 @@ __launch_bounds__(MuseMmaShape<QT>::kThreads) __global__ void muse_attention_ker
         }
     }
 
-    // ---- epilogue ----
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            float l = l_run[mt][half];
-            l += __shfl_xor_sync(0xffffffffu, l, 1);
-            l += __shfl_xor_sync(0xffffffffu, l, 2);
-            l_run[mt][half] = l;
-        }
-
-    if constexpr (Direct) {
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int col = c0 + warp * MT + mt;
-            if (col >= T) continue;
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int head  = h * 16 + g + 8 * half;
-                const float l   = l_run[mt][half];
-                const float inv = l > 0.0F ? 1.0F / l : 0.0F;
-                const std::int64_t base =
-                    ((static_cast<std::int64_t>(b) * T + col) * 32 + head) * 128;
-#pragma unroll
-                for (int nd = 0; nd < 16; ++nd) {
-                    const int d = nd * 8 + 2 * tig;
-                    const float2 gt = __bfloat1622float2(
-                        *reinterpret_cast<const __nv_bfloat162*>(a.gate + base + d));
-                    const float s0 = 1.0F / (1.0F + expf(-gt.x));
-                    const float s1 = 1.0F / (1.0F + expf(-gt.y));
-                    *reinterpret_cast<std::uint32_t*>(a.out + base + d) =
-                        pack_bf16(acc[mt][nd][half * 2] * inv * s0,
-                                  acc[mt][nd][half * 2 + 1] * inv * s1);
-                }
-            }
-        }
-    } else {
-        const int ntiles = gridDim.x;
-        const std::int64_t part =
-            ((static_cast<std::int64_t>(b) * ntiles + tile) * 2 + h) * a.nsplit + split;
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int rl = (warp * MT + mt) * 16 + g + 8 * half;
-                if (tig == 0) {
-                    a.ws_m[part * Rows + rl] = m_run[mt][half];
-                    a.ws_l[part * Rows + rl] = l_run[mt][half];
-                }
-                float* dst = a.ws_acc + (part * Rows + rl) * 128;
-#pragma unroll
-                for (int nd = 0; nd < 16; ++nd)
-                    *reinterpret_cast<float2*>(dst + nd * 8 + 2 * tig) =
-                        make_float2(acc[mt][nd][half * 2], acc[mt][nd][half * 2 + 1]);
-            }
-    }
+    muse_attention_epilogue<QT, MT, Direct>(a, acc, m_run, l_run, b, h, tile, split, c0, warp, g,
+                                            tig);
 }
 
 // Merges the split partials of one (tile, kv head, batch, row) and applies the sigmoid gate.
