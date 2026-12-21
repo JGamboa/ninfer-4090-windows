@@ -36,6 +36,9 @@ constexpr Fq4Route select_fq4_route(std::int32_t rows, std::int32_t tokens) {
     return Fq4Route::Prefill;
 }
 
+inline constexpr int kFq4MaxParts              = 4;
+inline constexpr std::int32_t kFq4SplitRowAlign = 128; // the largest register-route row tile
+
 struct Fq4GemmArgs {
     const std::uint8_t* codes;
     const std::uint32_t* scale_offset;
@@ -46,6 +49,12 @@ struct Fq4GemmArgs {
     std::int32_t n;
     std::int32_t k;
     std::int32_t tokens;
+    // Split output (register routes only): with parts > 1, rows [part_end[p-1], part_end[p]) go to
+    // part_out[p-1] as a dense [T][rows] matrix for p = 1..parts-1 (the last part ends at n) and
+    // rows [0, part_end[0]) go to `out`. Every boundary is a multiple of kFq4SplitRowAlign.
+    std::int32_t parts;
+    std::int32_t part_end[kFq4MaxParts - 1];
+    void* part_out[kFq4MaxParts - 1];
 };
 
 void launch_fq4_gemm(Fq4Route route, const Fq4GemmArgs& args, cudaStream_t stream);

@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -169,6 +170,27 @@ void silu_mul_quantize_activation_int8(const Tensor& gate, const Tensor& up,
  * BF16 `[N,T]`, 16-byte aligned, not overlapping inputs. Every positive `T` is supported.
  */
 void linear_fq4(const Int8Activation& act, const Fq4Weight& w, Tensor& out, cudaStream_t stream);
+
+inline constexpr int kLinearFq4MaxParts              = 4;
+inline constexpr std::int32_t kLinearFq4PartRowAlign = 128;
+
+/**
+ * Op: linear_fq4() of one weight whose output rows are delivered as consecutive row ranges.
+ *
+ * Math: with `B_0 = 0`, `B_{p+1} = B_p + N_p` and `N_p = outs[p]->ne[0]`,
+ *   `outs[p][n,t] = linear_fq4(act, w)[B_p + n, t]`; the linear_fq4() contract and private
+ *   arithmetic apply unchanged to every row.
+ *
+ * Domain: `act` and `w` as for linear_fq4(); 1 to kLinearFq4MaxParts outputs, each contiguous
+ *   16-byte-aligned BF16 `[N_p,T]` with `N_p` a positive multiple of kLinearFq4PartRowAlign,
+ *   `sum_p N_p == w.n`, overlapping neither each other nor the inputs. Every positive `T` is
+ *   supported. No workspace.
+ *
+ * The weight stream of the whole parent is read by one launch (one launch per range on the
+ * shared-memory prefill route).
+ */
+void linear_fq4_split(const Int8Activation& act, const Fq4Weight& w,
+                      std::span<Tensor* const> outs, cudaStream_t stream);
 
 /**
  * Caller-owned transient capacity for linear_fq4(x, ...) for every `T` in `[1, max_tokens]`.

@@ -271,11 +271,10 @@ qualified without a Program or artifact. Per layer (`muse_layer`), hidden state 
 
 1. `n = rmsnorm(x, input_norm, eps = 1e-5, unit_offset)`; one `quantize_activation_int8(n)` shared
    by the four projections.
-2. `q, k, v, gate = linear_fq4(act, W)` into four separate contiguous buffers. They are separate
-   because `muse_qk_prepare`/`muse_attention` need contiguous `[128, heads, T, B]` operands; a
-   fused QKVG weight would need a de-interleaving copy. This is the only place that decides it
-   (`MuseLayerWeights`): switching to a fused weight means changing `muse_layer` and the binder,
-   nothing else.
+2. `q, k, v, gate = linear_fq4_split(act, qkvg)`: one GEMM over the attention parent (rows `[q; k;
+   v; gate]`) that delivers each row range into its own contiguous `[128, heads, T, B]` buffer,
+   which is what `muse_qk_prepare`/`muse_attention` consume (no de-interleaving copy). The four
+   unfused weights are also accepted. `MuseLayerWeights` is the only place that decides it.
 3. `muse_qk_prepare` (weightless QK norm, q * 3.87, RoPE on sliding layers only, cache write), then
    `muse_attention` (window 2048 / global, gate fused in the epilogue).
 4. `y = linear_fq4(attention_out, o)`, `rmsnorm(y, post_attention_norm, eps = 1e-8, unit_offset)`,
@@ -312,8 +311,8 @@ Muse runs inside the shared Qwen3.5 Program (`TextContext`); there is no separat
   (use `text/final_hidden`), `text/final_norm` and per layer the four norms, q/k/v/gate (use
   `mixer_input`), o (use `attention/gated_output`), mlp gate/up (use `ffn_input`) and down (use
   `mlp/product`), every projection as `FQ4_G256_FP16` (exact format). `Parameters` fills
-  `TextParameters::muse_layers` (`MuseLayerWeights`); the fused `gate_up` weight is prepared when
-  the gate and up rows are adjacent in one parent object, otherwise the unfused pair runs.
+  `TextParameters::muse_layers` (`MuseLayerWeights`); the fused `gate_up` and `qkvg` weights are prepared
+  when their rows are adjacent in one parent object, otherwise the unfused weights run.
 - Planning (`planning/startup.cpp`): the Muse workspace is the embedding gather matrix, the
   layer scratch (`muse_text_workspace_bytes`: max of the sliding and global layer need at the
   chunk width and the envelope's `max_visible_keys`) and the final hidden plus the head scratch.
@@ -392,8 +391,9 @@ MiB, workspace 236 MiB).
 
 The B=1 decode ceiling from weight bytes (13.4 GiB at 1008 GB/s) is about 63-75 tok/s; the
 measured 52.3 tok/s is 83 % of the 63 tok/s figure. Prefill is bound by the INT8 fq4 GEMMs.
-Remaining decode headroom (not done): fused QKVG weight along N, norm + INT8-quantize fusion,
-PDL between the small kernels of a layer.
+With the elementwise fusions and the fused q/k/v/gate projection the same run decodes at 59.8
+tok/s. A kernel trace of a decode round shows no idle time between the kernels of a layer, so
+PDL has nothing to recover.
 
 ### Not verified (program)
 

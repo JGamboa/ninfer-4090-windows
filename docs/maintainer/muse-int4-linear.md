@@ -25,8 +25,11 @@ conversion: for every `(n,g)` pack `weight_scale[n,g]` and `weight_offset[n,g]` 
 `uint32(scale_bits) | uint32(offset_bits) << 16`. Both planes are dense, unpadded and must be
 16-byte aligned; no runtime repacking happens. Row order is whatever the model chooses (the
 checkpoint's half-split q/k row order is a model concern). Concatenating several projections along
-`N` (for example gate and up, or q/k/v/gate) is allowed and amortizes launch and ramp overhead;
-the Op only sees `N`.
+`N` (for example gate and up, or q/k/v/gate) is allowed: the Op only sees `N`, and one launch
+keeps every SM on the weight stream where a 256-row projection alone occupies 16 of them.
+`linear_fq4_split` runs such a parent as one GEMM and writes consecutive row ranges (multiples of
+128 rows, at most four) into separate dense `[N_p,T]` outputs; a CTA's row tile never straddles a
+range, so the kernel only selects the output base per 16-row tile.
 
 ### INT8 activation (`ops::Int8Activation`)
 
@@ -98,6 +101,10 @@ offsets, scale at the FP16 floor 2^-24), decode them independently into FP64, an
   (token mixes include outlier channels, an all-zero token and a one-hot token), worst pointwise
   0.86 of the cap. The two-step and convenience routes agree bit for bit.
 * the whole output is checked for unwritten (NaN-prefilled) elements and for writes past the end.
+* `linear_fq4_split` against the same FP64 dot, part by part (rows on both sides of every part
+  boundary are always compared; each part buffer has its own guard): the attention parent
+  8704x6656 as `[4096, 256, 256, 4096]` for `T` in {1,5,9,17,33,64,65,200,300} (every register
+  route and the per-range prefill launches), 512x512 as `[128, 384]` and a single part.
 
 Shapes (N x K): 4096x6656 (q_proj / attention gate), 256x6656 (k_proj / v_proj), 6656x4096
 (o_proj), 19968x6656 (mlp gate / up), 6656x19968 (mlp down), 202048x6656 (lm_head, partial last
@@ -172,6 +179,7 @@ Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N] [
   `fq4_g256_fp16` / `fq4_row_k256_v1`; [Muse Glimmer model](muse-glimmer-model.md)): `ops::fq4_weight`
   adapts a bound `Weight` to `Fq4Weight`, `ops::linear()` dispatches the qtype (A8 policies only) and
   `ops::embedding()` gathers fq4 rows. The Op itself still takes `Fq4Weight` planes directly.
-* No fused SwiGLU-input variant, no fused norm + quantize, no concatenated-N API.
+* The shared-memory prefill route has one output matrix; `linear_fq4_split` launches it once per
+  row range.
 * `T`-adaptive row-tile for small `N` at large `T` (k_proj/v_proj prefill at 40-55 us).
 * Only sm_89 was built or run; the kernel uses plain `mma.sync` and is valid on sm_80+.

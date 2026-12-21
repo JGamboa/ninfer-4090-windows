@@ -612,6 +612,104 @@ int run_gemm_case(const Case& c, const std::vector<std::int32_t>& token_list) {
     return failures;
 }
 
+// linear_fq4_split: every part against the FP64 dot of the independently decoded parent rows with
+// the dequantized activation (the linear_fq4(Int8Activation) criterion), plus exact part extents.
+int run_split_case(std::int32_t k, const std::vector<std::int32_t>& part_rows,
+                   const std::vector<std::int32_t>& token_list, std::uint32_t seed) {
+    int failures = 0;
+    std::int32_t n = 0;
+    for (const std::int32_t r : part_rows) n += r;
+    const HostWeight hw   = make_weight(n, k, seed);
+    const DeviceWeight dw = upload(hw);
+    auto rows             = select_rows(n, seed + 1);
+    for (std::int32_t p = 0, begin = 0; p < static_cast<std::int32_t>(part_rows.size()); ++p) {
+        // both sides of every part boundary
+        for (const std::int32_t r : {begin, begin + 1, begin + part_rows[p] - 2, begin + part_rows[p] - 1}) {
+            rows.push_back(r);
+        }
+        begin += part_rows[p];
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    std::vector<double> wdec(rows.size() * static_cast<std::size_t>(k));
+    for (std::size_t r = 0; r < rows.size(); ++r) { decode_row(hw, rows[r], &wdec[r * k]); }
+
+    for (const std::int32_t t : token_list) {
+        const auto x = make_activation(k, t, seed * 7u + static_cast<std::uint32_t>(t));
+        DeviceBuffer dx = to_device_bf16(x);
+        Tensor xt(dx.p, DType::BF16, {k, t});
+        DeviceBuffer act_buf(ops::int8_activation_bytes(k, t));
+        DeviceArena act_arena(DeviceSpan{act_buf.p, act_buf.bytes});
+        const auto act = ops::int8_activation_alloc(act_arena, k, t);
+        ops::quantize_activation_int8(xt, act, nullptr);
+
+        constexpr std::size_t kGuard = 256;
+        std::vector<DeviceBuffer> buffers;
+        std::vector<Tensor> outs;
+        std::vector<Tensor*> out_ptrs;
+        buffers.reserve(part_rows.size());
+        outs.reserve(part_rows.size());
+        for (const std::int32_t r : part_rows) {
+            std::vector<std::uint16_t> sentinel(static_cast<std::size_t>(r) * t + kGuard, 0xffffu);
+            buffers.push_back(to_device(sentinel));
+            outs.emplace_back(buffers.back().p, DType::BF16, std::initializer_list<std::int32_t>{r, t});
+        }
+        for (Tensor& out : outs) out_ptrs.push_back(&out);
+        ops::linear_fq4_split(act, dw.view, out_ptrs, nullptr);
+        cuda_synchronize();
+
+        const auto qs = from_device<std::int8_t>(act.q.data, static_cast<std::size_t>(k) * t);
+        const auto sc = from_device<std::uint16_t>(act.scale.data, t);
+        std::vector<std::vector<std::uint16_t>> got;
+        std::vector<std::int32_t> part_begin;
+        std::int64_t unwritten = 0, guard_bad = 0;
+        std::int32_t begin = 0;
+        for (std::size_t p = 0; p < part_rows.size(); ++p) {
+            const std::size_t count = static_cast<std::size_t>(part_rows[p]) * t;
+            got.push_back(from_device<std::uint16_t>(buffers[p], count + kGuard));
+            for (std::size_t i = 0; i < count; ++i) {
+                if (!is_finite_bf16(got[p][i])) ++unwritten;
+            }
+            for (std::size_t i = count; i < count + kGuard; ++i) {
+                if (got[p][i] != 0xffffu) ++guard_bad;
+            }
+            part_begin.push_back(begin);
+            begin += part_rows[p];
+        }
+
+        std::vector<double> ref(rows.size() * t), actual(rows.size() * t);
+        std::vector<double> xdq(static_cast<std::size_t>(k));
+        for (std::int32_t tok = 0; tok < t; ++tok) {
+            const double sa = f16_bits_to_double(sc[tok]);
+            for (std::int32_t i = 0; i < k; ++i) {
+                xdq[i] = sa * qs[static_cast<std::size_t>(tok) * k + (i & ~7) + stored_position(i & 7)];
+            }
+            for (std::size_t r = 0; r < rows.size(); ++r) {
+                double dot = 0.0;
+                for (std::int32_t i = 0; i < k; ++i) dot += wdec[r * k + i] * xdq[i];
+                std::size_t p = part_rows.size() - 1;
+                while (rows[r] < part_begin[p]) --p;
+                ref[r * t + tok]    = dot;
+                actual[r * t + tok] = bf16_to_f32(
+                    got[p][static_cast<std::size_t>(tok) * part_rows[p] + (rows[r] - part_begin[p])]);
+            }
+        }
+        const auto stats = compute_reduction_stats(actual.data(), ref.data(), ref.size());
+        const auto pw    = compute_pointwise_stats(
+            actual.data(), ref.data(), static_cast<std::int64_t>(ref.size()),
+            PointwiseCriterion{kGemmAbsFractionOfMaxRef * stats.maximum_absolute_reference,
+                               kGemmRelativeBf16});
+        const bool ok = pointwise_passes(pw, static_cast<std::int64_t>(ref.size())) &&
+                        stats.relative_l2 <= kGemmRelativeL2 && unwritten == 0 && guard_bad == 0;
+        failures += ok ? 0 : 1;
+        std::cout << (ok ? "ok  " : "FAIL") << " fq4 split N=" << n << " parts=" << part_rows.size()
+                  << " K=" << k << " T=" << t << " gemm_l2=" << stats.relative_l2
+                  << " gemm_ratio=" << pw.maximum_criterion_ratio << " unwritten=" << unwritten
+                  << " guard=" << guard_bad << "\n";
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -661,6 +759,10 @@ int main() {
     failures += run_gemm_case({19968, 6656, 109u}, with_boundaries); // mlp gate / up
     failures += run_gemm_case({6656, 19968, 113u}, core);           // mlp down
     failures += run_gemm_case({202048, 6656, 127u}, core);          // lm_head
+    // attention parent: q, k, v, gate (every register route, and the per-range prefill launches)
+    failures += run_split_case(6656, {4096, 256, 256, 4096}, {1, 5, 9, 17, 33, 64, 65, 200, 300}, 131u);
+    failures += run_split_case(512, {128, 384}, {3, 40, 70}, 137u); // few rows: narrow tiles
+    failures += run_split_case(256, {2048}, {2}, 139u);            // one part
     std::cout << (failures ? "FAIL" : "OK") << " linear_fq4\n";
     return failures ? 1 : 0;
 }

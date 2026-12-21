@@ -25,6 +25,10 @@ void require_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::i
         throw std::invalid_argument("muse_layer: invalid geometry");
     }
     const bool fused = w.gate_up.codes != nullptr;
+    if (w.qkvg.codes != nullptr && (w.qkvg.n != 2 * (kQWidth + kKvWidth) ||
+                                    w.qkvg.k != g.hidden)) {
+        throw std::invalid_argument("muse_layer: fused q/k/v/gate shape differs from the geometry");
+    }
     if (w.q.n != kQWidth || w.k.n != kKvWidth || w.v.n != kKvWidth || w.gate.n != kQWidth ||
         w.o.n != g.hidden || w.o.k != kQWidth || w.q.k != g.hidden || w.k.k != g.hidden ||
         w.v.k != g.hidden || w.gate.k != g.hidden || w.down.n != g.hidden ||
@@ -89,10 +93,15 @@ void muse_layer(const MuseLayerGeometry& g, const MuseLayerWeights& w, std::int3
     Tensor k2   = k.view({kKvWidth, columns});
     Tensor v2   = v.view({kKvWidth, columns});
     Tensor g2   = gate.view({kQWidth, columns});
-    ops::linear_fq4(act, w.q, q2, stream);
-    ops::linear_fq4(act, w.k, k2, stream);
-    ops::linear_fq4(act, w.v, v2, stream);
-    ops::linear_fq4(act, w.gate, g2, stream);
+    if (w.qkvg.codes != nullptr) {
+        Tensor* const parts[] = {&q2, &k2, &v2, &g2};
+        ops::linear_fq4_split(act, w.qkvg, parts, stream);
+    } else {
+        ops::linear_fq4(act, w.q, q2, stream);
+        ops::linear_fq4(act, w.k, k2, stream);
+        ops::linear_fq4(act, w.v, v2, stream);
+        ops::linear_fq4(act, w.gate, g2, stream);
+    }
 
     const ops::MuseQkPrepareParams prepare{.q_scale    = g.q_scale,
                                            .eps        = g.eps,

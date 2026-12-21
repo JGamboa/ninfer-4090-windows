@@ -238,6 +238,14 @@ public:
         } catch (const std::invalid_argument&) {
             out.gate_up = {};
         }
+        // Likewise q, k, v and the attention gate: one GEMM over the parent, split by row range.
+        const std::array attention{model_.input(w.query), model_.input(w.key),
+                                   model_.input(w.value), model_.input(w.gate)};
+        try {
+            out.qkvg = ops::fq4_weight(ops::prepare_linear_weight(attention).weight);
+        } catch (const std::invalid_argument&) {
+            out.qkvg = {};
+        }
         return out;
     }
 
