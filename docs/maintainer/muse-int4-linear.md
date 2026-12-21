@@ -52,6 +52,18 @@ to `sum_k W[n,k] x[k,t]`.
 
 * `fq4_quantize.cu`: one CTA per token; one warp owns one 256-group (lane = 8-element unit), so the
   group sum is one warp reduction. Bit exact with the contract formula (IEEE `x/scale`, `rintf`).
+  The fused producers in the same file write the same `Int8Activation` without materializing the
+  BF16 intermediate: `rmsnorm_quantize_activation_int8` (pre-norm -> q/k/v/gate input),
+  `silu_mul_quantize_activation_int8` (SwiGLU of the gate/up rows -> down input),
+  `rmsnorm_residual_add` (`x += bf16(norm(y))`) and
+  `rmsnorm_residual_add_quantize_activation_int8` (the residual update chained into the next
+  pre-norm and its quantization). One CTA per token; warp `w` owns groups `w, w+W, ...` and keeps
+  its units in registers between the reduction pass (sum of squares / amax) and the store pass
+  (8 warps x 4 groups up to K=8192, 32 warps x 3 groups up to `kFusedQuantizeMaxK` = 24576). The
+  BF16 intermediate is rounded in registers exactly where the unfused Ops store it, and the
+  quantization tail is the shared exact routine, so the INT8 result is the contract formula applied
+  to that BF16 value. They serve every `T` (decode included); all are memory bound at prefill
+  (about 1 TB/s of operand traffic).
 * `fq4_gemm.cu`: one templated kernel on `mma.sync.m16n8k32.s8` (sm_89). Weight rows are the MMA M
   axis, tokens the N axis, K order is permuted identically in A and B (dot products are order
   independent). Thread `(g,t)` of a quad loads one 16-byte vector (32 weights) of rows `g` and
@@ -76,7 +88,11 @@ to `sum_k W[n,k] x[k,t]`.
   before: one FADD removes the constant, then `f += scale * (acc + offset * group_sum)`).
   255 registers, 99 KB shared memory, one CTA per SM. Token tiles of one row tile are adjacent in
   the grid so each weight tile is read from DRAM once and re-read from L2 by the other token
-  tiles.
+  tiles. When that grid would cover at most half of the SMs (`2 * ceil(N/128) * ceil(T/128) <=
+  SM count`: the 256-row k/v projections at any `T`, 4096 rows at `T=256`) the same kernel
+  runs as a 64 x 64 tile (8 warps of 32 x 16, 49 KB, two CTAs per SM): four times the CTAs at
+  twice the operand bytes per MAC. Measured crossover: the small tile wins at 64 large-tile CTAs
+  (+40..48%) and loses at 104 (-8%).
 
 ## Qualification (`tests/ops/test_linear_fq4.cpp`, ctest `ninfer_linear_fq4_test`)
 
@@ -98,9 +114,20 @@ offsets, scale at the FP16 floor 2^-24), decode them independently into FP64, an
 Shapes (N x K): 4096x6656 (q_proj / attention gate), 256x6656 (k_proj / v_proj), 6656x4096
 (o_proj), 19968x6656 (mlp gate / up), 6656x19968 (mlp down), 202048x6656 (lm_head, partial last
 row tile). `T` in {1,2,3,4,8,17,64,200}, plus 9, 16, 32, 33, 65 (route boundaries) on the q, k/v and
-gate/up shapes. Rows compared: all rows for N=256, otherwise 16 first, 16 last and 64 random
-(sampled, with the full output checked for finiteness). 68 cases, all pass. Not covered: CUDA
-graph capture of the public entries (the benchmark replays them as graphs), `T` > 200 in the test.
+gate/up shapes, and `T` in {256, 300} on the five layer shapes (tiled prefill route, both tile
+sizes, partial token tiles). Rows compared: all rows for N=256, otherwise 16 first, 16 last and 64 random
+(sampled, with the full output checked for finiteness). Not covered: CUDA graph capture of the
+public entries (the benchmark replays them as graphs), `T` > 300 in the test.
+
+Fused producers: an independent FP64 oracle evaluates the unfused chain (RMSNorm with the
+unit-offset weight, SwiGLU, residual add) per token. The BF16 intermediate is only known up to its
+rounding, so the check is interval based: the stored FP16 scale must lie in the range implied by
+`amax * (1 +- 2^-8 * 1.01)`, every code must lie in the range the interval allows for
+`rtne(v/scale)`, the peak element must be +-127, every group sum must equal the exact integer sum
+of the stored codes, and the aggregate dequantization rms must stay within 1.2x of the expected
+quantization noise. `rmsnorm_residual_add` is checked pointwise against the FP64 result within
+the BF16 rounding bound. K in {256, 6656, 8192, 19968, 24576}, `T` from 1 to 200, strided
+gate/up row ranges included.
 
 ## Performance (RTX 4090, CUDA 13.4, cold L2 (256 MB flush), CUDA Graph replay, median of 40)
 
@@ -139,7 +166,19 @@ development; the table is from an idle-GPU run (8% utilization at start).
   `T=1024` (416 CTAs on 128 SMs); `--prefill-chunk 2048` removes most of it. For `65<=T<256` the
   register-only 128x64 tile is faster than the 128-token tile (measured crossover about 200), so
   the shared-memory route starts at `T=256`.
-* Quantization kernel: BF16 `[K,T]` -> INT8 costs about 3..7 us per call at decode and about 12 us at T=512
+* Prefill at `T=2048` (current kernel, op bench): q_proj 452, o_proj 405, gate/up 476-490,
+  down 425-441 TOPS; k_proj/v_proj 275 TOPS (24 us) with the 64 x 64 tile against 112 TOPS (59 us)
+  with the 128 x 128 one. ncu on gate/up: tensor pipe 67% busy, no register spills. On this card
+  warps `w` and `w+4` of a CTA share one tensor pipe (four per SM): four warps already reach the
+  roof, so the 8-warp tile is not short of MMA issue capacity. Scheduling variants that did not
+  help (measured, not kept): folding half of the warps one group late (anti-phase, both by upper
+  half and by parity; +0..1%), issuing the cp.async copies from half of the threads (-18%), issuing
+  them between the two 128-weight chunks (-17%), spreading them among the MMA steps (-5..-10%).
+  The 6656-row shapes still pay half an idle wave at `T=2048` (832 CTAs = 6.5 waves).
+* Fused producers at `T=2048`, K=6656 (nsys, inside a prefill): norm + quantize 24 us, residual +
+  norm 59 us, residual + norm + next norm + quantize 54 us, SwiGLU + quantize of the 19968 hidden
+  rows 203 us (reads 164 MB, writes 41 MB). End to end the three fusions took the 15.6K-token
+  prefill from 2538 to 2409 ms of kernel time.* Quantization kernel: BF16 `[K,T]` -> INT8 costs about 3..7 us per call at decode and about 12 us at T=512
   (the `e2e_us` column of the benchmark minus the GEMM time).
 
 Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N]`.
@@ -150,6 +189,10 @@ Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N]`.
   `fq4_g256_fp16` / `fq4_row_k256_v1`; [Muse Glimmer model](muse-glimmer-model.md)): `ops::fq4_weight`
   adapts a bound `Weight` to `Fq4Weight`, `ops::linear()` dispatches the qtype (A8 policies only) and
   `ops::embedding()` gathers fq4 rows. The Op itself still takes `Fq4Weight` planes directly.
-* No fused SwiGLU-input variant, no fused norm + quantize, no concatenated-N API.
-* `T`-adaptive row-tile for small `N` at large `T` (k_proj/v_proj prefill at 40-55 us).
-* Only sm_89 was built or run; the kernel uses plain `mma.sync` and is valid on sm_80+.
+* No concatenated-N API. Interleaving the gate and up rows in the converter would let the GEMM
+  epilogue apply SwiGLU and skip the 2N-row BF16 intermediate (about 2% of a prefill); it needs a
+  re-conversion.
+* The post-MLP residual + norm is not chained into the next layer's norm + quantize (crosses the
+  layer boundary; about 0.5%).
+* A split launch for the half wave of the 6656-row shapes at `T=2048` (needs a row offset in the
+  kernel arguments; at most 7% of o_proj/down).* Only sm_89 was built or run; the kernel uses plain `mma.sync` and is valid on sm_80+.
