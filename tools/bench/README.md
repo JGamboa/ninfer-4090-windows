@@ -160,6 +160,35 @@ worker aggregation uses the serving `throughput.host_work` interval deltas. The 
 temperature/top-p/top-k/min-p/presence/frequency profile explicitly, so model-default changes do
 not alter the measurement method.
 
+## Multi-agent shared-prefix benchmark
+
+`run_serve_multi_agent.py` measures what several agents on one long shared prefix cost: it sends
+OpenAI chat requests whose system message is one long document built from this repository's own
+documentation and whose user message differs per agent, and joins the client view (TTFT, total,
+tokens per second) with the server's request log (prefill tokens computed against reused, reuse
+path, queue wait, planner fallbacks, in-flight prefix waits, slot occupancy) and the sampled GPU
+memory peak. It starts the server itself, or attaches to a running one with `--url` and
+`--request-log`.
+
+```bash
+# four agents on a ~214K-token prefix, two rounds, no cache marker in the requests
+python3 tools/bench/run_serve_multi_agent.py --scenario shared --agents 4 --rounds 2 \
+  --prefix-chars 620000 --max-tokens 300 \
+  --serve-exe build/apps/ninfer-serve --weights out/model.ninfer \
+  --request-log profiles/bench/multi-agent/shared.jsonl --json-out profiles/bench/multi-agent/shared.json \
+  -- --max-context 262144 --max-concurrency 4 --kv-dtype int4 --spec dflash2 --draft-tokens 7
+
+# a cold prompt of another document arrives while two agents decode
+python3 tools/bench/run_serve_multi_agent.py --scenario mixed --prefix-chars 620000 --cold-chars 120000 ...
+
+# one agent: cold cost of the prefix against the warm second question
+python3 tools/bench/run_serve_multi_agent.py --scenario single --prefix-chars 2900000 ...
+```
+
+`--mark` puts an explicit `prompt_cache_breakpoint` on the system message, which is the reference
+for what the automatic structural prefix should reach without it. About 2.9 characters of this
+corpus are one Muse Glimmer token.
+
 ## Concurrent serving benchmark
 
 `run_serve_concurrency.py` selects `--suite decode-saturation` or `--suite corpus-makespan`.
