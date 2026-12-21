@@ -24,8 +24,8 @@ Generation purpose 的 NInfer Engine 固定运行：
 - 一张 GPU；
 - 一个常驻模型实例；
 - 启动时确定的 `max_concurrency=1..8`；
-- 一个有界 FIFO 等待队列；
-- 不抢占已经激活的请求；
+- 一个有界 FIFO 等待队列；hot 请求可以在有界次数内越过 cold 队首（5.2）；
+- 不抢占已经激活的请求；多个 staged prefill 之间只在 step 边界轮转（5.3）；
 - 每个 decode round 将全部 decode-ready 请求组成一个紧凑批次。
 
 Text、Vision、prefix reuse、MTP、DFlash/DFlash2、CLI 和 HTTP serving 都通过公共 `ninfer::Engine` 路径。
@@ -42,8 +42,8 @@ checkpoint 或 cache replica，也不进入 Scheduler/ResourceManager。Generati
 证明其完整执行资源已经得到保障后才会进入 Active；进入 Active 后，它不会因为另一个请求或
 inactive cache 的保留而丢失完成能力。
 
-本文不覆盖多 GPU placement、active request preemption、priority/QoS、跨 Engine context store
-或大规模 continuous batching。这些工作负载需要重新定义 admission 与公平性合同，不能直接从当前
+本文不覆盖多 GPU placement、active request preemption、通用 priority/QoS（5.2 的 hot bypass 是唯一
+的顺序例外，不带用户可配置的优先级）、跨 Engine context store 或大规模 continuous batching。这些工作负载需要重新定义 admission 与公平性合同，不能直接从当前
 小并发模型外推。
 
 ### 1.1 架构与权重实例
@@ -174,9 +174,9 @@ Program 不维护 FIFO、SessionIndex、cache retention 价值或用户可见输
 
 Scheduler 维护：
 
-- 当前 FIFO head；
-- staged-prefill owner；
-- admission、prefill 与 decode 的公平门；
+- 当前 FIFO head 及其 bypass 计数；
+- staged-prefill owner 集合（每个 owner 的进入顺序、剩余 prompt suffix 和最近一次 step 的耗时）；
+- admission、prefill 与 decode 的公平门，包括 prefill gate、decode 时间份额和 prefill step 大小；
 - 每轮紧凑执行成员；
 - blocked head 的 backfill protection。
 
@@ -357,14 +357,44 @@ FIFO head 暂时受 active incumbents 阻塞时，Scheduler 记录 protected hea
 这个证明不使用“borrower 预计先完成”的时间假设。改变全局资源拓扑的 transition 会推进
 `resource_revision`，之后的 backfill 必须重新证明。
 
+请求按 admission plan 的 prompt suffix（`prompt_tokens - reusable_prompt_tokens`）分为两类：suffix
+不超过 `kHotPrefillTokens`（4096）的是 **hot**（fork、restore、短续写），其余是 **cold**。分类只读取
+已 seal 的 plan summary，不读取 session 或用户身份。在此之上有两条顺序规则：
+
+- **Prefill gate。** staged prefill 不再关闭 admission。hot 请求总能在其他 prefill 旁边进入；cold
+  请求只有在没有 cold prefill，或者它的 suffix 不超过每个已 staged cold prefill 剩余 suffix 的
+  `1/kColdPrefillAdmissionRatio`（1/4）且 cold prefill 少于 `kMaximumColdPrefills`（2）时才能进入。
+  被 gate 挡住的请求留在队列中原位置。
+- **Head bypass。** 队首是 cold 且自身可以进入（或只被 prefill gate 挡住）时，Scheduler 按 FIFO 顺序
+  选择其后第一个资源就绪的 hot 请求先进入；队首被 gate 挡住时，gate 放行的 cold 请求同样可以先
+  进入。每个队首最多被越过 `kMaximumHeadBypasses`（8）次，之后恢复严格 FIFO；队列有界，所以任何
+  等待请求被越过的次数都有上界。被资源挡住的队首只能通过上面的 backfill 证明被越过。Bypass
+  提交时丢弃为该队首打开的 donor epoch，下一次 blocked inspection 重新建立。
+
+两条规则都不抢占 Active 请求，也不改变资源证明。因为 admission 现在可以落在其他 lane 的 prefill
+中间，Engine 在 Program 报告 `has_unsettled_state_fork()`（某个 Active lane 仍在读取它 fork 出来的
+不可变 source；该 lane 的下一个 prefill step 或 decode commit 会结束这个窗口）时不做 admission
+inspection，与 context transaction 打开时相同：这时 seal 不出资源计划。
+
 ### 5.3 Prefill 与 decode
 
 Scheduler 保证：
 
-- 同时最多一个 staged-prefill request；
-- 已有 decode work 不会被连续 prefill 饿死；一个 prefill step 之后，decode-ready requests 先运行
-  `decode_rounds_per_prefill`（默认 1）个 decode round，该值按完整 `prefill_chunk` 计，较短的 step
-  按比例减少且不少于一个；没有 prefill owner 或没有 decode-ready request 时不欠 round；
+- 可以同时有多个 staged-prefill request（由 5.2 的 prefill gate 限制）；每个 execution unit 仍然只
+  运行其中一个的一个 step。step 在“最早进入的 prefill”和“剩余 suffix 最短的 prefill”之间交替：
+  短 suffix 立即运行，最早的 prefill 至少获得每两个 step 中的一个，不会被后来的 hot 请求饿死；
+- 已有 decode work 不会被连续 prefill 饿死，份额按时间计算：一个耗时 `t` 的 prefill step 之后，
+  decode-ready requests 先运行 `t * share / (100 - share)` 的 decode（`decode_share_percent`，默认
+  33，即 decode 获得约三分之一的 GPU 时间，prefill 墙钟约为独占时的 1.5 倍），并且不少于
+  `decode_rounds_per_prefill`（默认 1，按完整 `prefill_chunk` 计，较短的 step 按比例减少且不少于
+  一个）个 round；没有可运行的 prefill 或没有 decode-ready request 时不欠时间也不欠 round；
+- 有 decode-ready request 时，prefill step 按该 lane 上一次 step 的实测速度缩短到约
+  `prefill_step_target_ms`（默认 200 ms；128 的倍数，不低于 256，不超过 `prefill_chunk`），以限制
+  它在其他 lane 输出流中造成的停顿；没有 decode-ready request 时运行完整 chunk。缩短的 step 只是
+  把一个名义 prefill unit 分成几次执行：unit 边界、capture frontier 和 service-work 记账（每个
+  unit 一个 quantum）不变；
+- `prefill_chunk` 为 0 时取模型的 scheduling profile（目前所有模型都是 1024；Muse Glimmer 上 2048 只快约 4%，却占用 4 lanes 时约 142K token 的 KV 容量；
+  `program/planning/scheduling_profile.h`），workspace 按解析后的值规划；
 - decode round 包含所有且仅包含当前 decode-ready requests；
 - batch 使用精确 `B`，不以 inactive lane padding 到 `max_concurrency`。
 
@@ -377,7 +407,7 @@ prefill，不创建另一条调度路径。
 
 - waiting queue 或 FIFO head 变化；
 - lane 释放；
-- staged-prefill gate 变化；
+- staged-prefill owner 集合变化（prefill 完成或取消）；
 - resource transition 到达终态；
 - Program 的全局资源 revision 变化。
 

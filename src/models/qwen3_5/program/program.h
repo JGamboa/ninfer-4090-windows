@@ -735,6 +735,7 @@ struct PrefillProgress {
     runtime::BeginSummary summary;
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
+    bool unit_complete                    = true; // see runtime::PrefillStepResult
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<CaptureOffer> capture;
@@ -907,8 +908,15 @@ public:
     progress_context_transaction(runtime::CancellationFlagView cancellation);
     void finalize_context_transaction() noexcept;
     [[nodiscard]] bool has_context_transaction() const noexcept;
+    // True while an active lane still reads the immutable source it was forked from. Resource
+    // planning cannot seal a plan in that window; the lane's next prefill step or decode commit
+    // closes it.
+    [[nodiscard]] bool has_unsettled_state_fork() const noexcept;
+    // `step_limit` bounds the prompt tokens this step computes: 0 runs a full prefill unit, a
+    // nonzero multiple of 128 runs at most that many tokens of the current unit.
     [[nodiscard]] PrefillProgress
-    advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr);
+    advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
+                    std::uint32_t step_limit = 0);
     [[nodiscard]] CaptureAssessment
     inspect_capture(const CaptureOffer& offer, const SharedPrefixHandle* exact_shared,
                     const SharedPrefixHandle* replacement,

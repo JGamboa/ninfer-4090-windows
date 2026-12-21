@@ -20,6 +20,8 @@ struct ModelInstance {
     models::qwen3_5::Frontend frontend;
     KvCapacityResolution kv_capacity_resolution;
     const std::uint32_t capacity;
+    // Resolved full prefill unit: the option, or the model's default when the option is 0.
+    std::uint32_t prefill_chunk = 0;
     std::unique_ptr<models::qwen3_5::Program> program;
 
     ModelInstance(std::unique_ptr<models::qwen3_5::Model> model, const EngineOptions& options);

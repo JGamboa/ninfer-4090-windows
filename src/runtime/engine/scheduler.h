@@ -4,10 +4,12 @@
 #include "runtime/contract/execution.h"
 #include "runtime/engine/admission_policy.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -16,6 +18,22 @@
 #include <vector>
 
 namespace ninfer::runtime {
+
+// A request whose planned prompt suffix (prompt tokens minus the reused prefix) is at most this
+// many tokens is hot: a fork, a restore or a short continuation. A hot request is admitted beside
+// any running prefill and may pass a cold FIFO head.
+inline constexpr std::uint32_t kHotPrefillTokens = 4096;
+// Admissions that may pass one FIFO head before strict FIFO order resumes for it.
+inline constexpr std::uint32_t kMaximumHeadBypasses = 8;
+// Cold prefills that may be staged at once, and how much shorter than the running cold prefill's
+// remaining suffix a second one must be to start beside it.
+inline constexpr std::uint32_t kMaximumColdPrefills       = 2;
+inline constexpr std::uint32_t kColdPrefillAdmissionRatio = 4;
+// Prefill step bounds while other lanes decode.
+inline constexpr std::uint32_t kPrefillStepAlignment = 128;
+inline constexpr std::uint32_t kMinimumSharedPrefillStep = 256;
+inline constexpr std::uint32_t kFirstSharedPrefillStep   = 1024;
+inline constexpr std::uint32_t kMaximumDecodeSharePercent = 90;
 
 template <class Request>
 class Scheduler {
@@ -29,6 +47,12 @@ public:
         Wait,
     };
 
+    enum class GrantKind : std::uint8_t {
+        Head,
+        Backfill,
+        Bypass,
+    };
+
     class AdmissionGrant {
     public:
         AdmissionGrant(AdmissionGrant&&) noexcept            = default;
@@ -37,6 +61,8 @@ public:
         AdmissionGrant& operator=(const AdmissionGrant&)     = delete;
 
         [[nodiscard]] std::uint64_t request_id() const noexcept { return request_id_; }
+
+        [[nodiscard]] GrantKind kind() const noexcept { return kind_; }
 
         [[nodiscard]] BackfillClass backfill_class() const noexcept { return backfill_class_; }
 
@@ -63,8 +89,18 @@ public:
         std::uint64_t protection_epoch_ = 0;
         ProgramResourceRevision resource_revision_;
         std::uint64_t service_work_quanta_ = 0;
+        GrantKind kind_                    = GrantKind::Head;
+        std::uint64_t bypassed_head_id_    = 0;
 
         friend class Scheduler;
+    };
+
+    struct PrefillOwner {
+        std::uint64_t order            = 0; // admission order among staged prefills
+        std::uint32_t remaining_tokens = 0;
+        bool cold                      = false;
+        std::uint64_t last_step_ns     = 0;
+        std::uint32_t last_step_tokens = 0;
     };
 
     class FifoSnapshot {
@@ -230,11 +266,64 @@ public:
         request.remaining_service_work -= work;
     }
 
+    // A staged prefill does not close admission: which waiting request may start beside it is
+    // decided per candidate by prefill_gate_admits.
     [[nodiscard]] bool should_attempt_admission(bool have_pending, bool admission_check_pending,
                                                 bool have_decode, bool previous_unit_was_decode,
                                                 bool context_transaction) const noexcept {
-        return have_pending && admission_check_pending && !context_transaction && !prefill_lane_ &&
+        return have_pending && admission_check_pending && !context_transaction &&
                (!have_decode || previous_unit_was_decode);
+    }
+
+    [[nodiscard]] static bool is_hot(std::uint32_t suffix_tokens) noexcept {
+        return suffix_tokens <= kHotPrefillTokens;
+    }
+
+    // Whether a request with this planned prompt suffix may start while the staged prefills run.
+    // A hot request always may. A cold one may when no cold prefill is staged, or when it is at
+    // least kColdPrefillAdmissionRatio times shorter than what every staged cold prefill still
+    // has to compute and fewer than kMaximumColdPrefills are staged: it then finishes well before
+    // them, and the oldest prefill keeps every other prefill step.
+    [[nodiscard]] bool prefill_gate_admits(std::uint32_t suffix_tokens) const noexcept {
+        if (is_hot(suffix_tokens)) { return true; }
+        std::uint32_t cold      = 0;
+        std::uint32_t remaining = std::numeric_limits<std::uint32_t>::max();
+        for (const auto& owner : prefill_owners_) {
+            if (!owner || !owner->cold) { continue; }
+            ++cold;
+            remaining = std::min(remaining, owner->remaining_tokens);
+        }
+        if (cold == 0) { return true; }
+        if (cold >= kMaximumColdPrefills) { return false; }
+        return std::uint64_t{suffix_tokens} * kColdPrefillAdmissionRatio <= remaining;
+    }
+
+    // Decode time the other lanes are owed after a prefill step that took `step_ns`, so that they
+    // receive `share_percent` of the GPU while a prefill runs beside them.
+    [[nodiscard]] static std::uint64_t decode_time_after_prefill(std::uint64_t step_ns,
+                                                                 std::uint32_t share_percent) noexcept {
+        if (share_percent == 0) { return 0; }
+        const std::uint64_t share = std::min(share_percent, kMaximumDecodeSharePercent);
+        return step_ns / (100U - share) * share + step_ns % (100U - share) * share / (100U - share);
+    }
+
+    // Prompt tokens the next prefill step of `lane` may compute; 0 is a full chunk. With no lane
+    // decoding the step is a full chunk. Beside decoding lanes it is sized from the lane's last
+    // measured step so that one step lasts about `target_step_ns`, which bounds the pause it puts
+    // in their streams; it is a multiple of kPrefillStepAlignment in
+    // [kMinimumSharedPrefillStep, chunk].
+    [[nodiscard]] std::uint32_t prefill_step_limit(std::uint32_t lane, bool have_decode,
+                                                   std::uint32_t chunk,
+                                                   std::uint64_t target_step_ns) const {
+        const PrefillOwner& owner = prefill_owner(lane);
+        if (!have_decode || target_step_ns == 0) { return 0; }
+        std::uint64_t tokens = kFirstSharedPrefillStep;
+        if (owner.last_step_ns != 0 && owner.last_step_tokens != 0) {
+            tokens = std::uint64_t{owner.last_step_tokens} * target_step_ns / owner.last_step_ns;
+        }
+        tokens -= tokens % kPrefillStepAlignment;
+        tokens = std::max<std::uint64_t>(tokens, kMinimumSharedPrefillStep);
+        return tokens >= chunk ? 0U : static_cast<std::uint32_t>(tokens);
     }
 
     // Decode rounds the other lanes are owed after one prefill step of `step_tokens`, where a full
@@ -263,35 +352,98 @@ public:
         return have_decode ? ExecutionAction::Decode : ExecutionAction::Wait;
     }
 
-    [[nodiscard]] std::optional<std::uint32_t> prefill_lane() const noexcept {
-        return prefill_lane_;
+    [[nodiscard]] bool has_prefill() const noexcept {
+        return std::any_of(prefill_owners_.begin(), prefill_owners_.end(),
+                           [](const auto& owner) { return owner.has_value(); });
+    }
+
+    [[nodiscard]] bool is_prefill_lane(std::uint32_t lane) const noexcept {
+        return lane < prefill_owners_.size() && prefill_owners_[lane].has_value();
+    }
+
+    [[nodiscard]] std::uint32_t prefill_count() const noexcept {
+        return static_cast<std::uint32_t>(
+            std::count_if(prefill_owners_.begin(), prefill_owners_.end(),
+                          [](const auto& owner) { return owner.has_value(); }));
+    }
+
+    [[nodiscard]] const PrefillOwner& prefill_owner(std::uint32_t lane) const {
+        if (!is_prefill_lane(lane)) { throw std::logic_error("lane does not own staged prefill"); }
+        return *prefill_owners_[lane];
+    }
+
+    // The lane whose prefill runs next among the runnable staged prefills. Steps alternate
+    // between the oldest prefill and the one with the least prompt left: a short suffix admitted
+    // beside a long prompt runs at once, and the long prompt keeps at least every other step.
+    [[nodiscard]] std::optional<std::uint32_t>
+    select_prefill_lane(const std::array<bool, kMaximumConcurrency>& runnable) const noexcept {
+        std::optional<std::uint32_t> oldest;
+        std::optional<std::uint32_t> shortest;
+        for (std::uint32_t lane = 0; lane < prefill_owners_.size(); ++lane) {
+            if (!prefill_owners_[lane] || !runnable[lane]) { continue; }
+            const PrefillOwner& owner = *prefill_owners_[lane];
+            if (!oldest || owner.order < prefill_owners_[*oldest]->order) { oldest = lane; }
+            if (!shortest ||
+                owner.remaining_tokens < prefill_owners_[*shortest]->remaining_tokens ||
+                (owner.remaining_tokens == prefill_owners_[*shortest]->remaining_tokens &&
+                 owner.order < prefill_owners_[*shortest]->order)) {
+                shortest = lane;
+            }
+        }
+        return oldest_prefill_owed_ ? oldest : shortest;
     }
 
     [[nodiscard]] std::optional<std::uint64_t> protection_epoch() const noexcept {
         return protection_ ? std::optional<std::uint64_t>(protection_->epoch_id) : std::nullopt;
     }
 
-    void set_prefill_lane(std::uint32_t lane) {
-        if (prefill_lane_) { throw std::logic_error("multiple requests own staged prefill"); }
-        prefill_lane_ = lane;
+    void add_prefill(std::uint32_t lane, std::uint32_t suffix_tokens) {
+        if (lane >= prefill_owners_.size() || prefill_owners_[lane]) {
+            throw std::logic_error("lane already owns staged prefill");
+        }
+        if (next_prefill_order_ == 0) { throw std::overflow_error("prefill order exhausted"); }
+        prefill_owners_[lane] = PrefillOwner{
+            .order            = next_prefill_order_++,
+            .remaining_tokens = suffix_tokens,
+            .cold             = !is_hot(suffix_tokens),
+        };
     }
 
-    void clear_prefill_lane(std::uint32_t lane) {
-        if (!prefill_lane_ || *prefill_lane_ != lane) {
-            throw std::logic_error("request does not own staged prefill");
+    void on_prefill_step(std::uint32_t lane, std::uint32_t tokens, std::uint64_t step_ns) {
+        if (!is_prefill_lane(lane)) { throw std::logic_error("lane does not own staged prefill"); }
+        std::uint32_t oldest = lane;
+        for (std::uint32_t other = 0; other < prefill_owners_.size(); ++other) {
+            if (prefill_owners_[other] &&
+                prefill_owners_[other]->order < prefill_owners_[oldest]->order) {
+                oldest = other;
+            }
         }
-        prefill_lane_.reset();
+        oldest_prefill_owed_ = oldest != lane;
+        PrefillOwner& owner  = *prefill_owners_[lane];
+        owner.remaining_tokens -= std::min(owner.remaining_tokens, tokens);
+        if (tokens != 0 && step_ns != 0) {
+            owner.last_step_tokens = tokens;
+            owner.last_step_ns     = step_ns;
+        }
+    }
+
+    void remove_prefill(std::uint32_t lane) {
+        if (!is_prefill_lane(lane)) { throw std::logic_error("lane does not own staged prefill"); }
+        prefill_owners_[lane].reset();
+        if (!has_prefill()) { oldest_prefill_owed_ = false; }
     }
 
     void observe_fifo_head(std::optional<std::uint64_t> request_id) noexcept {
         if (fifo_head_id_ == request_id) { return; }
-        fifo_head_id_ = request_id;
+        fifo_head_id_       = request_id;
+        head_bypass_count_  = 0;
         protection_.reset();
     }
 
     void on_waiting_removed(std::uint64_t request_id) noexcept {
         if (fifo_head_id_ && *fifo_head_id_ == request_id) {
             fifo_head_id_.reset();
+            head_bypass_count_ = 0;
             protection_.reset();
         }
     }
@@ -303,6 +455,30 @@ public:
             throw std::logic_error("head admission is not bound to the observed FIFO head");
         }
         return AdmissionGrant(request_id, BackfillClass::None, 0, {}, service_work_quanta);
+    }
+
+    // Whether a later request may still be admitted ahead of the observed FIFO head. The count is
+    // per head and bounded, so a head is delayed by at most kMaximumHeadBypasses admissions and,
+    // the queue being bounded, no waiting request is passed without limit.
+    [[nodiscard]] bool head_bypass_available() const noexcept {
+        return fifo_head_id_.has_value() && head_bypass_count_ < kMaximumHeadBypasses;
+    }
+
+    [[nodiscard]] std::uint32_t head_bypass_count() const noexcept { return head_bypass_count_; }
+
+    // Admission of a later request ahead of a FIFO head that could itself be admitted or is held
+    // only by the prefill gate. A head blocked on resources is passed only through
+    // qualify_backfill, which carries the Program's proof that the head is not delayed.
+    [[nodiscard]] AdmissionGrant grant_bypass(std::uint64_t request_id,
+                                              std::uint64_t service_work_quanta) const {
+        if (!head_bypass_available() || request_id == 0 || request_id == *fifo_head_id_ ||
+            service_work_quanta == 0) {
+            throw std::logic_error("bypass admission has no FIFO head with bypass budget");
+        }
+        AdmissionGrant grant(request_id, BackfillClass::None, 0, {}, service_work_quanta);
+        grant.kind_             = GrantKind::Bypass;
+        grant.bypassed_head_id_ = *fifo_head_id_;
+        return grant;
     }
 
     [[nodiscard]] bool protect_blocked_head(std::uint64_t request_id,
@@ -334,17 +510,28 @@ public:
         }
         if (persistent_backfill_is_authorized(*protection_, request_id, active,
                                               program_proof_revision)) {
-            return AdmissionGrant(request_id, BackfillClass::Persistent, protection_->epoch_id,
-                                  program_proof_revision, service_work_quanta);
+            AdmissionGrant grant(request_id, BackfillClass::Persistent, protection_->epoch_id,
+                                 program_proof_revision, service_work_quanta);
+            grant.kind_ = GrantKind::Backfill;
+            return grant;
         }
         return std::nullopt;
     }
 
     [[nodiscard]] bool validate_grant(const AdmissionGrant& grant) const noexcept {
         if (grant.request_id_ == 0 || grant.service_work_quanta_ == 0) { return false; }
-        if (grant.backfill_class_ == BackfillClass::None) {
-            return grant.protection_epoch_ == 0 && grant.resource_revision_.value == 0 &&
-                   fifo_head_id_ && *fifo_head_id_ == grant.request_id_;
+        switch (grant.kind_) {
+        case GrantKind::Head:
+            return grant.backfill_class_ == BackfillClass::None && grant.protection_epoch_ == 0 &&
+                   grant.resource_revision_.value == 0 && fifo_head_id_ &&
+                   *fifo_head_id_ == grant.request_id_;
+        case GrantKind::Bypass:
+            return grant.backfill_class_ == BackfillClass::None && grant.protection_epoch_ == 0 &&
+                   grant.resource_revision_.value == 0 && head_bypass_available() &&
+                   *fifo_head_id_ == grant.bypassed_head_id_ &&
+                   grant.request_id_ != *fifo_head_id_;
+        case GrantKind::Backfill:
+            break;
         }
         if (!fifo_head_id_ || !protection_ || protection_->head_request_id != *fifo_head_id_ ||
             protection_->epoch_id != grant.protection_epoch_ ||
@@ -359,26 +546,40 @@ public:
         if (!validate_grant(grant)) {
             throw std::logic_error("admission grant is stale or inconsistent");
         }
-        if (grant.backfill_class_ == BackfillClass::None) {
+        switch (grant.kind_) {
+        case GrantKind::Head:
             fifo_head_id_.reset();
+            head_bypass_count_ = 0;
             protection_.reset();
-            grant.request_id_          = 0;
-            grant.service_work_quanta_ = 0;
-            return;
+            break;
+        case GrantKind::Bypass:
+            // The head keeps its place. A donor epoch opened while it was blocked on resources no
+            // longer describes the active set: the next blocked inspection opens a new one.
+            ++head_bypass_count_;
+            protection_.reset();
+            break;
+        case GrantKind::Backfill:
+            break;
         }
         grant.request_id_          = 0;
         grant.service_work_quanta_ = 0;
     }
 
     void reset() noexcept {
-        prefill_lane_.reset();
+        for (auto& owner : prefill_owners_) { owner.reset(); }
+        oldest_prefill_owed_ = false;
         fifo_head_id_.reset();
+        head_bypass_count_ = 0;
         protection_.reset();
     }
 
 private:
-    std::optional<std::uint32_t> prefill_lane_;
+    std::array<std::optional<PrefillOwner>, kMaximumConcurrency> prefill_owners_{};
+    std::uint64_t next_prefill_order_ = 1;
+    // Set after a step that served a prefill other than the oldest: the oldest runs next.
+    bool oldest_prefill_owed_ = false;
     std::optional<std::uint64_t> fifo_head_id_;
+    std::uint32_t head_bypass_count_ = 0;
     std::optional<AdmissionProtection> protection_;
     std::uint64_t next_protection_epoch_ = 1;
 };

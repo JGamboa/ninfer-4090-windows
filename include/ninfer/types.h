@@ -203,12 +203,20 @@ struct EngineOptions {
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
-    std::uint32_t prefill_chunk        = 1024;
-    // Decode rounds the other lanes run after each full prefill chunk while one request prefills
-    // (one prefill unit and `decode_rounds_per_prefill` decode rounds alternate). A step shorter
-    // than the chunk owes proportionally fewer rounds, at least one. 1 alternates one round with
-    // one chunk, which leaves a lane decoding next to a long prompt about one round per chunk;
-    // a larger value keeps that lane generating at the cost of a slower prefill. Valid range
+    // Prompt tokens of one full prefill unit, a nonzero multiple of 128; 0 selects the model's
+    // default (1024 for every current model).
+    std::uint32_t prefill_chunk        = 0;
+    // GPU time, in percent, that decode-ready lanes receive while a request prefills beside them:
+    // after a prefill step that took t, they decode for t * share / (100 - share) before the next
+    // step. 0 leaves only `decode_rounds_per_prefill`. Valid range [0, 90].
+    std::uint32_t decode_share_percent = 33;
+    // Target duration of one prefill step while other lanes decode, which bounds the pause a
+    // prefill puts in their streams: the step is shortened below `prefill_chunk` to about this
+    // long (never below 256 tokens). 0 always runs full chunks.
+    std::uint32_t prefill_step_target_ms = 200;
+    // Minimum decode rounds the other lanes run after each full prefill chunk while a request
+    // prefills, whatever `decode_share_percent` grants. A step shorter than the chunk owes
+    // proportionally fewer rounds, at least one. Valid range
     // [1, kMaximumDecodeRoundsPerPrefill].
     std::uint32_t decode_rounds_per_prefill = 1;
     // Retained host-side turn checkpoints per lane (0 disables the ring). Each entry snapshots
@@ -1041,6 +1049,9 @@ struct RuntimeStats {
     double decode_seconds_total  = 0.0;
     // Decode batch executions and the sum of their batch sizes.
     std::uint64_t decode_rounds             = 0;
+    // Admissions that passed the FIFO head: hot requests ahead of a cold head, and requests the
+    // prefill gate admitted while it held the head.
+    std::uint64_t bypass_admissions         = 0;
     std::uint64_t decode_row_rounds         = 0;
     std::uint32_t running_requests          = 0;
     std::uint32_t prefilling_requests       = 0;

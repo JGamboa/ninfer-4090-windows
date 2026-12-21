@@ -698,9 +698,13 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
 }
 
 runtime::PrefillStepResult
-ProgramImpl::advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* failed_timing) {
+ProgramImpl::advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* failed_timing,
+                                 std::uint32_t step_limit) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
-    return advance_prefill(active_sequence(lane), requests[lane], failed_timing);
+    if (step_limit % kPrefillChunkAlignment != 0) {
+        throw std::invalid_argument("prefill step limit must be a multiple of 128");
+    }
+    return advance_prefill(active_sequence(lane), requests[lane], failed_timing, step_limit);
 }
 
 runtime::ExecutionTiming ProgramImpl::resolve_prefill_raw(std::uint32_t lane, bool terminal,
@@ -1007,7 +1011,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
 
 runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                                                         RequestControl& request,
-                                                        runtime::ExecutionTiming* failed_timing) {
+                                                        runtime::ExecutionTiming* failed_timing,
+                                                        std::uint32_t step_limit) {
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
     if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) {
         throw std::logic_error("staged prefill step requires an active concurrent request");
@@ -1093,8 +1098,15 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         }
 
         if (staged.cursor < staged.prompt_tokens) {
-            const std::uint32_t nominal =
-                std::min(prefill_chunk, staged.prompt_tokens - staged.cursor);
+            // A unit is one nominal chunk. A limited step computes a part of it and leaves the
+            // rest for the following steps, so the chunk boundaries of the plan are unchanged.
+            if (staged.unit_remaining == 0 ||
+                staged.unit_remaining > staged.prompt_tokens - staged.cursor) {
+                staged.unit_remaining =
+                    std::min(prefill_chunk, staged.prompt_tokens - staged.cursor);
+            }
+            const std::uint32_t unit    = staged.unit_remaining;
+            const std::uint32_t nominal = step_limit == 0 ? unit : std::min(step_limit, unit);
             mark_workspace_usage(staged.prepare_mtp ? workspace_plan.mtp_prefill
                                                     : workspace_plan.text_prefill);
             if (is_masked_draft_backend(speculative_backend)) {
@@ -1179,6 +1191,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                             std::chrono::duration<double>(Clock::now() - started).count();
                         if (++next_capture_offer_id_ == 0) { ++next_capture_offer_id_; }
                         staged.pending_capture_offer = next_capture_offer_id_;
+                        staged.unit_remaining        = 0;
                         return runtime::PrefillStepResult{
                             .summary                 = summary,
                             .processed_prompt_tokens = processed_prompt_tokens,
@@ -1190,6 +1203,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 finalized = result.finalized;
                 if (finalized || remaining == 0) { break; }
             }
+            staged.unit_remaining =
+                finalized ? 0U : unit - std::min(unit, processed_prompt_tokens);
 
             if (!finalized) {
                 if (staged.cursor == staged.prompt_tokens) {
@@ -1200,6 +1215,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 return runtime::PrefillStepResult{
                     .summary                 = summary,
                     .processed_prompt_tokens = processed_prompt_tokens,
+                    .unit_complete           = staged.unit_remaining == 0,
                     .timing                  = timing.finish(),
                 };
             }

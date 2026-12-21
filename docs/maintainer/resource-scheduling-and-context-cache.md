@@ -47,11 +47,15 @@ prefill，保持模型语义和请求顺序。不同 prefill 分块或数值路�
 
 Scheduler 选择：
 
-- 当前 FIFO head 或已经证明安全的 backfill request；
-- admission 尝试时机；
-- prefill、control 和 decode 的执行顺序。
+- 当前 FIFO head、已经证明安全的 backfill request，或在 bypass 预算内越过 cold 队首的 hot 请求；
+- admission 尝试时机，以及 prefill gate 是否允许某个 suffix 在已 staged 的 prefill 旁边开始；
+- prefill、control 和 decode 的执行顺序，包括多个 staged prefill 之间的 step 轮转、decode 的时间
+  份额和 prefill step 的大小。
 
-Scheduler 不读取 checkpoint placement、victim、page 或 allocator facts。
+Scheduler 只读取已 seal 的 plan summary 中的 `prompt_tokens` 与 `reusable_prompt_tokens` 来区分 hot 与
+cold；它不读取 checkpoint placement、victim、page 或 allocator facts。Hot bypass 与 prefill gate 不替代
+6.3 的 persistent backfill proof：被资源挡住的 FIFO head 仍然只能被 Program 证明安全的请求越过。
+完整规则见 [Engine 架构 5.2 与 5.3](engine-architecture.md#52-admission-顺序)。
 
 ### 2.2 ResourceManager
 
