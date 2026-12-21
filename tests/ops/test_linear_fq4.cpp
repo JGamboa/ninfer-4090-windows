@@ -654,6 +654,8 @@ int main() {
     std::vector<std::int32_t> with_boundaries = core;
     for (const std::int32_t t : {9, 16, 32, 33, 65}) with_boundaries.push_back(t);
     std::sort(with_boundaries.begin(), with_boundaries.end());
+    // The tiled prefill route: both tile sizes, with partial token and row tiles.
+    const std::vector<std::int32_t> prefill{256, 300};
 
     failures += run_gemm_case({4096, 6656, 101u}, with_boundaries); // q_proj / attention gate
     failures += run_gemm_case({256, 6656, 103u}, with_boundaries);  // k_proj / v_proj
@@ -661,6 +663,11 @@ int main() {
     failures += run_gemm_case({19968, 6656, 109u}, with_boundaries); // mlp gate / up
     failures += run_gemm_case({6656, 19968, 113u}, core);           // mlp down
     failures += run_gemm_case({202048, 6656, 127u}, core);          // lm_head
+    failures += run_gemm_case({4096, 6656, 131u}, prefill);
+    failures += run_gemm_case({256, 6656, 137u}, prefill);
+    failures += run_gemm_case({6656, 4096, 139u}, prefill);
+    failures += run_gemm_case({19968, 6656, 149u}, prefill);
+    failures += run_gemm_case({6656, 19968, 151u}, prefill);
     std::cout << (failures ? "FAIL" : "OK") << " linear_fq4\n";
     return failures ? 1 : 0;
 }

@@ -573,7 +573,19 @@ void launch_fq4_gemm(Fq4Route route, const Fq4GemmArgs& args, cudaStream_t strea
     case Fq4Route::Decode4: launch<1, 4, 1, 1, 4>(args, stream); return;
     case Fq4Route::Decode8: launch<1, 8, 1, 1, 4, false>(args, stream); return;
     case Fq4Route::Mid: launch<2, 4, 4, 2, 1, false>(args, stream); return;
-    case Fq4Route::Prefill: launch_tiled<4, 4, 2, 4, 2>(args, stream); return;
+    case Fq4Route::Prefill: {
+        // A 128x128 tile runs one CTA per SM. When its grid covers at most half of the SMs
+        // (k/v projections, short chunks) the 64x64 tile, two CTAs per SM, quadruples the CTA
+        // count; it moves twice the operand bytes per MAC, so the large tile wins beyond that.
+        const std::int64_t large_ctas =
+            static_cast<std::int64_t>((args.n + 127) / 128) * ((args.tokens + 127) / 128);
+        if (2 * large_ctas <= device_sm_count()) {
+            launch_tiled<2, 2, 2, 4, 2>(args, stream);
+        } else {
+            launch_tiled<4, 4, 2, 4, 2>(args, stream);
+        }
+        return;
+    }
     }
 }
 
