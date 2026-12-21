@@ -316,7 +316,12 @@ Not implemented here (out of the requested scope or not verified):
    5-column call on ring, paged BF16 and paged INT4 at several ring offsets, plus a control showing
    the unmasked duplicate overwrites the live column) and T = 12, 16 attention cases.
 5. **Prefill speed**: the BF16 routes (sliding ring, paged BF16) are at 105-115 TFLOP/s with FP32
-   accumulation; an FP16-accumulate `P V` for them was not built.
+   accumulation. An FP16-accumulate `P V` for the sliding ring (stage-normalized `P`, V converted
+   BF16 to FP16 in registers, section 5.1 style) was built, passed the FP64 oracle and was
+   discarded: the Op went from 667 to 613 us per 2048-token call (496 to 464 us at 1024), which is
+   about 1 us/token over the 39 sliding layers, and three interleaved end-to-end A/B runs of
+   `ninfer_bench` (3584, 15872 and 32768 tokens, 4 repetitions each) moved by +0.1 %, +0.5 % and
+   +0.6 %, inside the run-to-run spread.
 6. Contexts above 2^24 positions are rejected; 1M-token (model limit) paged addressing uses 32-bit
    `position>>6` and 64-bit element offsets; benchmarked to 1046528, oracle-qualified to 100000.
 
