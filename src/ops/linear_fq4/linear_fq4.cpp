@@ -184,25 +184,8 @@ void linear_fq4_split(const Int8Activation& act, const Fq4Weight& w,
     args.group_sum = static_cast<const std::int32_t*>(act.group_sum.data);
     args.k         = k;
     args.tokens    = t;
-    const auto* codes        = static_cast<const std::uint8_t*>(w.codes);
-    const auto* scale_offset = static_cast<const std::uint32_t*>(w.scale_offset);
-    const detail::Fq4Route route = detail::select_fq4_route(w.n, t);
-    if (route == detail::Fq4Route::Prefill) {
-        // The shared-memory tile has one output matrix: one launch per row range.
-        args.parts = 1;
-        std::size_t begin = 0;
-        for (const Tensor* out : outs) {
-            args.codes        = codes + begin * static_cast<std::size_t>(k / 2);
-            args.scale_offset = scale_offset + begin * static_cast<std::size_t>(k / 256);
-            args.out          = out->data;
-            args.n            = out->ne[0];
-            detail::launch_fq4_gemm(detail::select_fq4_route(args.n, t), args, stream);
-            begin += static_cast<std::size_t>(out->ne[0]);
-        }
-        return;
-    }
-    args.codes        = codes;
-    args.scale_offset = scale_offset;
+    args.codes        = static_cast<const std::uint8_t*>(w.codes);
+    args.scale_offset = static_cast<const std::uint32_t*>(w.scale_offset);
     args.out          = outs[0]->data;
     args.n            = w.n;
     args.parts        = static_cast<std::int32_t>(outs.size());
@@ -212,7 +195,7 @@ void linear_fq4_split(const Int8Activation& act, const Fq4Weight& w,
         args.part_out[p - 1] = outs[p]->data;
         end += outs[p]->ne[0];
     }
-    detail::launch_fq4_gemm(route, args, stream);
+    detail::launch_fq4_gemm(detail::select_fq4_route(w.n, t), args, stream);
 }
 
 std::size_t linear_fq4_workspace_capacity_bytes(std::int32_t k, std::int32_t max_tokens) {

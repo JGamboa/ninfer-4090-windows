@@ -126,7 +126,9 @@ to `sum_k W[n,k] x[k,t]`.
   tile wins at 64 large-tile CTAs (+40..48%) and loses at 104 (-8%). A large grid whose last wave
   fills at most half of the SMs (6656 rows: 832 CTAs = 6.5 waves at `T=2048`) is split by rows:
   the whole waves run as 128 x 128 tiles and the remaining row tiles as a second launch of 64 x 64
-  tiles (`row_begin` / `row_end` in the launch arguments).
+  tiles (`row_begin` / `row_end` in the launch arguments). The kernel selects the output matrix
+  of `linear_fq4_split` per row tile, so the attention parent is one launch (two with a split
+  last wave) instead of one per projection.
 ## Qualification (`tests/ops/test_linear_fq4.cpp`, ctest `ninfer_linear_fq4_test`)
 
 Test-owned fixtures generate random packed planes (including all-0 and all-15 rows, positive
@@ -235,7 +237,8 @@ development; the table is from an idle-GPU run (8% utilization at start).
   a single wave such as q_proj at `T=512` is 3% slower, the standalone 256-row 64 x 64 launch
   3..5% slower). The run-to-run spread of this benchmark is about 4%. End to end
   (`ninfer_bench`, text artifact, BF16 KV, `--prefill-chunk 2048`, 3 repetitions): 3.5K tokens
-  7006 -> 7295 tok/s, 15.6K 6443 -> 6642, 64K 4978 -> 5056.
+  7006 -> 7295 tok/s, 15.6K 6443 -> 6642, 64K 4978 -> 5056. Running the attention parent as one split
+  launch instead of one launch per projection is neutral end to end (7317 / 6648 / 5052).
 * Where the rest goes (standalone harness, gate/up `T=2048`, pure-MMA roof 680 TOPS with 8
   warps): the kernel without its cp.async copies runs at 560, without the barrier and its wait
   at 538, against 489 with both; three FFMA per MMA cost the roof 11% by themselves (an FFMA
@@ -277,6 +280,4 @@ Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N] [
   re-conversion.
 * The post-MLP residual + norm is not chained into the next layer's norm + quantize (crosses the
   layer boundary; about 0.5%).
-* The shared-memory prefill route has one output matrix; `linear_fq4_split` launches it once per
-  row range.
 * Only sm_89 was built or run; the kernel uses plain `mma.sync` and is valid on sm_80+.
