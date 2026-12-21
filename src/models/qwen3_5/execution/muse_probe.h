@@ -7,6 +7,7 @@
 // layer. The observer runs on the Program's stream thread and may synchronize the stream.
 
 #include "core/tensor.h"
+#include "ninfer/ops/muse_attention.h"
 
 #include <cuda_runtime.h>
 
@@ -29,6 +30,18 @@ struct MuseProbe {
     void (*observe_step)(void* user, const char* kind, int width, const Tensor& positions,
                          const Tensor& logits, cudaStream_t stream) = nullptr;
     void* step_user = nullptr;
+    // Block-sparse global attention only: called after every global layer of a prefill chunk,
+    // decode batch or verify batch, once that layer's K/V write, key-summary update and attention
+    // are queued. `positions` is I32 [T,B], `rows` I32 [B] (block-table rows), `valid_columns`
+    // (optional, I32 [B]) the live column count of a verify row; `cache` and `summary` are the
+    // layer's paged KV view and its FP16 [128, R, N, 2] key-summary plane. A test uses it to check
+    // that the summaries a later selection reads agree with the stored keys, whatever path
+    // (prefill, prefix reuse, host restore, session restore) put them there. Same threading and
+    // CUDA Graph restriction as observe_step.
+    void (*observe_summary)(void* user, int layer, const Tensor& positions, const Tensor& rows,
+                            const Tensor* valid_columns, const ops::MuseKvCacheView& cache,
+                            const Tensor& summary, cudaStream_t stream) = nullptr;
+    void* summary_user = nullptr;
 };
 
 void set_muse_probe(const MuseProbe& probe) noexcept;

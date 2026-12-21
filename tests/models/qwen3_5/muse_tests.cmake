@@ -34,3 +34,13 @@ ninfer_add_test(ninfer_muse_spec_equivalence_test
   LIBRARIES ninfer_engine ninfer_model_runtime ninfer_core ninfer::json
   NEEDS_SOURCE_DIR)
 set_tests_properties(ninfer_muse_spec_equivalence_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Block-sparse global attention across the context cache: the key summaries a selection reads
+# agree with the stored keys after prefix reuse, a Host spill, a session file and speculative
+# verify blocks; session files do not cross global-attention configurations (skips without
+# NINFER_MUSE_ARTIFACT or when the GPU cannot hold the engine).
+ninfer_add_test(ninfer_muse_sparse_reuse_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_muse_sparse_reuse.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime ninfer_core ninfer::json
+  NEEDS_SOURCE_DIR)
+set_tests_properties(ninfer_muse_sparse_reuse_test PROPERTIES SKIP_RETURN_CODE 77)
