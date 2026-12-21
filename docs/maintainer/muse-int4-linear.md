@@ -92,7 +92,11 @@ to `sum_k W[n,k] x[k,t]`.
   SM count`: the 256-row k/v projections at any `T`, 4096 rows at `T=256`) the same kernel
   runs as a 64 x 64 tile (8 warps of 32 x 16, 49 KB, two CTAs per SM): four times the CTAs at
   twice the operand bytes per MAC. Measured crossover: the small tile wins at 64 large-tile CTAs
-  (+40..48%) and loses at 104 (-8%).
+  (+40..48%) and loses at 104 (-8%). A large grid whose last wave fills at most half of the SMs
+  (6656 rows: 832 CTAs = 6.5 waves at `T=2048`, 416 = 3.25 at `T=1024`) is split by rows: the
+  whole waves run as 128 x 128 tiles and the remaining row tiles as a second launch of 64 x 64
+  tiles (`out_stride` in the launch arguments keeps the output addressing of the full tensor).
+  o_proj / down: +4.6% / +4.5% at `T=2048`, +13% / +18% at `T=1024`.
 
 ## Qualification (`tests/ops/test_linear_fq4.cpp`, ctest `ninfer_linear_fq4_test`)
 
@@ -114,10 +118,11 @@ offsets, scale at the FP16 floor 2^-24), decode them independently into FP64, an
 Shapes (N x K): 4096x6656 (q_proj / attention gate), 256x6656 (k_proj / v_proj), 6656x4096
 (o_proj), 19968x6656 (mlp gate / up), 6656x19968 (mlp down), 202048x6656 (lm_head, partial last
 row tile). `T` in {1,2,3,4,8,17,64,200}, plus 9, 16, 32, 33, 65 (route boundaries) on the q, k/v and
-gate/up shapes, and `T` in {256, 300} on the five layer shapes (tiled prefill route, both tile
-sizes, partial token tiles). Rows compared: all rows for N=256, otherwise 16 first, 16 last and 64 random
+gate/up shapes, `T` in {256, 300} on the five layer shapes (tiled prefill route, both tile
+sizes, partial token tiles) and `T=1000` on 6656x4096 and 6592x4096 (row-split launch, partial
+last row tile). Rows compared: all rows for N=256, otherwise 16 first, 16 last and 64 random
 (sampled, with the full output checked for finiteness). Not covered: CUDA graph capture of the
-public entries (the benchmark replays them as graphs), `T` > 300 in the test.
+public entries (the benchmark replays them as graphs), `T` > 1000 in the test.
 
 Fused producers: an independent FP64 oracle evaluates the unfused chain (RMSNorm with the
 unit-offset weight, SwiGLU, residual add) per token. The BF16 intermediate is only known up to its
@@ -166,19 +171,19 @@ development; the table is from an idle-GPU run (8% utilization at start).
   `T=1024` (416 CTAs on 128 SMs); `--prefill-chunk 2048` removes most of it. For `65<=T<256` the
   register-only 128x64 tile is faster than the 128-token tile (measured crossover about 200), so
   the shared-memory route starts at `T=256`.
-* Prefill at `T=2048` (current kernel, op bench): q_proj 452, o_proj 405, gate/up 476-490,
-  down 425-441 TOPS; k_proj/v_proj 275 TOPS (24 us) with the 64 x 64 tile against 112 TOPS (59 us)
+* Prefill at `T=2048` (current kernel): q_proj 452, o_proj 412, gate/up 476-490, down 426 TOPS
+  (o_proj 394 and down 408 before the row split); k_proj/v_proj 275 TOPS (24 us) with the 64 x 64 tile against 112 TOPS (59 us)
   with the 128 x 128 one. ncu on gate/up: tensor pipe 67% busy, no register spills. On this card
   warps `w` and `w+4` of a CTA share one tensor pipe (four per SM): four warps already reach the
   roof, so the 8-warp tile is not short of MMA issue capacity. Scheduling variants that did not
   help (measured, not kept): folding half of the warps one group late (anti-phase, both by upper
   half and by parity; +0..1%), issuing the cp.async copies from half of the threads (-18%), issuing
   them between the two 128-weight chunks (-17%), spreading them among the MMA steps (-5..-10%).
-  The 6656-row shapes still pay half an idle wave at `T=2048` (832 CTAs = 6.5 waves).
 * Fused producers at `T=2048`, K=6656 (nsys, inside a prefill): norm + quantize 24 us, residual +
   norm 59 us, residual + norm + next norm + quantize 54 us, SwiGLU + quantize of the 19968 hidden
   rows 203 us (reads 164 MB, writes 41 MB). End to end the three fusions took the 15.6K-token
-  prefill from 2538 to 2409 ms of kernel time.* Quantization kernel: BF16 `[K,T]` -> INT8 costs about 3..7 us per call at decode and about 12 us at T=512
+  prefill from 2538 to 2409 ms of kernel time.
+* Quantization kernel: BF16 `[K,T]` -> INT8 costs about 3..7 us per call at decode and about 12 us at T=512
   (the `e2e_us` column of the benchmark minus the GEMM time).
 
 Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N]`.
@@ -194,5 +199,4 @@ Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N]`.
   re-conversion.
 * The post-MLP residual + norm is not chained into the next layer's norm + quantize (crosses the
   layer boundary; about 0.5%).
-* A split launch for the half wave of the 6656-row shapes at `T=2048` (needs a row offset in the
-  kernel arguments; at most 7% of o_proj/down).* Only sm_89 was built or run; the kernel uses plain `mma.sync` and is valid on sm_80+.
+* Only sm_89 was built or run; the kernel uses plain `mma.sync` and is valid on sm_80+.

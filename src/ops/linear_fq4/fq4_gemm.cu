@@ -518,7 +518,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
                 for (int r = 0; r < 2; ++r) {
                     const int row = row_block + (wm * MT + mt) * 16 + gq + 8 * r;
                     if (row >= n) { continue; }
-                    out[static_cast<std::size_t>(tok) * n + row] =
+                    out[static_cast<std::size_t>(tok) * args.out_stride + row] =
                         __float2bfloat16_rn(f[mt][nt][2 * r + c] * sa);
                 }
             }
@@ -579,11 +579,31 @@ void launch_fq4_gemm(Fq4Route route, const Fq4GemmArgs& args, cudaStream_t strea
         // count; it moves twice the operand bytes per MAC, so the large tile wins beyond that.
         const std::int64_t large_ctas =
             static_cast<std::int64_t>((args.n + 127) / 128) * ((args.tokens + 127) / 128);
-        if (2 * large_ctas <= device_sm_count()) {
-            launch_tiled<2, 2, 2, 4, 2>(args, stream);
-        } else {
-            launch_tiled<4, 4, 2, 4, 2>(args, stream);
+        Fq4GemmArgs a = args;
+        a.out_stride  = args.n;
+        const int sms = device_sm_count();
+        if (2 * large_ctas <= sms) {
+            launch_tiled<2, 2, 2, 4, 2>(a, stream);
+            return;
         }
+        // A last wave that fills at most half of the SMs (6656 rows at T=2048: 832 CTAs, 6.5
+        // waves) leaves the other half idle for a whole tile time. Those row tiles run as a
+        // second launch of 64x64 tiles instead, which occupies every SM for about 0.6 of it.
+        const std::int64_t token_tiles = (args.tokens + 127) / 128;
+        const std::int64_t tail_ctas   = large_ctas % sms;
+        if (large_ctas > sms && tail_ctas != 0 && 2 * tail_ctas <= sms && tail_ctas % token_tiles == 0) {
+            const std::int32_t head_rows =
+                static_cast<std::int32_t>((args.n + 127) / 128 - tail_ctas / token_tiles) * 128;
+            a.n = head_rows;
+            launch_tiled<4, 4, 2, 4, 2>(a, stream);
+            a.codes        = args.codes + static_cast<std::size_t>(head_rows) * (args.k >> 1);
+            a.scale_offset = args.scale_offset + static_cast<std::size_t>(head_rows) * (args.k >> 8);
+            a.out          = static_cast<__nv_bfloat16*>(args.out) + head_rows;
+            a.n            = args.n - head_rows;
+            launch_tiled<2, 2, 2, 4, 2>(a, stream);
+            return;
+        }
+        launch_tiled<4, 4, 2, 4, 2>(a, stream);
         return;
     }
     }

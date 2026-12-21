@@ -668,6 +668,9 @@ int main() {
     failures += run_gemm_case({6656, 4096, 139u}, prefill);
     failures += run_gemm_case({19968, 6656, 149u}, prefill);
     failures += run_gemm_case({6656, 19968, 151u}, prefill);
+    // 416 and 412 large tiles on 128 SMs: the last row tiles run as a second, small-tile launch.
+    failures += run_gemm_case({6656, 4096, 157u}, {1000});
+    failures += run_gemm_case({6592, 4096, 163u}, {1000});
     std::cout << (failures ? "FAIL" : "OK") << " linear_fq4\n";
     return failures ? 1 : 0;
 }

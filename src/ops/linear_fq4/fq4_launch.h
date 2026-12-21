@@ -40,6 +40,9 @@ struct Fq4GemmArgs {
     std::int32_t n;
     std::int32_t k;
     std::int32_t tokens;
+    // Tiled route only, set by launch_fq4_gemm: rows of the output tensor, which exceeds n when a
+    // launch covers a row range.
+    std::int32_t out_stride;
 };
 
 void launch_fq4_gemm(Fq4Route route, const Fq4GemmArgs& args, cudaStream_t stream);
