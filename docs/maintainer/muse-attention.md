@@ -4,7 +4,9 @@ Scope: the attention block of Muse Glimmer 1.5 30B (dense, 52 layers, hidden 665
 normalization, optional RoPE, KV-cache write, sliding-window and global NoPE attention, INT4 global
 KV cache, sigmoid output gate. The model, converter, INT4 weight Linear (`q_proj`, `k_proj`,
 `v_proj`, `gate_proj`, `o_proj`) and the Program/KV-pool integration are not part of this document's
-implementation; section 8 lists what the integration still has to do.
+implementation; section 8 lists what the integration still has to do. Section 9 is the opt-in
+block-sparse approximation of the global layers (`muse_sparse_attention`), with its measured
+quality.
 
 Contracts: [`include/ninfer/ops/muse_attention.h`](../../include/ninfer/ops/muse_attention.h).
 Implementation: `src/ops/muse_attention/`. Qualification: `tests/ops/test_muse_attention.cpp`.
@@ -254,3 +256,201 @@ Not implemented here (out of the requested scope or not verified):
    variant was tried (it is a numerics change).
 6. Contexts above 2^24 positions are rejected; 1M-token (model limit) paged addressing uses 32-bit
    `position>>6` and 64-bit element offsets and was benchmarked only to 131072.
+
+## 9. Block-sparse global attention (opt-in approximation)
+
+`--global-attention sparse` (`EngineOptions::global_attention`) replaces `muse_attention` in the 13
+global layers by `muse_sparse_attention`. It is a **training-free approximation**: the model was
+trained with exact global attention, the sparse route changes its outputs, and section 9.4 is the
+measured cost. Exact attention stays the default and its route, kernels and contracts are unchanged.
+The idea is the block selection of NSA, MoBA, Quest and InfLLM (references only; no code was taken
+from them): score blocks of keys from a small summary, attend only the best ones plus fixed anchors.
+
+Contracts: [`include/ninfer/ops/muse_sparse_attention.h`](../../include/ninfer/ops/muse_sparse_attention.h).
+Implementation: `src/ops/muse_attention/sparse_kernels.cuh`, `sparse_attention.cu`,
+`muse_sparse_attention.cpp`. Qualification: `tests/ops/test_muse_sparse_attention.cpp`.
+
+### 9.1 Selection rule
+
+Blocks are the 64-token KV pages. Each page and KV head has `R = 64 / summary_tokens` mean-key
+summaries (`R` in 1, 2, 4), stored FP16 `[128, R, N, 2]` in one extra pool plane per global layer:
+`summary[d] = mean_j K[j][d]` over the keys written so far in that sub-block (decoded cache values,
+so INT4 pages are summarised from what the kernels will read). `muse_key_summary_update` runs after
+every `muse_qk_prepare` and recomputes the sub-blocks the call touched, so a partial page is always
+current and `valid_columns` (masked verify tails) is honoured.
+
+The `T` columns of a call are split into tiles of `w = min(tile_columns, natural(T))` columns
+(`natural` = 1, 2, 4, 8 for `T` = 1, 2, 3-4, more). For a tile with first/last positions
+`pfirst`/`plast`, KV head `h`, `S` sink blocks, `W` local blocks and budget `K`:
+
+```
+L          = max(0, block(pfirst) - W + 1)
+sink       = blocks [0, min(S, L))
+local      = blocks [L, block(plast)]
+candidates = blocks [S, L)
+u[r,c,s]   = scale * q[r] . mean[c,s]              r: the 16*w (column, query head) rows of h
+score[c]   = sum_r sum_s exp(u[r,c,s]) / Z[r],   Z[r] = sum over every candidate sub-block of exp(u)
+selected   = the min(K, |candidates|) candidates of largest score; ties go to the lower block
+```
+
+Every query of the tile attends, causally, the keys of sink + selected + local, with the arithmetic
+of the exact kernel (same INT4 decode, FP32 accumulate, online softmax, gate). `score` is the
+attention mass the tile's rows would put on a block if each sub-block were one key at its mean, so
+a block wins by being relevant to some row, not by a large norm. If `|candidates| <= K` nothing is
+dropped: contexts up to `(S + K + W) * 64` tokens are exact attention.
+
+The selection is per KV head (the 16 query heads that share its keys share the blocks) and per
+tile. Sharing a tile is not only cheaper: at 64K it scored better than per-column selection
+(section 9.4), because the sum over 128 rows averages the noise of a single query. A consequence
+is that the result depends on the call shape: a prefill chunk, a decode step and a DFlash2 verify
+block of the same positions tile differently and may select different blocks. In sparse mode
+speculative decoding is therefore not token-equivalent to plain decoding (in exact mode it is,
+up to the documented divergences), and the scoring route is not bit-comparable to decode.
+
+### 9.2 Kernels
+
+`sp_score_kernel<QT, Pass>` (tensor cores, 16 summaries per step, candidates split over CTAs) runs
+twice: pass 1 leaves per-row `(max, sum)` partials for `Z`, pass 2 recomputes `u` and writes the
+block scores. `sp_select_kernel` finds the K-th score by bisection on the float bits and compacts
+the winners in ascending block order (ties to the lower index, deterministically).
+`sp_attend_kernel<QT, Storage, Direct>` is the exact kernel reading keys through the block list,
+split over CTAs with `sp_reduce_kernel` merging partials. Grids depend only on the envelope, so the
+sequence is CUDA Graph capturable. Calls with `T <= 16` (decode, verify) always launch this
+sequence, also when the envelope is inside the budget (the list is then every block), because the
+decode graph profiles of one shape must share a topology; wider calls inside the budget run
+`muse_attention`.
+
+Scoring is the part that still grows with the context: each of the two passes reads `R * L`
+mean keys per tile, `R / 64` of the keys the exact kernel reads and none of the values, so the
+pair costs roughly `R / 64` of the exact quadratic work (1/64 for `summary_tokens = 64`, 1/16 for
+16). A two-level selection (score 1024-token super-blocks first) would remove it and is not
+implemented.
+
+### 9.3 Memory
+
+One FP16 plane of `128 * R` values per page and KV head and layer: `summary_tokens` 64 / 32 / 16
+adds 104 / 208 / 416 bytes per token over the 13 global layers (INT4 KV is 4160), and it is part of
+`bytes_per_token_layer`, the capacity curve and replicas like the Qwen4 index planes. The scoring
+workspace is `max_context / 64` floats per tile and KV head.
+
+### 9.4 Quality (measured, RTX 4090, INT4 global KV, prefill chunk 1024)
+
+Harness: `ninfer_muse_sparse_eval` (public Engine) driven by `tools/muse_sparse_eval/`
+(`gen_data.py`, `run_eval.py`, `cmp_score.py`, `summarize.py`; their docstrings are the usage).
+Artifacts: `muse_glimmer_1_5_int4_text.ninfer`, and the `_dflash2` one for speculative runs.
+Budget names: `8K` = `top=96`, `16K` = `top=223`, `32K` = `top=479` (all `sink=1,local=32`, i.e.
+the attended tokens), `g64/g32/g16` = `summary_tokens`.
+
+**Perplexity of real text** (CausalScoring of one 262144-token stream of this repository's docs
+and sources; `d NLL` is nats per token against exact, speed is the scoring route):
+
+| context | exact NLL, tok/s | 8K g64 | 8K g16 | 16K g64 (default) | 16K g16 | 32K g16 |
+|---:|---|---|---|---|---|---|
+| 65536 | 1.4171, 4392 | +0.0113, 5393 | +0.0069, 5285 | +0.0042, 5031 | +0.0021, 4870 | - |
+| 131072 | 1.4776, 3540 | +0.0185, 5499 | +0.0130, 5271 | +0.0081, 5144 | +0.0050, 4937 | +0.0024, 4440 |
+| 262144 | 1.5370, 2517 | +0.0258, 5471 | +0.0188, 5028 | +0.0145, 5094 | +0.0065, 4705 | +0.0029, 4203 |
+
+Other points: 4K g64 +0.030 (64K) and +0.043 (128K); at 262144, 8K g32 +0.0220 (5317 tok/s),
+16K g32 +0.0117 (4949), 32K g64 +0.0041 (4497). The loss grows with the context at a fixed budget
+and falls roughly by half for each doubling of the budget. Per token at 262144: the argmax agrees
+with exact on 89.6 / 91.0 / 91.5 % of positions (8K g64 / 16K g64 / 16K g16) and the mean
+|d logp| is 0.22 / 0.18 / 0.17, while top-1 accuracy against the text moves from 64.19 % to
+63.86 / 63.97 / 64.12 %: individual predictions do change, mostly between near-ties.
+
+**What the selection is worth** (65536 tokens, 8K attended, d NLL): sink + 8K window without
+top-K +0.116; mean-key top-K +0.011; per-column selection (`tile=1`) +0.015 and 10 % slower;
+`local=8` with the freed budget given to top-K +0.013. A first version scored blocks with
+per-dimension key bounds (the Quest upper bound) instead of the mean key: +0.036 at 8K, +0.126 at
+4K, and it missed the needle at 128K below, so the bound summaries were removed. The 65536-token
+16K rows of the table and this paragraph were measured with that first binary at `shrink = 0`,
+which is the same mathematics as the final mean summaries (8K g64 re-measured: 1.42842 vs 1.42846).
+
+**KL to exact** (continuations sampled from the exact model at temperature 1 after a real-text
+prefix, 256 tokens per sample, scored by both; mean of `logp_exact - logp_sparse`):
+
+| prefix | config | samples x tokens | KL (nats), standard error | top-1 agreement |
+|---:|---|---|---|---:|
+| 65536 | 8K g64 | 4 x 256 | 0.020, 0.008 | 92.0 % |
+| 65536 | 16K g64 | 4 x 256 | 0.022, 0.008 | 91.9 % |
+| 65536 | 16K g16 | 4 x 256 | 0.011, 0.007 | 92.2 % |
+| 65536 | 32K g16 | 4 x 256 | 0.014, 0.007 | 92.7 % |
+| 262144 | 8K g16 | 2 x 256 | 0.019, 0.022 | 93.4 % |
+| 262144 | 16K g16 | 2 x 256 | 0.030, 0.018 | 95.7 % |
+
+The KL is a few hundredths of a nat and the sample is too small to rank the configurations.
+Greedy continuations are not token-identical to exact: after a 65536-token prefix they share
+39-51 tokens and then diverge, after 262144 they diverge at the second token.
+
+**Retrieval** (chat prompt: N shipment records, one question; `HIT` = the answer appears in the
+256 generated tokens; needle at depth 10 / 50 / 90 %; `kv` asks for a field of an ordinary-looking
+record, `hop` needs two records, `multi` has two distractor codes; those three at depth 30 %):
+
+| prompt tokens | exact | 8K g64 | 8K g16 | 16K g64 (default) | 16K g16 |
+|---:|---|---|---|---|---|
+| 31.8K needle | 3/3 | 3/3 (4K g64 also 3/3) | 3/3 | - | - |
+| 127K needle | 1/1 (d50) | 3/3 | 3/3 | - | - |
+| 127K multi, kv, hop | 3/3 | - | 3/3 | - | 3/3 |
+| 253K needle | 1/1 (d50) | 3/3 | 3/3 | 3/3 | 3/3 |
+| 253K multi, kv, hop | - | - | 3/3 | 3/3 | 3/3 |
+| 641K needle (d10, d50) | - | - | 2/2, kv 1/1 | 2/2 | 1/1 (d50) |
+| 1.02M needle (d10, d50) | - | 1/1 (d10) | 2/2 | 1/1 (d50) | 1/1 (d50) |
+
+No sparse mean-key run missed. With 1500 output tokens at 253K (needle d50 and `hop`) exact, 8K
+g64 and 16K g64 all end their reasoning with the right final answer. This is a lexical lookup, the easy case for a mean summary: the
+question's tokens also occur in the fact. It does not show that diffuse, long-range dependencies
+survive; the perplexity table is the evidence for those, and it is not zero.
+
+**DFlash2** (K = 7, greedy, 256 tokens after a real-text prefix; one sample each, the texts
+diverge, so differences of a few points are noise):
+
+| prefix | config | acceptance | tokens/round | ms/round |
+|---:|---|---:|---:|---:|
+| 65536 | exact | 32.8 % | 3.28 | 20.61 |
+| 65536 | 8K g16 / 16K g16 / 32K g16 | 29.3 / 28.6 / 28.9 % | 3.05 / 3.01 / 3.01 | 20.67 / 20.76 / 20.98 |
+| 262144 | exact | 44.5 % | 4.13 | 23.29 |
+| 262144 | 8K g64 / 8K g16 / 16K g16 / 32K g16 | 42.1 / 46.2 / 39.0 / 41.3 % | 3.94 / 4.27 / 3.71 / 3.88 | 20.50 / 20.86 / 20.94 / 21.17 |
+
+### 9.5 Speed (generation route, one lane, INT4, chunk 1024; GPU shared with other work)
+
+| prompt tokens | exact prefill tok/s | 8K g64 | 16K g64 (default) | 8K g16 | 16K g16 |
+|---:|---:|---:|---:|---:|---:|
+| 31.8K | 5700 | 6210 | - | 6080 | - |
+| 65.5K | 4780 | 6070 | 5690 | 5920 | 5550 |
+| 127K | 3780 | 5940 | - | 5720 | 5320 |
+| 253-262K | 2590-2660 | 5860 | 5430 | 5370 | 5000 |
+| 641K | 1130 (earlier session) | - | 5190 | 4570 | 4300 |
+| 1.02M | 921 (planning baseline, not re-measured) | 5360 | 4990 | 3990 | 3780 |
+
+With the default, prefill is 1.2x exact at 64K, 2.1x at 256K, 4.6x at 641K and 5.4x at 1.02M
+(204 s instead of about 18 min). What is left is the linear cost of the other 39 layers, the
+projections and the MLPs (about 6.2-6.5k tok/s at this chunk size with no global attention at
+all), so sparse attention alone does not reach 7k tok/s; the scoring pass is what bends the curve
+down again towards 1M, four times more with `g16`.
+
+Plain decode barely changes: 16.5 / 16.7 / 17.0 / 17.7 ms per round at 32K / 64K / 127K / 256K
+exact against 17.0 / 16.9 / 17.1 / 17.1 with `g64` (0.2-0.4 ms more with `g16`): the scoring
+launches cost about what the shorter key read saves. At 1.02M a sparse round is 17.9 ms (`g64`). DFlash2 verify rounds (8 columns) gain about 10 % at 262144
+(23.3 to 20.5-21.2 ms) and nothing at 65536.
+
+### 9.6 Configurations
+
+- Default `top=223,sink=1,local=32,tile=8,summary=64` (16384 attended tokens, +2.5 % KV memory):
+  +0.015 nats per token at 262144, 2.1x prefill there, 4.6x at 641K, 5.4x at 1.02M.
+- Fastest `top=96`: +0.026 at 262144, 2.26x there, 5.8x at 1.02M.
+- Closest to exact that is still worth it: `top=223,summary=16` (+0.0065, 1.9x, +10 % KV memory)
+  or `top=479,summary=16` (+0.003, 1.7x).
+- Below `(sink + top + local) * 64` tokens the mode is exact attention and costs only the summary
+  update (and 0.5 ms per decode round); it pays from about 64K tokens up.
+
+### 9.7 Not verified
+
+- No task-level benchmark (long-document QA, code-repository tasks, multi-turn agents) was run;
+  perplexity, KL and synthetic retrieval are the whole evidence. Summarisation-like uses that need
+  mass spread over the whole context are the expected weak point.
+- Exact prefill at 1.02M was not re-run (18 min of a shared GPU); exact retrieval at 641K-1M comes
+  from the earlier dense run of the same needle prompt.
+- Multi-lane serving, prefix reuse, turn checkpoints and slot save/restore in sparse mode were not
+  exercised: the summary plane rides the generic page pool, and `ninfer_muse_spec_equivalence_test`
+  runs in exact mode only (sparse mode is not expected to pass it, section 9.1).
+- BF16 global KV with sparse attention is covered by the Op test only, not end to end.
+- Vision inputs were not tried.
