@@ -313,6 +313,7 @@ int main(int argc, char** argv) {
     std::vector<Prompt> prompts;
     std::vector<Run> reference;
     std::vector<Trial> trials;
+    int graph_allowance_failures = 0;
     try {
         const std::string doc = read_text(std::string(NINFER_SOURCE_DIR) +
                                           "/docs/maintainer/muse-glimmer-model.md");
@@ -353,6 +354,25 @@ int main(int argc, char** argv) {
                 if (dump != nullptr) { std::fclose(dump); }
             }
         }
+        // The CUDA Graph allowance is a planning constant that sizes the KV pool before the
+        // graphs exist. A serving-shaped plan (four lanes, every topology class of a long
+        // context) must stay within it, or a later capture would fail for lack of memory.
+        for (const std::uint32_t lanes : {1U, 4U}) {
+            ninfer::EngineOptions options = make_options(artifact, true, true);
+            options.max_context           = 131072;
+            options.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(131072);
+            options.max_concurrency       = lanes;
+            options.speculative.draft_tokens = 7;
+            ninfer::Engine engine(std::move(options));
+            const ninfer::MemorySummary memory = engine.memory_summary();
+            std::printf("graph allowance lanes=%u reserved=%zu measured=%zu\n", lanes,
+                        memory.cuda_graph_allowance_bytes, memory.cuda_graph_measured_bytes);
+            if (memory.cuda_graph_measured_bytes == 0 ||
+                memory.cuda_graph_measured_bytes > memory.cuda_graph_allowance_bytes) {
+                std::cerr << "CUDA Graph allowance does not cover the measured graph memory\n";
+                graph_allowance_failures += 1;
+            }
+        }
     } catch (const std::exception& e) {
         const std::string message = e.what();
         if (message.find("available for runtime") != std::string::npos ||
@@ -365,7 +385,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    int failures = 0;
+    int failures = graph_allowance_failures;
     const bool verbose = std::getenv("NINFER_SPEC_TEST_VERBOSE") != nullptr;
     // Per-column relative error statistics across all prompts.
     struct Bucket { double sum = 0, worst = 0; std::size_t n = 0; };

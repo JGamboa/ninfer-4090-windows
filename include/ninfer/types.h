@@ -987,6 +987,9 @@ struct MemorySummary {
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
     std::size_t cuda_graph_allowance_bytes        = 0;
+    // Device memory that preparing the CUDA Graphs actually took (lowest free reading during
+    // preparation); the allowance above must cover it.
+    std::size_t cuda_graph_measured_bytes         = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::size_t kv_host_resident_bytes            = 0; // part of kv_payload_bytes in pinned host memory
     std::uint32_t kv_host_cache_blocks            = 0; // Device block cache slots per attention layer

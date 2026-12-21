@@ -843,6 +843,41 @@ VRAM (max-context 131072, INT4 KV, one lane, planned by the Engine): 14.3 GiB wi
 763.6 MiB of which 112 MiB more than without speculation, runtime reservation 1.44 GiB including
 480 MiB of CUDA Graph allowance). Four lanes at 12288 tokens plan 2.83 GiB of runtime reservation.
 
+CUDA Graph allowance (calibrated 2026-12-21; the figures above and in the DFlash-2 section predate
+it). The allowance is a planning constant that sizes the KV pool before the graphs exist, so the
+Program now measures what preparing them takes (`cuda_graph_measured_bytes`: free device memory
+before, lowest reading after each family; reported next to `cuda_graph_allowance_bytes` in the
+startup log, `server_start` and the CLI summary). With DFlash-2 every execution profile is its own
+topology class per batch size, and Muse measured 6.2-6.4 MiB per class regardless of context
+capacity (32K to 1M) and draft window (7, 15): 38 / 76 / 152 / 188 / 300 MiB at 1 / 2 / 4 / 5 / 8
+lanes with six classes. The Qwen-sized 64/96 MiB per class reserved 480 MiB per lane (3.84 GiB at
+eight lanes); Muse with DFlash-2 now reserves 12 MiB per class (72 MiB per lane, 1.9x the
+measurement). `ninfer_muse_spec_equivalence_test` fails if the measurement exceeds the allowance at
+one or four lanes with every class of a 128K context, and startup warns on any overrun.
+
+What that returns to the KV pool on a 24564 MiB card with the DFlash-2 artifact (15.0 GiB of
+weights, INT4 KV at about 4.16 KiB per token, K=7, chunk 1024, default checkpoint slots; "full"
+is `--kv-capacity` = lanes x `--max-context`, i.e. every lane at its limit with nothing shared;
+the "after" column is measured at startup, the "before" column is the same plan with the old
+allowance added back):
+
+| Plan | Before | After |
+|---|---|---|
+| 4 x 256K full (1,048,576 tokens) | fits with 30 MiB to spare | fits, 1.66 GiB planned slack |
+| 5 x 256K full (1,310,720) | 1.8 GiB short | fits, 231 MiB slack |
+| 6 x 256K, `--kv-capacity auto` | about 0.4M shared tokens | 1,012,416 shared tokens |
+| 8 x 128K full (1,048,576) | 3.2 GiB short | fits, 100 MiB slack |
+| 8 x 256K, `--kv-capacity auto` | below one context | 815,552 shared tokens |
+| 3 x 512K full (1,572,864) | 1.2 GiB short | fits with `--device-state-slots 2` (129 MiB slack); 29 MiB short with the default 3 |
+| 3 x 512K, `--kv-capacity auto` | about 1.0M shared tokens | 1,307,712 shared tokens |
+| 2 x 1M, `--kv-capacity auto` | about 1.2M shared tokens | 1,406,144 shared tokens |
+| 1 x 1M | fits | fits, 2.83 GiB slack |
+
+Eight lanes each holding a private 256K context need 12.3 GiB of runtime reservation against
+8.0 GiB available, so 8 x 256K exists only as a shared pool (the lanes fork a common prefix, whose
+pages are stored once). The text-only artifact (13.4 GiB) reaches 1,541,888 shared tokens at eight
+lanes (192K per lane unshared); 8 x 256K full still needs 11.0 GiB against 9.8 GiB.
+
 Not done or not verified: a BF16-activation `fc` experiment; temperature > 0 was run (no crash,
 sensible acceptance, K=7 length 2.5-3.1) but its output distribution was not compared with
 non-speculative sampling; BF16 global KV with DFlash2; contexts beyond 16384 tokens with

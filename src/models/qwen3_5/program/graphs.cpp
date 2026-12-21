@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -115,6 +116,23 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
     nvtx::ScopedRange prepare_range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+
+    // Everything this function leaves resident outside the planned arenas (graph executables,
+    // their uploaded launch state and the kernel modules the first launches load) is what
+    // `graph_allowance_bytes` reserves. The lowest free-memory reading taken between the stages
+    // below is the measured counterpart that startup reports beside the allowance.
+    const auto device_free_bytes = [] {
+        std::size_t free_bytes  = 0;
+        std::size_t total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        return free_bytes;
+    };
+    const std::size_t free_before_graphs = device_free_bytes();
+    std::size_t lowest_free              = free_before_graphs;
+    const auto observe_graph_memory      = [&] {
+        device.synchronize();
+        lowest_free = std::min(lowest_free, device_free_bytes());
+    };
 
     std::array<StateImageHandle, kMaximumConcurrency> capture_states{};
     for (std::uint32_t row = 0; row < max_concurrency; ++row) {
@@ -481,15 +499,29 @@ void ProgramImpl::prepare_graphs() {
 
     if (!ordinary_graphs.profiles.empty()) {
         instantiate_graph_family(ordinary_graphs, "ordinary", device, prepare_representative);
+        observe_graph_memory();
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
         instantiate_graph_family(mtp_graphs, "MTP", device, prepare_representative);
+        observe_graph_memory();
         if (!mtp_wide_graphs.profiles.empty()) {
             instantiate_graph_family(mtp_wide_graphs, "MTP wide", device, prepare_representative);
+            observe_graph_memory();
         }
     }
     if (is_masked_draft_backend(speculative_backend)) {
         instantiate_graph_family(dflash_graphs, "DFlash", device, prepare_representative);
+        observe_graph_memory();
+    }
+    graph_measured_bytes = free_before_graphs - lowest_free;
+    if (graph_measured_bytes > graph_allowance_bytes) {
+        // The allowance sized the KV pool before this ran; an overrun came out of the sizing
+        // headroom. Startup continues, and the report makes the shortfall visible so the class
+        // allowance in planning/startup.cpp gets recalibrated instead of failing a later capture.
+        std::fprintf(stderr,
+                     "warning: CUDA Graphs took %zu bytes, above the %zu byte allowance that "
+                     "reserved them; recalibrate the graph allowance for this configuration\n",
+                     graph_measured_bytes, graph_allowance_bytes);
     }
 
     clear_stable_controls();

@@ -99,12 +99,13 @@ void log_engine_capacity(const std::shared_ptr<spdlog::logger>& logger,
         "engine capacity kv_capacity_mode={} kv_capacity_tokens={} kv_page_groups={} "
         "kv_max_page_groups={} runtime_reservation_bytes={} available_after_weights_bytes={} "
         "available_after_startup_bytes={} kv_headroom_bytes={} planned_slack_bytes={} "
-        "cuda_graph_allowance_bytes={}",
+        "cuda_graph_allowance_bytes={} cuda_graph_measured_bytes={}",
         kv_capacity_mode_name(memory.kv_capacity_mode), memory.kv_capacity,
         memory.kv_capacity_page_groups, memory.kv_capacity_max_page_groups,
         memory.runtime_reservation_bytes, memory.available_after_weights_bytes,
         memory.available_after_startup_bytes, memory.kv_capacity_headroom_bytes,
-        memory.planned_slack_bytes, memory.cuda_graph_allowance_bytes);
+        memory.planned_slack_bytes, memory.cuda_graph_allowance_bytes,
+        memory.cuda_graph_measured_bytes);
     logger->info("engine context_cache enabled={} active_lanes={} device_state_slots={} "
                  "host_state_slots={} host_kv_bytes={} private_continuations={} shared_prefixes={} "
                  "long_anchors_per_continuation={} auto_long_anchors={}",
