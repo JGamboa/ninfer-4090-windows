@@ -583,6 +583,12 @@ struct ContextCacheHints {
     // boundaries. Automatic anchors are opportunities, not markers, so they do not count
     // against the explicit marker limit and merge with an explicit anchor at the same frontier.
     std::uint32_t automatic_private_anchors = 0;
+    // Engine-automatic interval anchors. Propose a PrivateLongAnchor capture at every multiple of
+    // this many tokens strictly inside the prompt, so a long message is recoverable inside its
+    // body and not only at its end: a prompt that shares the first part of a long document, or a
+    // prefill that was cancelled, resumes from the deepest anchor below the divergence. 0 (the
+    // default) proposes none. Retention and merging follow automatic_private_anchors.
+    std::uint32_t automatic_anchor_interval_tokens = 0;
 };
 
 struct PromptInput {

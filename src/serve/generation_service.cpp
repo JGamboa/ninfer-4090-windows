@@ -372,6 +372,10 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         // clears allow_prefix_reuse, so the Frontend ignores the hint either way).
         input.context_cache.automatic_private_anchors =
             cache_participation == CacheParticipation::ReadWrite ? automatic_private_anchors_ : 0U;
+        input.context_cache.automatic_anchor_interval_tokens =
+            cache_participation == CacheParticipation::ReadWrite && automatic_private_anchors_ != 0
+                ? options_.anchor_interval_tokens
+                : 0U;
         prepared.acquisition_seconds =
             std::chrono::duration<double>(Clock::now() - acquisition_started).count();
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);

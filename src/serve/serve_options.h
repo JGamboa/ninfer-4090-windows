@@ -47,6 +47,9 @@ struct ServeOptions {
     // (--max-long-anchors-per-continuation) once the Engine has normalized it; 0 disables.
     // See resolve_automatic_private_anchors.
     std::optional<std::uint32_t> auto_long_anchors;
+    // --anchor-interval-tokens N: also propose a private long anchor at every N tokens inside
+    // the prompt (ContextCacheHints::automatic_anchor_interval_tokens). 0 disables.
+    std::uint32_t anchor_interval_tokens = 0;
     std::filesystem::path context_cost_presets;
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;

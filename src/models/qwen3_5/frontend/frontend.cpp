@@ -561,6 +561,17 @@ PreparedContextCache prepare_context_cache(
                             *message_boundaries[after], engine_order++);
         }
     }
+    // Engine-automatic interval anchors: every multiple of the interval strictly inside the
+    // prompt, deepest first so the deepest ones are the ones a full anchor set keeps.
+    if (hints.automatic_anchor_interval_tokens != 0 &&
+        full_prompt_frontier > hints.automatic_anchor_interval_tokens) {
+        const std::uint32_t interval = hints.automatic_anchor_interval_tokens;
+        for (std::uint32_t frontier = (full_prompt_frontier - 1U) / interval * interval;
+             frontier != 0; frontier -= interval) {
+            add_opportunity(PromptCacheMarkerKind::PrivateLongAnchor, SharedCandidateEvidence::None,
+                            frontier, engine_order++);
+        }
+    }
     if (hints.allow_engine_automatic_shared_prefixes) {
         if (engine_tool_marker_index && *engine_tool_marker_index < cache_boundaries.size() &&
             cache_boundaries[*engine_tool_marker_index]) {
