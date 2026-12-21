@@ -155,7 +155,7 @@ void linear_fq4(const Int8Activation& act, const Fq4Weight& w, Tensor& out, cuda
     args.n            = w.n;
     args.k            = k;
     args.tokens       = t;
-    detail::launch_fq4_gemm(detail::select_fq4_route(w.n, k, t), args, stream);
+    detail::launch_fq4_gemm(detail::select_fq4_route(w.n, t), args, stream);
 }
 
 std::size_t linear_fq4_workspace_capacity_bytes(std::int32_t k, std::int32_t max_tokens) {

@@ -572,7 +572,8 @@ void launch_fq4_gemm(Fq4Route route, const Fq4GemmArgs& args, cudaStream_t strea
     case Fq4Route::Decode2: launch<1, 2, 1, 1, 8>(args, stream); return;
     case Fq4Route::Decode4: launch<1, 4, 1, 1, 4>(args, stream); return;
     case Fq4Route::Decode8: launch<1, 8, 1, 1, 4, false>(args, stream); return;
-    case Fq4Route::Mid: launch<2, 4, 4, 2, 1, false>(args, stream); return;
+    case Fq4Route::MidNarrow: launch<1, 4, 4, 1, 1>(args, stream); return;
+    case Fq4Route::Mid: launch<1, 4, 8, 1, 1>(args, stream); return;
     case Fq4Route::Prefill: launch_tiled<4, 4, 2, 4, 2>(args, stream); return;
     }
 }
