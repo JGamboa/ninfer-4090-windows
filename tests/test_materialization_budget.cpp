@@ -72,6 +72,32 @@ int main() {
         require(stalled.allow(5 * ms, ms, ms, 70'000 * ms, true, 7), "first forecast grant failed");
         require(!stalled.allow(10 * ms, ms, ms, 70'000 * ms, true, 7),
                 "stalled work renewed its allowance");
+
+        // A decision that moves 75 s of prefill earns a window even after the fixed boundary is
+        // spent: 1/20 of the stake shared by the delayed requests, capped, counted from now.
+        auto staked = PlanningAllowance::boundary(3, 0);
+        require(staked.remaining(40 * ms) == 0, "fixture boundary still had headroom");
+        staked.reserve_for_stake(40 * ms, 75'000 * ms);
+        require(staked.remaining(40 * ms) == PlanningAllowance::kStakeWindowCapNs,
+                "large stake was not capped to the window limit");
+        MaterializationSearchBudget staked_search(staked, 40 * ms, 75'000 * ms);
+        require(staked_search.granted_ns() == 5 * ms,
+                "stake window did not restore the initial search grant");
+        auto modest = PlanningAllowance::boundary(3, 0);
+        modest.reserve_for_stake(40 * ms, 400 * ms);
+        require(modest.remaining(40 * ms) == 5 * ms,
+                "stake window ignored the requests the pause delays");
+        auto trivial = PlanningAllowance::boundary(0, 0);
+        trivial.reserve_for_stake(ms, ms);
+        require(trivial.limit_ns == 50 * ms, "small stake shortened the boundary limit");
+        auto unknown = PlanningAllowance::boundary(3, 0);
+        unknown.reserve_for_stake(40 * ms, UINT64_MAX);
+        require(unknown.remaining(40 * ms) == 0, "saturated stake was treated as unlimited gain");
+        std::atomic<bool> gone{true};
+        auto abandoned         = PlanningAllowance::boundary(3, 0);
+        abandoned.cancellation = &gone;
+        abandoned.reserve_for_stake(40 * ms, 75'000 * ms);
+        require(abandoned.remaining(40 * ms) == 0, "stake window outlived a cancelled request");
         std::cout << "ok\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

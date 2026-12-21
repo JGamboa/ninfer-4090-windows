@@ -1108,6 +1108,9 @@ struct RuntimeStats {
     std::uint64_t pressure_searches                    = 0;
     std::uint64_t pressure_search_budget_exhaustions   = 0;
     std::uint64_t pressure_maximal_fallback_selections = 0;
+    // Admission inspections that deferred a request because an active request was still computing
+    // a prefix the two prompts share (single-flight).
+    std::uint64_t in_flight_prefix_waits = 0;
     std::uint32_t shared_active_references             = 0;
     std::uint64_t historical_fork_hits                 = 0;
     double actual_context_transfer_seconds             = 0.0;

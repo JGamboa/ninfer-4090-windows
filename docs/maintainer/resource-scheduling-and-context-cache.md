@@ -542,6 +542,33 @@ Shared candidate 必须在 prefill 前决定是否增加 split，而物理状态
 实际 planner 的 baseline 是同一 frontier 的 private-only policy。Shared publication 是可选投资：没有可行
 且严格正收益的 target 时执行 private baseline 或 Skip。
 
+### 7.2.1 In-flight prefix（single-flight）
+
+Admission 决定“从哪里开始”，但一个刚被采用的请求在 prefill 期间还没有发布任何 checkpoint。若此时另一个
+具有相同 exact prefix 的请求被 inspection，现有 catalog 里没有 source，它只能选择 root，并与第一个请求
+并行重算同一段 tokens。ResourceManager 因此为每个 active request 记录 in-flight captures：
+
+```text
+InFlightCapture = { PrefixShortlistKey(frontier), deadline }
+```
+
+来源是该请求在 selected reuse frontier 之后将要 offer 的 capture：最终 schedule 选中的 shared frontiers
+与 private long anchors。Inspection 在调用 planner 之前检查：若某个 in-flight key 与 incoming prompt 在同一
+frontier 的 shortlist key 相等，且它比当前 candidates 提供的最大复用至少多一个 prefill chunk（1024
+tokens），结果为 `TemporarilyBlocked`（`awaiting_in_flight_prefix`），不建立 planning problem，也不改变
+任何物理或逻辑状态。
+
+等待由 capture offer 解除：offer 按 frontier 递增到达，`reserve_active_capture` 在读取 offer 的 frontier 后
+删除该 lane 不晚于它的 in-flight 记录（发布、private-only 或 skip 都一样）；因 open transaction 而无法读取
+frontier 的 skip 清空该 lane 的全部记录；terminal settlement 清空 active entry。Engine 在每个 capture
+outcome 之后请求 admission check，等待者随即重新 inspection 并 Fork 已发布的 prefix。每条记录另有一个
+liveness deadline：`3 × price(rebuild to frontier) + 1 s`，使用同一个 machine cost model；Program 从未 offer
+的 capture 不会无限期阻塞等待者。Shortlist key 相等不是命中证明：等待只推迟决定，之后的采用仍然经过
+Program 的 exact verification。
+
+Single-flight 不改变请求顺序（Scheduler 仍然先选择 request），也不预留资源；它只是把一个确定更差的
+materialization（重复计算）替换为等待。`RuntimeStats::in_flight_prefix_waits` 统计被推迟的 inspections。
+
 ### 7.3 Target
 
 Planner 的搜索节点是完整 target，而不是一条孤立 eviction action。一个 target 同时确定：
@@ -738,6 +765,21 @@ root maximal target 由 candidate-specific eligible domain 构造；selected sou
 active requirements、source required coverage、writer 和 transaction pins 始终留在 Program 的 requirement
 union 中。
 
+Root maximal 只证明请求可以运行，它不是一个可复用 source 应得的 incumbent。在同一个 mandatory 阶段，
+Planner 还对“只有 pressure 才能采用、且 lower bound 低于 root maximal”的最便宜 candidate assessment 它自己的
+maximal target：
+
+```text
+cheapest reusable candidate
++ keep its selected source
++ release every other unprotected inactive owner
+```
+
+若该 target 物理可行、logical publication 可采用且 `J` 更小，它取代 root maximal 成为 incumbent。因此
+optional 额度为零时的回退结果是“复用 + 释放其余 cache”，而不是“从 root 重新 prefill + 释放全部 cache”；
+随后的 optional search（construction 与 restore refinement）负责把不必释放的 owner 恢复回来。这一步至多
+增加一次 exact assessment，不计入 optional target budget。
+
 若 isolated root 超过静态合同，结果为 permanently infeasible；若 isolated root 可行但 active guarantee、
 lane 或 open transaction 阻塞，结果为 temporarily blocked。
 
@@ -766,6 +808,20 @@ Engine 提供 admission boundary 共享的 optional 时间额度，head/backfill
 预算考虑其他 runnable 请求及本 boundary 已花费的时间。Planner 先用短窗口搜索，再根据尚可获得
 的预计改善和完成成本决定是否续额；不完整预测只有受限探索机会，已实现收益不能反复用于续额。
 Target、工作量和 session storage 仍独立有界。
+
+固定的 boundary 额度（空闲 50 ms，存在其他 runnable 请求时 10 ms）保护的是“小决策不应拖慢正在运行的
+请求”。长 prompt 的 exact identity verification 本身就可能超过这个额度；此时搜索以零额度开始，只能采用
+mandatory incumbent。为此，额度按本次决策的 stake 伸缩：
+
+\[
+Stake = J(incumbent) - \min_{c\ expandable} LowerBound(c),\qquad
+Window = \min\left(100\ ms,\ \frac{Stake}{20\cdot AffectedRequests}\right)
+\]
+
+Planner 在 identity/maximal incumbent 确定之后、搜索开始之前调用 `PlanningAllowance::reserve_for_stake`，
+保证从此刻起至少还有 `Window`。它与每一步搜索使用的经济规则相同（最多花费预计收益的 1/20，并由被暂停
+的请求分摊），只延长、不缩短额度；cancellation 与 control deadline 仍然立即终止 optional work。于是 75 s
+的 prefill 差额可以换取几十毫秒的搜索，而几毫秒的差额仍然只得到原有的 boundary 额度。
 
 Identity 与 root maximal correctness assessment 不因 optional 额度耗尽而取消。时间在 Program
 operation 之间检查，估计误差可造成单步越界；最终 seal 仍必须完成。因此预算只影响 cache quality，
@@ -1010,6 +1066,10 @@ Context cache disabled 时采用 root-only 语义：不读取或发布 inactive 
     saving。
 17. Candidate selection 不是资源预留；实际 capture target 必须在 frontier 到达后按当前 revision 重新
     证明完整物理终态。
+18. Optional 额度为零时的 incumbent 优先是可复用 source 的 maximal target；root maximal 只在没有更便宜的
+    可行 source 时被采用。
+19. In-flight prefix 等待只推迟 admission 决定，有 capture offer 与 cost-model deadline 两个解除条件，
+    不持有资源，也不替代 exact verification。
 
 ---
 

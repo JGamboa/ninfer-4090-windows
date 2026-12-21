@@ -33,6 +33,24 @@ struct PlanningAllowance {
                 .affected_requests = 1U + other_runnable};
     }
 
+    // The boundary limit keeps optional planning from delaying runnable requests over a decision
+    // that moves little work. When the candidates in hand differ by `stake_ns` of predicted
+    // machine work, the rule that prices every search step (spend at most 1/20 of the gain, shared
+    // by the requests the pause delays) also sizes the window: a prompt whose identity checks
+    // alone outlast the fixed limit otherwise reaches the search with nothing left and pays a
+    // full recomputation that milliseconds of planning would have avoided. The window counts from
+    // `now`, is capped, and never shortens the limit; cancellation and the control deadline still
+    // end it.
+    static constexpr std::uint64_t kStakeWindowCapNs = 100'000'000;
+
+    void reserve_for_stake(std::uint64_t now, std::uint64_t stake_ns) noexcept {
+        if (stake_ns == std::numeric_limits<std::uint64_t>::max()) { return; }
+        const std::uint64_t window =
+            std::min(kStakeWindowCapNs, stake_ns / 20U / std::max(1U, affected_requests));
+        const std::uint64_t elapsed = now > started_ns ? now - started_ns : 0;
+        limit_ns                    = std::max(limit_ns, elapsed + window);
+    }
+
     [[nodiscard]] std::uint64_t remaining(std::uint64_t now) const noexcept {
         if ((cancellation && cancellation->load(std::memory_order_relaxed)) ||
             now >= control_deadline_ns) {
