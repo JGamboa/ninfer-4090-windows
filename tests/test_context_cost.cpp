@@ -308,6 +308,19 @@ void test_resolution_and_atomic_upserts() {
                    measured.model.prefill.token_ns_q32 == 375'800'765'711'778,
                "measured bindings did not select their compiled prefill cost");
 
+        // Muse Glimmer on the RTX 4090: a 213,600-token root prefill measured 72 s. The estimate
+        // decides whether reuse is worth a pressure plan, so it has to stay near the measurement.
+        const auto muse = ninfer::runtime::resolve_context_machine_cost({
+            .hardware_class    = "nvidia-geforce-rtx-4090-sm89",
+            .prefill_signature = "cd5eb984d7551c4f342ba3fa03bbf69384b63633e15e5d75259d83468b644cf2",
+        });
+        const std::uint64_t muse_root_ns = muse.model.prefill_ns(
+            ninfer::runtime::make_prefill_work(0, 213'600, 0, 0, 1024));
+        expect(muse.summary.prefill_source == ninfer::ContextCostPresetSource::CompiledDefault &&
+                   muse.summary.transfer_source == ninfer::ContextCostPresetSource::GenericDefault &&
+                   muse_root_ns > 65'000'000'000ULL && muse_root_ns < 80'000'000'000ULL,
+               "Muse Glimmer 4090 prefill cost does not match its measurement");
+
         const ninfer::runtime::ContextCostIdentity unknown{
             .hardware_class    = "unmeasured-machine",
             .prefill_signature = "unmeasured-config-and-formats",
