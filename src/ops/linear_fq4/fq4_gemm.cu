@@ -6,6 +6,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <stdexcept>
+
 // Fractional-Q4 weight x INT8 activation GEMM on INT8 tensor cores (mma.m16n8k32.s8).
 //
 // Weight rows are the MMA M axis, tokens the N axis. The K order inside every 128-weight chunk is
@@ -233,8 +235,26 @@ __global__ void __launch_bounds__(32 * WM * WN * WK)
         }
     }
 
-    __nv_bfloat16* out = static_cast<__nv_bfloat16*>(args.out);
-    const __half* xs   = static_cast<const __half*>(args.x_scale);
+    // Output part of each 16-row tile (a tile never straddles a part boundary).
+    __nv_bfloat16* m_out[MT];
+    int m_rows[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        __nv_bfloat16* base = static_cast<__nv_bfloat16*>(args.out);
+        int begin           = 0;
+        int end             = args.parts > 1 ? args.part_end[0] : n;
+#pragma unroll
+        for (int p = 1; p < kFq4MaxParts; ++p) {
+            if (p < args.parts && m_row0[mt] >= args.part_end[p - 1]) {
+                base  = static_cast<__nv_bfloat16*>(args.part_out[p - 1]);
+                begin = args.part_end[p - 1];
+                end   = (p + 1 < args.parts) ? args.part_end[min(p, kFq4MaxParts - 2)] : n;
+            }
+        }
+        m_out[mt]  = base - begin;
+        m_rows[mt] = end - begin;
+    }
+    const __half* xs = static_cast<const __half*>(args.x_scale);
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
 #pragma unroll
@@ -248,7 +268,7 @@ __global__ void __launch_bounds__(32 * WM * WN * WK)
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     const int row = m_row0[mt] + gq + 8 * r;
-                    out[static_cast<std::size_t>(tok) * n + row] =
+                    m_out[mt][static_cast<std::size_t>(tok) * m_rows[mt] + row] =
                         __float2bfloat16_rn(f[mt][nt][2 * r + c] * sa);
                 }
             }
@@ -572,8 +592,10 @@ void launch_fq4_gemm(Fq4Route route, const Fq4GemmArgs& args, cudaStream_t strea
     case Fq4Route::Decode2: launch<1, 2, 1, 1, 8>(args, stream); return;
     case Fq4Route::Decode4: launch<1, 4, 1, 1, 4>(args, stream); return;
     case Fq4Route::Decode8: launch<1, 8, 1, 1, 4, false>(args, stream); return;
-    case Fq4Route::Mid: launch<2, 4, 4, 2, 1, false>(args, stream); return;
+    case Fq4Route::MidNarrow: launch<1, 4, 4, 1, 1>(args, stream); return;
+    case Fq4Route::Mid: launch<1, 4, 8, 1, 1>(args, stream); return;
     case Fq4Route::Prefill: {
+        if (args.parts > 1) { throw std::logic_error("fq4 prefill route has one output"); }
         // A 128x128 tile runs one CTA per SM. When its grid covers at most half of the SMs
         // (k/v projections, short chunks) the 64x64 tile, two CTAs per SM, quadruples the CTA
         // count; it moves twice the operand bytes per MAC, so the large tile wins beyond that.

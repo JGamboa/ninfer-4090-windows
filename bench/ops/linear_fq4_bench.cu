@@ -5,7 +5,7 @@
 // (quantize + GEMM). The achievable DRAM read bandwidth is measured with a plain streaming read
 // kernel over a buffer of the same size as the largest weight, in the same process.
 //
-//   ninfer_linear_fq4_bench [--t-sweep 1,2,4,8,...] [--repeat N] [--shape N,K]
+//   ninfer_linear_fq4_bench [--t-sweep 1,2,4,8,...] [--repeat N] [--shape N,K] [--in-graph]
 
 #include "ninfer/ops/linear_fq4.h"
 
@@ -14,6 +14,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,16 +63,45 @@ double achievable_read_gbs(cudaStream_t stream) {
     return static_cast<double>(bytes) / (t.median_us * 1e3);
 }
 
-// Same-payload control: plain streaming read of `bytes` bytes, cold L2, CUDA Graph replay.
-double control_read_us(DeviceBuffer& buf, std::size_t bytes, DeviceBuffer& flush,
-                       cudaStream_t stream, int repeat) {
-    DeviceBuffer sink(4);
+// --in-graph: time the launch as an interior node of a CUDA Graph, the way a decode round runs
+// it. An event-timed single-kernel graph also measures the start-up of the replay itself (10 to
+// 25 us on this card), which hides the kernel on 14..66 MB weights. `launch(stream, r)` is
+// captured `reps` times, each on its own copy of the weight planes (together larger than the L2,
+// so every copy is read from DRAM), and the replay time is divided by `reps`.
+bool g_in_graph = false;
+
+int in_graph_reps(std::size_t weight_bytes) {
+    if (!g_in_graph) { return 1; }
+    const std::size_t budget = 2ULL << 30;
+    return static_cast<int>(std::clamp<std::size_t>(budget / weight_bytes, 2, 16));
+}
+
+template <class Launch>
+bench::ColdTiming measure(Launch&& launch, int reps, DeviceBuffer& flush, cudaStream_t stream,
+                          int repeat) {
     bench::TimedGraph g;
     g.capture(stream, [&](cudaStream_t s) {
-        stream_read_kernel<<<128 * 8, 256, 0, s>>>(static_cast<const uint4*>(buf.p), bytes / 16,
-                                                   static_cast<unsigned*>(sink.p));
+        for (int r = 0; r < reps; ++r) { launch(s, r); }
     });
-    return bench::measure_cold_graph(g, flush, stream, 5, repeat).median_us;
+    bench::ColdTiming t = bench::measure_cold_graph(g, flush, stream, 5, repeat);
+    t.median_us /= reps;
+    t.min_us /= reps;
+    t.p95_us /= reps;
+    return t;
+}
+
+// Same-payload control: plain streaming read of `bytes` bytes, cold L2, CUDA Graph replay.
+double control_read_us(DeviceBuffer& buf, std::size_t bytes, int reps, DeviceBuffer& flush,
+                       cudaStream_t stream, int repeat) {
+    DeviceBuffer sink(4);
+    return measure(
+               [&](cudaStream_t s, int r) {
+                   stream_read_kernel<<<128 * 8, 256, 0, s>>>(
+                       static_cast<const uint4*>(buf.p) + static_cast<std::size_t>(r) * (bytes / 16),
+                       bytes / 16, static_cast<unsigned*>(sink.p));
+               },
+               reps, flush, stream, repeat)
+        .median_us;
 }
 
 struct Shape {
@@ -109,6 +139,8 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--shape") && i + 1 < argc) {
             const auto v = parse_list(argv[++i]);
             shapes       = {{"custom", v.at(0), v.at(1)}};
+        } else if (!std::strcmp(argv[i], "--in-graph")) {
+            g_in_graph = true;
         }
     }
     cudaStream_t stream = nullptr;
@@ -124,13 +156,17 @@ int main(int argc, char** argv) {
         const std::size_t code_bytes = static_cast<std::size_t>(sh.n) * sh.k / 2;
         const std::size_t so_bytes   = static_cast<std::size_t>(sh.n) * (sh.k / 256) * 4;
         // Mildly varied non-zero payloads: exact values do not affect timing.
-        DeviceBuffer codes(code_bytes);
+        const int reps = in_graph_reps(code_bytes + so_bytes);
+        DeviceBuffer codes(code_bytes * reps);
         codes.fill(0x5a);
-        DeviceBuffer so(so_bytes);
+        DeviceBuffer so(so_bytes * reps);
         so.fill(0x3c);
-        ops::Fq4Weight w{codes.p, so.p, sh.n, sh.k};
+        const auto weight = [&](int r) {
+            return ops::Fq4Weight{static_cast<const std::uint8_t*>(codes.p) + code_bytes * r,
+                                  static_cast<const std::uint8_t*>(so.p) + so_bytes * r, sh.n, sh.k};
+        };
         // The control streams the code plane only; scale it by the scale/offset plane share.
-        const double ctrl_us = control_read_us(codes, code_bytes, flush, stream, repeat) *
+        const double ctrl_us = control_read_us(codes, code_bytes, reps, flush, stream, repeat) *
                                static_cast<double>(code_bytes + so_bytes) /
                                static_cast<double>(code_bytes);
 
@@ -146,15 +182,14 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             // Cold L2, CUDA Graph replay (removes host launch overhead from the event interval).
-            bench::TimedGraph gemm_graph;
-            gemm_graph.capture(stream, [&](cudaStream_t s) { ops::linear_fq4(act, w, ot, s); });
-            const auto gemm = bench::measure_cold_graph(gemm_graph, flush, stream, 5, repeat);
+            const auto gemm = measure(
+                [&](cudaStream_t s, int r) { ops::linear_fq4(act, weight(r), ot, s); }, reps,
+                flush, stream, repeat);
             DeviceBuffer ws2(ops::linear_fq4_workspace_capacity_bytes(sh.k, t));
             DeviceArena arena2(DeviceSpan{ws2.p, ws2.bytes});
-            bench::TimedGraph e2e_graph;
-            e2e_graph.capture(stream,
-                              [&](cudaStream_t s) { ops::linear_fq4(xt, w, ot, arena2, s); });
-            const auto e2e = bench::measure_cold_graph(e2e_graph, flush, stream, 5, repeat);
+            const auto e2e = measure(
+                [&](cudaStream_t s, int r) { ops::linear_fq4(xt, weight(r), ot, arena2, s); },
+                reps, flush, stream, repeat);
 
             const double gbs  = static_cast<double>(code_bytes + so_bytes) / (gemm.median_us * 1e3);
             const double tops = 2.0 * sh.n * sh.k * t / (gemm.median_us * 1e-6) / 1e12;

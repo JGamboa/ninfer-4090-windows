@@ -155,7 +155,64 @@ void linear_fq4(const Int8Activation& act, const Fq4Weight& w, Tensor& out, cuda
     args.n            = w.n;
     args.k            = k;
     args.tokens       = t;
-    detail::launch_fq4_gemm(detail::select_fq4_route(w.n, k, t), args, stream);
+    detail::launch_fq4_gemm(detail::select_fq4_route(w.n, t), args, stream);
+}
+
+void linear_fq4_split(const Int8Activation& act, const Fq4Weight& w,
+                      std::span<Tensor* const> outs, cudaStream_t stream) {
+    static_assert(kLinearFq4MaxParts == detail::kFq4MaxParts);
+    static_assert(kLinearFq4PartRowAlign == detail::kFq4SplitRowAlign);
+    const std::int32_t k = act.q.ne[0];
+    const std::int32_t t = act.q.ne[1];
+    validate_activation(act, k, t);
+    require(w.k == k, "weight K does not match activation K");
+    require(aligned16(w.codes) && aligned16(w.scale_offset), "weight planes must be 16-byte aligned");
+    require(!outs.empty() && outs.size() <= static_cast<std::size_t>(kLinearFq4MaxParts),
+            "split needs 1..4 outputs");
+    std::int32_t rows = 0;
+    for (const Tensor* out : outs) {
+        require(out != nullptr && out->ne[0] > 0 && out->ne[0] % kLinearFq4PartRowAlign == 0 &&
+                    is_plain(*out, DType::BF16, out->ne[0], t),
+                "every split output must be contiguous BF16 [N_p,T] with N_p a multiple of 128");
+        rows += out->ne[0];
+    }
+    require(rows == w.n, "split output rows must add up to N");
+
+    detail::Fq4GemmArgs args{};
+    args.xq        = static_cast<const std::int8_t*>(act.q.data);
+    args.x_scale   = act.scale.data;
+    args.group_sum = static_cast<const std::int32_t*>(act.group_sum.data);
+    args.k         = k;
+    args.tokens    = t;
+    const auto* codes        = static_cast<const std::uint8_t*>(w.codes);
+    const auto* scale_offset = static_cast<const std::uint32_t*>(w.scale_offset);
+    const detail::Fq4Route route = detail::select_fq4_route(w.n, t);
+    if (route == detail::Fq4Route::Prefill) {
+        // The shared-memory tile has one output matrix: one launch per row range.
+        args.parts = 1;
+        std::size_t begin = 0;
+        for (const Tensor* out : outs) {
+            args.codes        = codes + begin * static_cast<std::size_t>(k / 2);
+            args.scale_offset = scale_offset + begin * static_cast<std::size_t>(k / 256);
+            args.out          = out->data;
+            args.n            = out->ne[0];
+            detail::launch_fq4_gemm(detail::select_fq4_route(args.n, t), args, stream);
+            begin += static_cast<std::size_t>(out->ne[0]);
+        }
+        return;
+    }
+    args.codes        = codes;
+    args.scale_offset = scale_offset;
+    args.out          = outs[0]->data;
+    args.n            = w.n;
+    args.parts        = static_cast<std::int32_t>(outs.size());
+    std::int32_t end  = outs[0]->ne[0];
+    for (std::size_t p = 1; p < outs.size(); ++p) {
+        args.part_end[p - 1] = end;
+        args.part_out[p - 1] = outs[p]->data;
+        end += outs[p]->ne[0];
+    }
+    detail::launch_fq4_gemm(route, args, stream);
 }
 
 std::size_t linear_fq4_workspace_capacity_bytes(std::int32_t k, std::int32_t max_tokens) {

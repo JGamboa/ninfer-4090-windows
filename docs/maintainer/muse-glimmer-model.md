@@ -271,11 +271,10 @@ qualified without a Program or artifact. Per layer (`muse_layer`), hidden state 
 
 1. `n = rmsnorm(x, input_norm, eps = 1e-5, unit_offset)`; one `quantize_activation_int8(n)` shared
    by the four projections.
-2. `q, k, v, gate = linear_fq4(act, W)` into four separate contiguous buffers. They are separate
-   because `muse_qk_prepare`/`muse_attention` need contiguous `[128, heads, T, B]` operands; a
-   fused QKVG weight would need a de-interleaving copy. This is the only place that decides it
-   (`MuseLayerWeights`): switching to a fused weight means changing `muse_layer` and the binder,
-   nothing else.
+2. `q, k, v, gate = linear_fq4_split(act, qkvg)`: one GEMM over the attention parent (rows `[q; k;
+   v; gate]`) that delivers each row range into its own contiguous `[128, heads, T, B]` buffer,
+   which is what `muse_qk_prepare`/`muse_attention` consume (no de-interleaving copy). The four
+   unfused weights are also accepted. `MuseLayerWeights` is the only place that decides it.
 3. `muse_qk_prepare` (weightless QK norm, q * 3.87, RoPE on sliding layers only, cache write), then
    `muse_attention` (window 2048 / global, gate fused in the epilogue).
 4. `y = linear_fq4(attention_out, o)`, `rmsnorm(y, post_attention_norm, eps = 1e-8, unit_offset)`,
@@ -312,8 +311,8 @@ Muse runs inside the shared Qwen3.5 Program (`TextContext`); there is no separat
   (use `text/final_hidden`), `text/final_norm` and per layer the four norms, q/k/v/gate (use
   `mixer_input`), o (use `attention/gated_output`), mlp gate/up (use `ffn_input`) and down (use
   `mlp/product`), every projection as `FQ4_G256_FP16` (exact format). `Parameters` fills
-  `TextParameters::muse_layers` (`MuseLayerWeights`); the fused `gate_up` weight is prepared when
-  the gate and up rows are adjacent in one parent object, otherwise the unfused pair runs.
+  `TextParameters::muse_layers` (`MuseLayerWeights`); the fused `gate_up` and `qkvg` weights are prepared
+  when their rows are adjacent in one parent object, otherwise the unfused weights run.
 - Planning (`planning/startup.cpp`): the Muse workspace is the embedding gather matrix, the
   layer scratch (`muse_text_workspace_bytes`: max of the sliding and global layer need at the
   chunk width and the envelope's `max_visible_keys`) and the final hidden plus the head scratch.
@@ -392,8 +391,9 @@ MiB, workspace 236 MiB).
 
 The B=1 decode ceiling from weight bytes (13.4 GiB at 1008 GB/s) is about 63-75 tok/s; the
 measured 52.3 tok/s is 83 % of the 63 tok/s figure. Prefill is bound by the INT8 fq4 GEMMs.
-Remaining decode headroom (not done): fused QKVG weight along N, norm + INT8-quantize fusion,
-PDL between the small kernels of a layer.
+With the elementwise fusions and the fused q/k/v/gate projection the same run decodes at 59.8
+tok/s. A kernel trace of a decode round shows no idle time between the kernels of a layer, so
+PDL has nothing to recover.
 
 ### Not verified (program)
 
@@ -769,6 +769,32 @@ fits next to 5 GB of other software only with `--device-state-slots 0` and an ex
 or `--device-state-slots 1`, or `--max-context` 40960 and above (3.24 GB), startup fails with
 "runtime reservation ... bytes available". On an otherwise idle 24 GB card there is ample room for
 `--max-context 65536` (3.31 GB at K=15) with four lanes.
+
+The tables above predate the wide-decode work of 2026-12-20 (32-token fq4 GEMM tiles for 33..255
+columns, one GEMM for q/k/v/gate, one attention CTA per SM for verify blocks, vectorized drafter
+top-16, the 6656-wide RMSNorm route) and were not re-measured. Measured for that work on an idle
+4090 through `ninfer-serve` (`--max-context 16384`, INT4 KV, `--device-state-slots 0`, eight
+different chat and code-writing prompts, 768 new tokens each, medians; before = the same tree
+without those five changes):
+
+| lanes x K (verify columns) | round time before -> after | aggregate decode tok/s before -> after |
+|---|---|---|
+| 4 x K=7 (32) | 22.6 -> 21.4 ms | 432 -> 464 |
+| 3 x K=15 (48) | 28.2 -> 23.7 ms | 358 -> 468 |
+| 4 x K=15 (64) | 30.3 -> 23.9 ms | 390 -> 447 |
+| 8 x K=7 (64) | 30.3 -> 24.1 ms | 669 -> 772 |
+
+Round time is tokens per round divided by the per-request decode rate and does not depend on the
+generated text; the aggregate does (the changes reorder FP32 sums, so greedy outputs diverge at
+near ties and the accepted length of a given prompt moves by up to 20 % in either direction; on
+the fixed token sequences of `ninfer_muse_spec_equivalence_test` the accepted length and the
+verify-versus-reference logit error are unchanged). A 64-column round now costs 1.12x a 32-column
+one instead of 1.34x, so K=15 no longer pays 1.3x the round time of K=7 with four lanes. One lane
+(`ninfer`, 3.9k- and 15k-token prompts, 256 new tokens, round time): K=7 21.2 -> 20.5 ms and
+21.8 -> 20.4 ms, K=15 22.1 -> 20.9 ms and 22.7 -> 21.4 ms; plain decode 58.7 -> 59.7 tok/s. A
+DFlash2 round at K=7 is now 15.0 ms of target fq4 weight stream (at 915 GB/s), 2.5 ms of drafter
+weight stream (its second `lm_head` pass is 0.73 ms of it), about 1.1 ms of fused norm / quantize
+/ SwiGLU kernels, 0.9 ms of attention and 0.3 ms of everything else.
 
 Decisions: `embedding_norm=false` (raw gathered embedding) is the default and was confirmed by an
 A/B on the three prompts at K=7 (raw vs normed acceptance length 2.95 vs 2.78 chat, 7.98 vs 7.82

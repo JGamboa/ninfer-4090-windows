@@ -139,6 +139,7 @@ void check_conv(const char* op, const Tensor& x, const Tensor& base, const Tenso
 
 constexpr int kTopkThreads = 256;
 constexpr int kTop         = 16;
+constexpr int kTopkBatch   = 4; // 16-byte loads in flight per thread
 
 struct Candidate {
     float score;
@@ -158,6 +159,7 @@ __global__ void __launch_bounds__(kTopkThreads)
     __shared__ int warp_id[kTopkThreads / 32];
     __shared__ int warp_owner[kTopkThreads / 32];
     __shared__ int winner;
+    __shared__ float group_floor[kTopkThreads / 16];
     const __nv_bfloat16* column = logits + static_cast<std::int64_t>(blockIdx.x) * rows;
 
     float s[kTop];
@@ -167,9 +169,68 @@ __global__ void __launch_bounds__(kTopkThreads)
         s[p]  = -INFINITY;
         id[p] = INT_MAX;
     }
-    for (int i = threadIdx.x; i < valid; i += kTopkThreads) {
-        const float v = __bfloat162float(column[i]);
-        if (v > s[kTop - 1]) { // ids ascend per thread, so ties never displace an earlier id
+    const auto bits_at = [&](int i) {
+        return static_cast<std::uint32_t>(*reinterpret_cast<const std::uint16_t*>(column + i));
+    };
+    // The column is read as 16-byte vectors (8 logits) with kTopkBatch of them in
+    // flight per thread: thread t owns vectors t, t + 256, ...; the unaligned lead goes to thread
+    // 0 before its vectors and the tail to the thread that would own the next vector, so every
+    // thread visits its ids in ascending order.
+    const int lead = min(
+        valid, static_cast<int>(((16u - (reinterpret_cast<std::uintptr_t>(column) & 15u)) & 15u) >> 1));
+    const int vectors = (valid - lead) >> 3;
+    const auto scan   = [&](bool sample, auto&& visit) {
+        if (threadIdx.x == 0 && !sample) {
+            for (int i = 0; i < lead; ++i) { visit(__uint_as_float(bits_at(i) << 16), i); }
+        }
+        for (int j = threadIdx.x; j < vectors; j += kTopkBatch * kTopkThreads) {
+            uint4 raw[kTopkBatch];
+#pragma unroll
+            for (int u = 0; u < kTopkBatch; ++u) {
+                const int ju = min(j + u * kTopkThreads, vectors - 1);
+                raw[u]       = *reinterpret_cast<const uint4*>(column + lead + 8 * ju);
+            }
+#pragma unroll
+            for (int u = 0; u < kTopkBatch; ++u) {
+                const int ju = j + u * kTopkThreads;
+                if (ju >= vectors) { break; }
+                const std::uint32_t words[4] = {raw[u].x, raw[u].y, raw[u].z, raw[u].w};
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    visit(__uint_as_float(((words[e >> 1] >> (16 * (e & 1))) & 0xffffu) << 16),
+                          lead + 8 * ju + e);
+                }
+            }
+            if (sample) { break; }
+        }
+        if (threadIdx.x == vectors % kTopkThreads && !sample) {
+            for (int i = lead + 8 * vectors; i < valid; ++i) {
+                visit(__uint_as_float(bits_at(i) << 16), i);
+            }
+        }
+    };
+
+    // A lower bound of the 16th largest logit from the first kTopkBatch vectors of every thread
+    // (about 4 % of a Muse column): the maxima of the 16 half-warps are 16 different elements, so
+    // at least 16 elements are >= the smallest of them (-inf when a half-warp saw nothing, which
+    // admits everything).
+    float group_max = -INFINITY;
+    scan(true, [&](float v, int) { group_max = fmaxf(group_max, v); });
+#pragma unroll
+    for (int offset = 8; offset >= 1; offset >>= 1) {
+        group_max = fmaxf(group_max, __shfl_xor_sync(0xffffffffu, group_max, offset));
+    }
+    if ((threadIdx.x & 15) == 0) { group_floor[threadIdx.x >> 4] = group_max; }
+    __syncthreads();
+    float floor_value = group_floor[0];
+#pragma unroll
+    for (int i = 1; i < kTopkThreads / 16; ++i) { floor_value = fminf(floor_value, group_floor[i]); }
+
+    // The pass over the column: only the elements at or above the bound (under 1 % of a column of
+    // distinct values) enter the per-thread sorted lists. Ids ascend per thread, so a tie never
+    // displaces an earlier id.
+    scan(false, [&](float v, int i) {
+        if (v >= floor_value && v > s[kTop - 1]) {
 #pragma unroll
             for (int p = kTop - 1; p >= 1; --p) {
                 if (v > s[p - 1]) {
@@ -185,7 +246,7 @@ __global__ void __launch_bounds__(kTopkThreads)
                 id[0] = i;
             }
         }
-    }
+    });
 #pragma unroll
     for (int p = 0; p < kTop; ++p) {
         list_score[threadIdx.x][p] = s[p];

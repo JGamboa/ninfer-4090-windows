@@ -25,8 +25,11 @@ conversion: for every `(n,g)` pack `weight_scale[n,g]` and `weight_offset[n,g]` 
 `uint32(scale_bits) | uint32(offset_bits) << 16`. Both planes are dense, unpadded and must be
 16-byte aligned; no runtime repacking happens. Row order is whatever the model chooses (the
 checkpoint's half-split q/k row order is a model concern). Concatenating several projections along
-`N` (for example gate and up, or q/k/v/gate) is allowed and amortizes launch and ramp overhead;
-the Op only sees `N`.
+`N` (for example gate and up, or q/k/v/gate) is allowed: the Op only sees `N`, and one launch
+keeps every SM on the weight stream where a 256-row projection alone occupies 16 of them.
+`linear_fq4_split` runs such a parent as one GEMM and writes consecutive row ranges (multiples of
+128 rows, at most four) into separate dense `[N_p,T]` outputs; a CTA's row tile never straddles a
+range, so the kernel only selects the output base per 16-row tile.
 
 ### INT8 activation (`ops::Int8Activation`)
 
@@ -73,10 +76,14 @@ to `sum_k W[n,k] x[k,t]`.
   group the INT32 accumulator is zeroed and folded into FP32 as above. The decode routes read
   their fragments straight from global memory (no shared memory staging) and double buffer the
   group fragments in registers.
-* Routes (private, by `T` and problem size): `T<=8`, `<=16`, `<=32` use 16 rows x 8*NT tokens per
-  CTA with 8, 8, 4 warps splitting K (reduced through shared memory); `33<=T<=64` with
-  `N*K < 2^26` uses NT=8. The decode routes (and `T<=64` on large `N*K`) keep the register-only
-  design above (128 rows x 64 tokens, 8 warps of 32 x 32).
+* Routes (private, by `T` and `N`): `T<=8`, `<=16`, `<=32` use 16 rows x 8*NT tokens per
+  CTA with 8, 8, 4 warps splitting K (reduced through shared memory). `33<=T<256` (wide decode:
+  several lanes of a DFlash2 verify round, and prefill tails) uses 32-token tiles: 128 rows x 32
+  tokens per CTA, 8 warps of 16 rows x 32 tokens over the whole K, group fragments double
+  buffered in registers; the token tiles of one row tile are adjacent in the grid, so the weight
+  rows come from DRAM once and from L2 for the other token tiles. With fewer than 2048 rows a
+  128-row tile leaves most SMs without a CTA: `T<=64` then keeps 16 rows x 64 tokens with 4 warps
+  splitting K, and `65<=T<256` uses 64 rows x 32 tokens.
 * Prefill route (`fq4_gemm_tiled_kernel`, large `T`): 128 rows x 128 tokens per CTA, 8 warps
   (2 x 4, each 64 rows x 32 tokens), full K per CTA. A double-buffered cp.async pipeline stages one
   256-weight group per stage in shared memory: 128 bytes of A per row and 256 bytes of B per token
@@ -114,6 +121,10 @@ offsets, scale at the FP16 floor 2^-24), decode them independently into FP64, an
   (token mixes include outlier channels, an all-zero token and a one-hot token), worst pointwise
   0.86 of the cap. The two-step and convenience routes agree bit for bit.
 * the whole output is checked for unwritten (NaN-prefilled) elements and for writes past the end.
+* `linear_fq4_split` against the same FP64 dot, part by part (rows on both sides of every part
+  boundary are always compared; each part buffer has its own guard): the attention parent
+  8704x6656 as `[4096, 256, 256, 4096]` for `T` in {1,5,9,17,33,64,65,200,300} (every register
+  route and the per-range prefill launches), 512x512 as `[128, 384]` and a single part.
 
 Shapes (N x K): 4096x6656 (q_proj / attention gate), 256x6656 (k_proj / v_proj), 6656x4096
 (o_proj), 19968x6656 (mlp gate / up), 6656x19968 (mlp down), 202048x6656 (lm_head, partial last
@@ -149,27 +160,45 @@ development; the table is from an idle-GPU run (8% utilization at start).
 | mlp down 6656x19968 | 93 (735) | 94 | 99 | 141 | 458 (297) | 1592 (342) |
 | lm_head 202048x6656 | 745 (930) | 758 | 781 | 840 | 4011 (343) | 16309 (338) |
 
-* Decode (`T<=32`): all shapes run at 99..113% of the same-payload streaming control; lm_head
-  reaches 930 GB/s (>= the 1 GiB streaming control, i.e. at the achievable bandwidth). The 66 MB
-  MLP matrices take 92-99 us (about 735 GB/s, 80% of 910): 14-20 us of ramp/tail overhead
-  independent of the kernel configuration (nine CTA/prefetch variants tested on `T=1` all gave
-  the same time within 2%). The 14 MB attention matrices run at 26 us (about 530 GB/s), again at
-  the control. Latency curve is flat inside each route; the seams are 32->33 (+17..30%, route
-  change to the wider token tile) and 64->65 on the small shapes (q_proj 38 -> 49 us, k_proj
-  16 -> 42 us because 128-row tiles leave 2..32 CTAs).
-* Estimated weight-read time per decoded token from these op times (52 layers of q, k, v, gate,
-  o, gate+up as two launches, down, plus lm_head): about 19.9 ms (50 tok/s) at T=1 versus the
-  15.4 ms (65 tok/s) bound at 910 GB/s for 14 GB. Most of the gap is per-launch ramp on 14-66 MB
-  matrices; concatenating q/k/v/gate and gate/up along `N` in the converter and overlapping
-  adjacent launches (PDL / graphs) are the levers, not this kernel.
-* Prefill (`T>=256`, shared-memory tiled route), T=1024: q_proj 436, o_proj 347, gate/up 468,
+* The table above is event-timed around a one-kernel graph replay, which also measures the
+  start-up of the replay (10 to 25 us on this card and driver). That start-up, not a kernel ramp
+  or tail, is the "14-20 us per launch" seen on the 14..66 MB matrices: inside a decode round the
+  same kernels have no such cost. `--in-graph` times the launch as an interior node of one graph
+  (2..16 back-to-back launches on separate copies of the weight planes, together larger than the
+  L2) and matches the per-kernel times of an nsys trace of a real decode round within 2%:
+
+  | shape (in graph, us) | T=1 | T=8 | T=16 | T=32 | T=33 | T=64 | T=128 | T=255 | control |
+  |---|---|---|---|---|---|---|---|---|---|
+  | q_proj 4096x6656 | 17.4 | 17.6 | 18.5 | 18.9 | 21.4 | 22.1 | 23.9 | 42.5 | 19.7 |
+  | k_proj 256x6656 | 4.4 | 4.5 | 4.9 | 6.9 | 10.1 | 11.7 | 15.0 | 14.9 | 3.1 |
+  | o_proj 6656x4096 | 17.5 | 17.7 | 18.0 | 18.8 | 18.5 | 18.6 | 26.7 | 49.3 | 19.7 |
+  | mlp gate/up 19968x6656 | 75.2 | 75.5 | 76.9 | 77.8 | 84.5 | 85.8 | 105.6 | 202.9 | 76.6 |
+  | mlp down 6656x19968 | 76.5 | 78.9 | 79.6 | 81.3 | 88.3 | 89.1 | 119.4 | 222.1 | 76.6 |
+  | lm_head 202048x6656 | 759 | 762 | 764 | 769 | 795 | 789 | 1061 | 2018 | 744 |
+
+  `T<=32` is at the DRAM bandwidth (94..113% of the same-payload streaming control, 800..910
+  GB/s). In a real decode round (nsys, `T=1`) the fq4 GEMMs take 15.0 ms for the 13.7 GB they
+  read, 915 GB/s: decode time beyond that is the elementwise kernels between them (RMSNorm,
+  quantization, attention), not the weight stream.
+* Wide decode (`33<=T<=64`, several lanes of a DFlash2 verify round) costs 0..16% over `T<=32`
+  (second token tile: the weight rows are re-read from L2 and the MMA work doubles). The previous
+  routes (16 rows x 64 tokens with K split, and 128 rows x 64 tokens with 32 x 32-token warps and
+  no prefetch) took 27.5 / 30.5 / 106.1 / 132.0 / 805 us at `T=64` for q / o / gate-up / down /
+  lm_head and 40.6 / 27.1 / 106 / 120 at `T=128`, i.e. `T=64` is now 20% / 39% / 19% / 33% faster.
+  An ncu trace of the register-only tile at `T=64` shows the SMs 31% busy, the tensor pipe at 8%
+  of its peak and the warps waiting on global loads: the limit is the number of load requests the
+  L1/LSU serves (two 16-byte activation loads per 32 weights per warp), not the MMA rate, so
+  tiles that give a warp more tokens per weight byte (64-token warp tiles, deeper register
+  prefetch, more CTAs per SM with a short weight ring) were all slower than 32-token tiles with
+  one CTA per SM. Shared-memory staging of a 64 x 64 tile (the prefill kernel instantiated at
+  that size) ties on the large shapes and loses on `T` that is not a multiple of 64.* Prefill (`T>=256`, shared-memory tiled route), T=1024: q_proj 436, o_proj 347, gate/up 468,
   down 375 TOPS INT8-equivalent (2*N*K*T / time), against 298 / 296 / 329 / 328 for the previous
   register-only 128x64 tile; the pure-MMA ceiling measured on this card is about 680 TOPS. A
   diagnostic build without the group fold, without the cp.async issue, and without the CTA
   barrier gave +0%, +4% and +8% on gate/up, so the remaining gap is mostly pipeline structure
   (one barrier per group, one CTA per SM). Wave quantization costs the 6656-row shapes at
   `T=1024` (416 CTAs on 128 SMs); `--prefill-chunk 2048` removes most of it. For `65<=T<256` the
-  register-only 128x64 tile is faster than the 128-token tile (measured crossover about 200), so
+  register-only tile is faster than the 128-token tile (measured crossover about 200), so
   the shared-memory route starts at `T=256`.
 * Prefill at `T=2048` (current kernel): q_proj 452, o_proj 412, gate/up 476-490, down 426 TOPS
   (o_proj 394 and down 408 before the row split); k_proj/v_proj 275 TOPS (24 us) with the 64 x 64 tile against 112 TOPS (59 us)
@@ -186,7 +215,7 @@ development; the table is from an idle-GPU run (8% utilization at start).
 * Quantization kernel: BF16 `[K,T]` -> INT8 costs about 3..7 us per call at decode and about 12 us at T=512
   (the `e2e_us` column of the benchmark minus the GEMM time).
 
-Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N]`.
+Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N] [--in-graph]`.
 
 ## Not done
 
@@ -194,9 +223,11 @@ Benchmark: `ninfer_linear_fq4_bench [--t-sweep ...] [--shape N,K] [--repeat N]`.
   `fq4_g256_fp16` / `fq4_row_k256_v1`; [Muse Glimmer model](muse-glimmer-model.md)): `ops::fq4_weight`
   adapts a bound `Weight` to `Fq4Weight`, `ops::linear()` dispatches the qtype (A8 policies only) and
   `ops::embedding()` gathers fq4 rows. The Op itself still takes `Fq4Weight` planes directly.
-* No concatenated-N API. Interleaving the gate and up rows in the converter would let the GEMM
+* Concatenated-N is `linear_fq4_split` (one launch, several output matrices). Interleaving the gate and up rows in the converter would let the GEMM
   epilogue apply SwiGLU and skip the 2N-row BF16 intermediate (about 2% of a prefill); it needs a
   re-conversion.
 * The post-MLP residual + norm is not chained into the next layer's norm + quantize (crosses the
   layer boundary; about 0.5%).
+* The shared-memory prefill route has one output matrix; `linear_fq4_split` launches it once per
+  row range.
 * Only sm_89 was built or run; the kernel uses plain `mma.sync` and is valid on sm_80+.

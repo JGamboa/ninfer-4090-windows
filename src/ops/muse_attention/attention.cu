@@ -12,6 +12,11 @@ namespace {
 constexpr int kMaxSplits       = 512;
 constexpr int kMinKeysPerSplit = 32;
 constexpr int kTargetCtas      = 512; // ~4 resident CTAs per SM on a 128-SM device
+// A speculative verify block (5..16 columns per row, up to 64 columns) runs the 8-warp tile: one
+// CTA per SM. More key splits only add partial-result traffic for the reduce kernel.
+constexpr int kWideDecodeColumns   = 8;
+constexpr int kWideDecodeMaxTokens = 64;
+constexpr int kWideDecodeCtas      = 128;
 
 template <int QT, MuseKvStorage Storage, bool Direct>
 void launch_kernel(const MuseAttnArgs& args, dim3 grid, cudaStream_t stream) {
@@ -70,7 +75,9 @@ MuseAttentionPlan muse_attention_plan(std::uint32_t window, std::int32_t tokens,
     const std::uint32_t span =
         window > 0 ? std::min<std::uint32_t>(max_keys, window + plan.tile_columns - 1) : max_keys;
     const std::int64_t base_ctas = static_cast<std::int64_t>(plan.tiles) * 2 * batch;
-    const std::int64_t target    = kTargetCtas;
+    const bool wide_decode =
+        plan.tile_columns == kWideDecodeColumns && tokens <= kWideDecodeMaxTokens;
+    const std::int64_t target     = wide_decode ? kWideDecodeCtas : kTargetCtas;
     const std::int64_t want_split = (target + base_ctas - 1) / base_ctas;
     const std::int64_t by_keys    = std::max<std::int64_t>(1, span / kMinKeysPerSplit);
     plan.nsplit = static_cast<std::int32_t>(

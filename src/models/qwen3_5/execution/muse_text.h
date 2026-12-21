@@ -33,8 +33,9 @@ struct MuseLayerGeometry {
 
 // Logical parameters of one layer. This struct is the single place that decides how the
 // checkpoint's projections are grouped:
-//  - q, k, v and gate are separate weights: the Ops need contiguous [128,heads,T,B] operands, so
-//    a concatenated QKVG projection would require a de-interleaving copy. The shared INT8
+//  - q, k, v and gate are fused (rows q, k, v, gate of one parent) when `qkvg.codes` is set: one
+//    GEMM reads the parent and delivers each row range into its own contiguous [128,heads,T,B]
+//    operand (linear_fq4_split). Otherwise the four separate weights are used. The shared INT8
 //    activation is quantized once for all four.
 //  - gate and up are fused (rows [0,I) gate, [I,2I) up) when `gate_up.codes` is set, else the two
 //    separate weights are used. SwiGLU reads the fused output through strided views.
@@ -48,6 +49,7 @@ struct MuseLayerWeights {
     ops::Fq4Weight k;
     ops::Fq4Weight v;
     ops::Fq4Weight gate;
+    ops::Fq4Weight qkvg;
     ops::Fq4Weight o;
     ops::Fq4Weight gate_up;
     ops::Fq4Weight mlp_gate;

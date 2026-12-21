@@ -151,7 +151,14 @@ Complete contracts are in the header; the load-bearing decisions are:
   at one split per 32 visible keys (window span for sliding layers). Each CTA writes
   `(m, l, acc)` for its rows to the workspace; a second kernel merges the splits per row (one
   block per row, 256 threads), applies the gate and writes BF16. `nsplit==1` (typical for prefill
-  tiles) writes the final result directly with no workspace.
+  tiles) writes the final result directly with no workspace. A speculative verify block (5..16
+  columns per row, at most 64) runs the 8-warp tile, and its target is 128 CTAs, one per SM:
+  every further split adds a 64 KB partial per CTA for the reduce kernel without adding
+  throughput. In a DFlash2 round at a 4k-token context (nsys, per layer, attention + reduce, us):
+  K=7 sliding 9.5 + 5.6 -> 9.5 + 4.1 and global INT4 20.9 + 5.6 -> 9.5 + 4.1; K=15 sliding
+  13.0 + 8.3 -> 12.4 + 5.2 and global 23.9 + 8.3 -> 12.4 + 5.2; at 15k tokens the K=7 global layer
+  goes 33.9 + 5.7 -> 12.6 + 4.3. 64 or 256 CTAs are slower in total at every one of these points,
+  and the single-warp `T=1` tile keeps the 512-CTA target (128 CTAs: 6.3 against 6.0 us).
 - **Sliding vs global** differ only in the key range of a tile, `[max(0,p_first-window+1), p_last]`,
   the per-key mask, and the address function (`slot = p mod R` vs block-table page).
 - Chosen by measurement (T=1 decode, 128K context): 16-key tiles (32-key tiles were 25% slower on
