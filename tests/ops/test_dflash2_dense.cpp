@@ -169,6 +169,10 @@ int main() {
     failures += run_topk(202048, 200000, 15, 13u, true); // trailing rows excluded
     failures += run_topk(4096, 4096, 3, 14u, true);
     failures += run_topk(64, 16, 2, 15u, false); // valid_rows == 16
+    // columns that start off a 16-byte boundary, with a partial last vector
+    failures += run_topk(4099, 4093, 5, 16u, true);
+    failures += run_topk(20011, 20011, 4, 17u, true);
+    failures += run_topk(21, 19, 3, 18u, true); // shorter than one aligned vector plus head
     std::cout << (failures ? "FAIL" : "OK") << " dflash2_dense\n";
     return failures ? 1 : 0;
 }
