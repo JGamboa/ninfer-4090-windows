@@ -528,7 +528,11 @@ public:
         if (manager_transaction != program_transaction) {
             throw std::logic_error("capture observes inconsistent transaction ownership");
         }
-        if (program_transaction) {
+        // A capture is also not reservable while an admitted lane still reads the StateImage it
+        // was forked from (its first step closes that Fork). The Engine steps such lanes before
+        // any prefill that could reach a capture frontier, but a decode or verify row of another
+        // lane can still offer one; the optional capture is skipped then instead of failing.
+        if (program_transaction || program.has_unsettled_state_fork()) {
             // The skipped frontier is unknown here; nothing this lane still owes may be awaited.
             active_[lane.value].in_flight.clear();
             program.skip_capture(std::move(offer));

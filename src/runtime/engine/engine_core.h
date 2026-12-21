@@ -2402,7 +2402,8 @@ private:
                         !resource_transition_open && !slots_[lane]->capture_pending;
                 }
                 const std::optional<std::uint32_t> prefill_lane =
-                    scheduler_.select_prefill_lane(prefill_runnable_lanes);
+                    scheduler_.select_prefill_lane(prefill_runnable_lanes,
+                                                   instance_.program->has_unsettled_state_fork());
                 const bool prefill_runnable = prefill_lane.has_value();
                 // Rounds and time owed to the decoding lanes belong to a prefill step; with none
                 // running, or no lane left to decode, the debt is void.

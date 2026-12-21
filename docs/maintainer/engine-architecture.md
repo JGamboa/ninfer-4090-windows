@@ -393,6 +393,9 @@ Scheduler 保证：
   它在其他 lane 输出流中造成的停顿；没有 decode-ready request 时运行完整 chunk。缩短的 step 只是
   把一个名义 prefill unit 分成几次执行：unit 边界、capture frontier 和 service-work 记账（每个
   unit 一个 quantum）不变；
+- 某个已 admit 的 lane 仍读取其 Fork 来源的 StateImage 时（`has_unsettled_state_fork()`；它的
+  第一个 step 才关闭这个 Fork），尚未运行过 step 的 prefill 先于所有已运行过的 prefill：capture 不能
+  在 Fork 未结算时 reserve，否则另一个 lane 到达的 capture frontier 只能被跳过，等待该前缀的请求会各自重算；
 - `prefill_chunk` 为 0 时取模型的 scheduling profile（目前所有模型都是 1024；Muse Glimmer 上 2048 只快约 4%，却占用 4 lanes 时约 142K token 的 KV 容量；
   `program/planning/scheduling_profile.h`），workspace 按解析后的值规划；
 - decode round 包含所有且仅包含当前 decode-ready requests；
