@@ -323,8 +323,12 @@ int run_valid_columns_case(MuseKvStorage storage, int base) {
 // ---- attention conformance ---------------------------------------------------------------
 // boundary=true: q is zeroed (uniform softmax) and V is huge exactly around the sliding-window
 // edge, so a one-key off-by-one in either direction changes the output by O(1).
+// edges=true exercises the operand ranges of the integer-code INT4 route (and, with the same
+// data, the BF16 routes): K groups with zero span, with a tiny span on a large mean (large stored
+// offset) and all-zero groups; |V| in the hundreds; query rows that are sharply peaked on one
+// key, have one dominant dimension, are 1e-3 small or exactly zero.
 int run_attention_case(const std::string& label, MuseKvStorage storage, const std::vector<int>& ctx,
-                       int T, bool dense_check, bool boundary = false) {
+                       int T, bool dense_check, bool boundary = false, bool edges = false) {
     const int B       = static_cast<int>(ctx.size());
     const bool global = storage != MuseKvStorage::SlidingRingBF16;
     const int window  = global ? 0 : kWindow;
@@ -344,6 +348,22 @@ int run_attention_case(const std::string& label, MuseKvStorage storage, const st
                     tv[static_cast<std::size_t>(pp) * 256 + i] =
                         bf16_to_f32(f32_to_bf16(((pp % 3) - 1 + 0.25F * (i % 5)) * 1000.0F));
         }
+        if (edges) {
+            auto& tk = tokens.back().k;
+            auto& tv = tokens.back().v;
+            for (int pp = 0; pp < total[b]; ++pp)
+                for (int h = 0; h < 2; ++h) {
+                    const std::size_t base = (static_cast<std::size_t>(pp) * 2 + h) * 128;
+                    for (int i = 0; i < 32; ++i) {
+                        tk[base + i]      = (pp + h) % 2 ? 5.0F : -3.0F;
+                        tk[base + 32 + i] = 4.0F + 2.0e-2F * static_cast<float>((i * 7 + pp) % 11);
+                        if (pp % 3 == 0) tk[base + 64 + i] = 0.0F;
+                    }
+                }
+            for (auto& x : tv) x *= 300.0F;
+            round_to_bf16(tk);
+            round_to_bf16(tv);
+        }
         for (int first = 0; first < ctx[b];) {
             const int n = std::min(2048, ctx[b] - first);
             prepare_chunk(cache, b, !global, tokens[b], first, n, nullptr);
@@ -355,6 +375,43 @@ int run_attention_case(const std::string& label, MuseKvStorage storage, const st
     }
 
     if (boundary) cuda_check(cudaMemset(q_dev.p, 0, q_dev.bytes), "zero q");
+    if (edges) {
+        std::mt19937 qrng(99);
+        std::normal_distribution<float> qn(0.0F, 1.0F);
+        for (int b = 0; b < B; ++b) {
+            std::vector<float> q = tokens[b].q;
+            q.erase(q.begin(), q.begin() + static_cast<std::size_t>(ctx[b]) * 4096);
+            for (int t = 0; t < T; ++t)
+                for (int h = 0; h < 32; ++h) {
+                    float* row = &q[(static_cast<std::size_t>(t) * 32 + h) * 128];
+                    const int kind = (h + t) % 5;
+                    if (kind == 0) { // peaked on one visible key of this KV head
+                        const int key = static_cast<int>(qrng() % static_cast<unsigned>(ctx[b] + t + 1));
+                        const float* kk = &tokens[b].k[(static_cast<std::size_t>(key) * 2 + h / 16) * 128];
+                        double ss = 0;
+                        for (int d = 0; d < 128; ++d) ss += static_cast<double>(kk[d]) * kk[d];
+                        const float inv = static_cast<float>(3.87 / std::sqrt(ss / 128.0 + 1e-5));
+                        for (int d = 0; d < 128; ++d) row[d] = kk[d] * inv;
+                    } else if (kind == 1) { // one dominant dimension
+                        for (int d = 0; d < 128; ++d) row[d] = 0.02F * qn(qrng);
+                        row[(h * 37 + t) % 128] = 40.0F;
+                    } else if (kind == 2) { // tiny row: nearly uniform softmax
+                        for (int d = 0; d < 128; ++d) row[d] = 4.0e-3F * qn(qrng);
+                    } else if (kind == 3) { // exactly zero
+                        for (int d = 0; d < 128; ++d) row[d] = 0.0F;
+                    } else { // ordinary normalized-scale row
+                        for (int d = 0; d < 128; ++d) row[d] = 3.87F * qn(qrng);
+                    }
+                }
+            round_to_bf16(q);
+            DeviceBuffer staged = to_device_bf16(q);
+            cuda_check(cudaMemcpy(static_cast<std::uint8_t*>(q_dev.p) +
+                                      static_cast<std::size_t>(b) * T * 4096 * 2,
+                                  staged.p, static_cast<std::size_t>(T) * 4096 * 2,
+                                  cudaMemcpyDeviceToDevice),
+                       "edge q");
+        }
+    }
     std::mt19937 rng(4242);
     std::normal_distribution<float> nd(0.0F, 2.0F);
     std::vector<float> gate(static_cast<std::size_t>(T) * B * 4096);
@@ -693,6 +750,21 @@ int main(int argc, char** argv) {
         }
     }
 
+    std::puts("muse_attention operand-range edges (integer-code INT4 route and BF16 routes)");
+    for (const auto st : {MuseKvStorage::SlidingRingBF16, MuseKvStorage::PagedBF16,
+                          MuseKvStorage::PagedInt4G32}) {
+        std::vector<std::pair<int, int>> shapes = {{0, 1},   {0, 8},    {31, 8},    {33, 16},
+                                                   {700, 3}, {3000, 16}, {0, 300},  {5000, 600}};
+        if (!quick) shapes.push_back({40000, 2048});
+        for (auto [ctx, T] : shapes) {
+            failures += run_attention_case(std::string(name_of(st)) + " edges ctx=" +
+                                               std::to_string(ctx) + " T=" + std::to_string(T),
+                                           st, {ctx}, T, false, false, true);
+        }
+        failures += run_attention_case(std::string(name_of(st)) + " edges B=4 ctx={5,2048,3000,7000} T=16",
+                                       st, {5, 2048, 3000, 7000}, 16, false, false, true);
+    }
+
     std::puts("muse_attention prefill chunks");
     for (const auto st : {MuseKvStorage::SlidingRingBF16, MuseKvStorage::PagedBF16,
                           MuseKvStorage::PagedInt4G32}) {
@@ -700,7 +772,11 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int, int>> shapes = {{0, 1},    {0, 9},    {0, 100},   {0, 2048},
                                                    {1, 17},   {2047, 5},  {2048, 129}, {2040, 2048},
                                                    {5000, 1000}, {5000, 2048}};
-        if (g) shapes.push_back({40000, 300});
+        if (g) {
+            shapes.push_back({40000, 300});
+            // Long global contexts: many key stages per row and the 8-column tile of a full chunk.
+            if (!quick) shapes.push_back({100000, 2048});
+        }
         for (auto [ctx, T] : shapes) {
             if (quick && T == 2048 && ctx != 0) continue;
             failures += run_attention_case(std::string(name_of(st)) + " prefill ctx=" + std::to_string(ctx) +

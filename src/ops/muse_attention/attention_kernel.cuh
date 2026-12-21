@@ -98,6 +98,14 @@ __device__ __forceinline__ std::uint32_t pack_operand(float lo, float hi) {
     return Fp16 ? pack_f16(lo, hi) : pack_bf16(lo, hi);
 }
 
+// 2^x by the hardware approximation (about 2 ulp, 2^-inf = 0). The build does not use fast-math,
+// so exp2f would expand to the correctly rounded software sequence, which dominated the softmax.
+__device__ __forceinline__ float muse_ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+    return y;
+}
+
 // ---- BF16 tiles: cp.async, K tile 32 keys x 16 chunks followed by V -------------------------
 template <MuseKvStorage Storage, int Threads, int KT>
 __device__ __forceinline__ void muse_issue_tile_bf16(const MuseKvDevice& kv, int row, int head,
@@ -194,6 +202,72 @@ __device__ __forceinline__ void muse_store_int4_regs(const MuseInt4Regs<Threads,
             }
             *reinterpret_cast<uint4*>(dst + w * 8) = make_uint4(out[0], out[1], out[2], out[3]);
         }
+    }
+}
+
+// Finishes one CTA: normalizes, applies the sigmoid gate and writes BF16 (Direct), or writes the
+// (m, l, acc) partials of its rows for the reduce kernel.
+template <int QT, int MT, bool Direct>
+__device__ __forceinline__ void muse_attention_epilogue(const MuseAttnArgs& a, float (&acc)[MT][16][4],
+                                                        float (&m_run)[MT][2], float (&l_run)[MT][2],
+                                                        int b, int h, int tile, int split, int c0,
+                                                        int warp, int g, int tig) {
+    const int T = a.tokens;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float l = l_run[mt][half];
+            l += __shfl_xor_sync(0xffffffffu, l, 1);
+            l += __shfl_xor_sync(0xffffffffu, l, 2);
+            l_run[mt][half] = l;
+        }
+
+    if constexpr (Direct) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const int col = c0 + warp * MT + mt;
+            if (col >= T) continue;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int head  = h * 16 + g + 8 * half;
+                const float l   = l_run[mt][half];
+                const float inv = l > 0.0F ? 1.0F / l : 0.0F;
+                const std::int64_t base =
+                    ((static_cast<std::int64_t>(b) * T + col) * 32 + head) * 128;
+#pragma unroll
+                for (int nd = 0; nd < 16; ++nd) {
+                    const int d = nd * 8 + 2 * tig;
+                    const float2 gt = __bfloat1622float2(
+                        *reinterpret_cast<const __nv_bfloat162*>(a.gate + base + d));
+                    const float s0 = 1.0F / (1.0F + expf(-gt.x));
+                    const float s1 = 1.0F / (1.0F + expf(-gt.y));
+                    *reinterpret_cast<std::uint32_t*>(a.out + base + d) =
+                        pack_bf16(acc[mt][nd][half * 2] * inv * s0,
+                                  acc[mt][nd][half * 2 + 1] * inv * s1);
+                }
+            }
+        }
+    } else {
+        const int ntiles = gridDim.x;
+        constexpr int Rows = 16 * QT;
+        const std::int64_t part =
+            ((static_cast<std::int64_t>(b) * ntiles + tile) * 2 + h) * a.nsplit + split;
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int rl = (warp * MT + mt) * 16 + g + 8 * half;
+                if (tig == 0) {
+                    a.ws_m[part * Rows + rl] = m_run[mt][half];
+                    a.ws_l[part * Rows + rl] = l_run[mt][half];
+                }
+                float* dst = a.ws_acc + (part * Rows + rl) * 128;
+#pragma unroll
+                for (int nd = 0; nd < 16; ++nd)
+                    *reinterpret_cast<float2*>(dst + nd * 8 + 2 * tig) =
+                        make_float2(acc[mt][nd][half * 2], acc[mt][nd][half * 2 + 1]);
+            }
     }
 }
 
@@ -351,27 +425,45 @@ __launch_bounds__(MuseMmaShape<QT>::kThreads) __global__ void muse_attention_ker
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             float mx[2] = {-CUDART_INF_F, -CUDART_INF_F};
+            // A stage whose keys are all visible to this column (every stage but the causal
+            // front, the range end and the window edge) needs no per-key mask.
+            const bool open = kb + KT <= range_end && kb + KT - 1 <= pq[mt] &&
+                              (a.window == 0 || pq[mt] - kb < a.window);
+            if (open) {
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
+                for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int kp  = kb + nt * 8 + 2 * tig + j;
-                    const bool ok = kp < range_end && kp <= pq[mt] &&
-                                    (a.window == 0 || pq[mt] - kp < a.window);
-#pragma unroll
-                    for (int half = 0; half < 2; ++half) {
-                        const float v = ok ? s[mt][nt][half * 2 + j] * a.scale_log2 : -CUDART_INF_F;
-                        s[mt][nt][half * 2 + j] = v;
-                        mx[half]                = fmaxf(mx[half], v);
+                    for (int e = 0; e < 4; ++e) {
+                        const float v = s[mt][nt][e] * a.scale_log2;
+                        s[mt][nt][e]  = v;
+                        mx[e >> 1]    = fmaxf(mx[e >> 1], v);
                     }
-                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int kp  = kb + nt * 8 + 2 * tig + j;
+                        const bool ok = kp < range_end && kp <= pq[mt] &&
+                                        (a.window == 0 || pq[mt] - kp < a.window);
+#pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            const float v =
+                                ok ? s[mt][nt][half * 2 + j] * a.scale_log2 : -CUDART_INF_F;
+                            s[mt][nt][half * 2 + j] = v;
+                            mx[half]                = fmaxf(mx[half], v);
+                        }
+                    }
+            }
             float alpha[2];
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 1));
                 mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 2));
-                const float m_new = fmaxf(m_run[mt][half], mx[half]);
-                alpha[half]       = m_new == -CUDART_INF_F ? 1.0F : exp2f(m_run[mt][half] - m_new);
+                const float m_old = m_run[mt][half];
+                const float m_new = fmaxf(m_old, mx[half]);
+                const bool dead   = m_new == -CUDART_INF_F;
+                alpha[half]       = m_new > m_old ? muse_ex2(m_old - m_new) : 1.0F;
                 m_run[mt][half]   = m_new;
                 float lsum        = 0.0F;
 #pragma unroll
@@ -379,17 +471,20 @@ __launch_bounds__(MuseMmaShape<QT>::kThreads) __global__ void muse_attention_ker
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         float& v = s[mt][nt][half * 2 + j];
-                        v        = m_new == -CUDART_INF_F ? 0.0F : exp2f(v - m_new);
+                        v        = dead ? 0.0F : muse_ex2(v - m_new);
                         lsum += v;
                     }
                 l_run[mt][half] = l_run[mt][half] * alpha[half] + lsum;
             }
+            // The running maximum of a row rarely moves after its first stages.
+            if (alpha[0] != 1.0F || alpha[1] != 1.0F) {
 #pragma unroll
-            for (int nd = 0; nd < 16; ++nd) {
-                acc[mt][nd][0] *= alpha[0];
-                acc[mt][nd][1] *= alpha[0];
-                acc[mt][nd][2] *= alpha[1];
-                acc[mt][nd][3] *= alpha[1];
+                for (int nd = 0; nd < 16; ++nd) {
+                    acc[mt][nd][0] *= alpha[0];
+                    acc[mt][nd][1] *= alpha[0];
+                    acc[mt][nd][2] *= alpha[1];
+                    acc[mt][nd][3] *= alpha[1];
+                }
             }
 #pragma unroll
             for (int kq = 0; kq < NKQ; ++kq) {
@@ -420,62 +515,8 @@ __launch_bounds__(MuseMmaShape<QT>::kThreads) __global__ void muse_attention_ker
         }
     }
 
-    // ---- epilogue ----
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            float l = l_run[mt][half];
-            l += __shfl_xor_sync(0xffffffffu, l, 1);
-            l += __shfl_xor_sync(0xffffffffu, l, 2);
-            l_run[mt][half] = l;
-        }
-
-    if constexpr (Direct) {
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int col = c0 + warp * MT + mt;
-            if (col >= T) continue;
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int head  = h * 16 + g + 8 * half;
-                const float l   = l_run[mt][half];
-                const float inv = l > 0.0F ? 1.0F / l : 0.0F;
-                const std::int64_t base =
-                    ((static_cast<std::int64_t>(b) * T + col) * 32 + head) * 128;
-#pragma unroll
-                for (int nd = 0; nd < 16; ++nd) {
-                    const int d = nd * 8 + 2 * tig;
-                    const float2 gt = __bfloat1622float2(
-                        *reinterpret_cast<const __nv_bfloat162*>(a.gate + base + d));
-                    const float s0 = 1.0F / (1.0F + expf(-gt.x));
-                    const float s1 = 1.0F / (1.0F + expf(-gt.y));
-                    *reinterpret_cast<std::uint32_t*>(a.out + base + d) =
-                        pack_bf16(acc[mt][nd][half * 2] * inv * s0,
-                                  acc[mt][nd][half * 2 + 1] * inv * s1);
-                }
-            }
-        }
-    } else {
-        const int ntiles = gridDim.x;
-        const std::int64_t part =
-            ((static_cast<std::int64_t>(b) * ntiles + tile) * 2 + h) * a.nsplit + split;
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int rl = (warp * MT + mt) * 16 + g + 8 * half;
-                if (tig == 0) {
-                    a.ws_m[part * Rows + rl] = m_run[mt][half];
-                    a.ws_l[part * Rows + rl] = l_run[mt][half];
-                }
-                float* dst = a.ws_acc + (part * Rows + rl) * 128;
-#pragma unroll
-                for (int nd = 0; nd < 16; ++nd)
-                    *reinterpret_cast<float2*>(dst + nd * 8 + 2 * tig) =
-                        make_float2(acc[mt][nd][half * 2], acc[mt][nd][half * 2 + 1]);
-            }
-    }
+    muse_attention_epilogue<QT, MT, Direct>(a, acc, m_run, l_run, b, h, tile, split, c0, warp, g,
+                                            tig);
 }
 
 // Merges the split partials of one (tile, kv head, batch, row) and applies the sigmoid gate.
@@ -511,7 +552,7 @@ __launch_bounds__(256) __global__ void muse_attention_reduce_kernel(MuseAttnArgs
     float lloc = 0.0F;
     for (int s = tid; s < a.nsplit; s += 256) {
         const float ms = a.ws_m[(part0 + s) * Rows + r];
-        const float w  = ms == -CUDART_INF_F ? 0.0F : exp2f(ms - gm);
+        const float w  = ms == -CUDART_INF_F ? 0.0F : muse_ex2(ms - gm);
         weights[s]     = w;
         lloc += a.ws_l[(part0 + s) * Rows + r] * w;
     }

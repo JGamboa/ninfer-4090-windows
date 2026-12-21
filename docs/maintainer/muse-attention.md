@@ -126,12 +126,29 @@ Complete contracts are in the header; the load-bearing decisions are:
   `window=0` is global, otherwise sliding; the storage and window must agree (ring <-> window>0).
   The `envelope.max_keys` promise sizes the split-KV workspace
   (`muse_attention_workspace_capacity_bytes`).
-- Numerics: Q/K/V and P enter the tensor cores as BF16 (BF16 caches) or FP16 (INT4 profile:
-  dequantized K/V and P in FP16, Q converted BF16->FP16), always with FP32 accumulation and FP32
-  online softmax; output rounded once to BF16 after the gate. FP16 was chosen for the INT4 profile
-  because it keeps 3 more mantissa bits than BF16 and dequantizes with packed `hfma2`
-  (`fma(code, scale, offset*scale)`: two FP16 roundings of the product terms, below the INT4 grid's
-  own error unless `|offset*scale|` is more than ~2^10 grid steps).
+- Numerics, generic kernel (BF16 caches; INT4 profile with 1-4 query columns per CTA): Q/K/V and
+  P enter the tensor cores as BF16 (BF16 caches) or FP16 (INT4 profile: dequantized K/V and P in
+  FP16, Q converted BF16->FP16), always with FP32 accumulation and FP32 online softmax; output
+  rounded once to BF16 after the gate. FP16 was chosen for the INT4 profile because it keeps 3 more
+  mantissa bits than BF16 and dequantizes with packed `hfma2` (`fma(code, scale, offset*scale)`:
+  two FP16 roundings of the product terms, below the INT4 grid's own error unless `|offset*scale|`
+  is more than ~2^10 grid steps).
+- Numerics, integer-code kernel (INT4 profile, 8 query columns per CTA: prefill chunks and
+  speculative verify blocks; section 5.1): K is never dequantized. Q is a 16-bit integer per
+  element with one FP32 scale per query row (`amax/32767`), the dot products with the 4-bit codes
+  are exact in INT32, and `scale`/`offset` of each 32-dim group are applied in FP32, so the logit
+  differs from the exact product of the stored operands only by the Q quantization: at most
+  `2^-16 * max|q_row| * sum_d |k_d| * scale` (about 1e-4 nat for RMS-normalized operands, below
+  the FP16 conversion error of the generic INT4 route). V is dequantized to FP16 as before; P is
+  normalized to the stage maximum of its row and `P V` is accumulated in FP16 over one 64-key stage,
+  then folded into the FP32 accumulator with the stage weight. The FP16 stage sum is the only
+  operand-range restriction: `sum over one stage of |P' V| < 65504`, guaranteed for `|V| < 1023`
+  (`v_proj` outputs are 2-3 orders of magnitude below it). Both kernels evaluate the softmax in the
+  log2 domain with the hardware `ex2.approx` (2 ulp).
+  Measured against the FP64 oracle (section 6, relative L2 of the BF16 output over the INT4 cases
+  with 8-column tiles): 1.6e-3..1.8e-3, against 1.9e-3..2.4e-3 for the generic FP16 route on the
+  same cases; the BF16 output rounding alone is about 1.7e-3. An 8-bit Q was measured at +3%
+  throughput and not pursued, so there is no approximate route.
 
 ## 5. Kernel plan (as built)
 
@@ -165,13 +182,44 @@ Complete contracts are in the header; the load-bearing decisions are:
   INT4 and equal on BF16), a ~512-CTA target (256: INT4 90 us vs 59 us; 1024: 61 us), and 2 warps
   with one m-tile each for T=2 (one warp with two m-tiles was 1.75x slower on INT4).
 
-Alternatives considered and not built: SIMT FMA kernels (a complete one was built first as a
+Alternative considered and not built: SIMT FMA kernels (a complete one was built first as a
 correctness baseline: 5-10x slower and compute-bound even at T=1, because 16 query rows x 128 dims
-is 16 FLOP/byte at BF16 and 51 FLOP/byte at INT4); integer-code MMA for INT4 (accumulate the raw
-codes per 32-dim group and apply `scale`/`offset` on the S accumulator, which removes the dequant
-ALU work entirely; see section 8).
+is 16 FLOP/byte at BF16 and 51 FLOP/byte at INT4).
 
-## 6. Qualification (`ninfer_muse_attention_test`, 231 cases, all pass)
+### 5.1 Integer-code INT4 kernel (`attention_int4_kernel.cuh`)
+
+The 8-column tile of the INT4 profile (prefill chunks, speculative verify blocks) runs a separate
+kernel with the same grid, split-KV and epilogue as the generic one:
+
+- **S = Q K^T on the codes.** One quantization group (32 dims) is exactly the K extent of one
+  `mma.sync.m16n8k32` INT8 MMA: `q.k = sum_g scale_g * (sum_d q_d code_d + offset_g * sum_d q_d)`.
+  Q is held as two INT8 planes (high byte signed, low byte unsigned); per (m-tile, n-tile, group)
+  the kernel issues `s8.u8`, shifts the INT32 accumulator by 8, issues `u8.u8`, and applies
+  `offset * qsum` and `scale` with two FP32 FMAs. The MMA k index is permuted (`k = 4 tig + j` is
+  dim `8 tig + 2j`, `k = 16 + 4 tig + j` is dim `8 tig + 2j + 1`) so that one 32-bit word of the
+  stored code bytes splits into both B registers with a mask and a shift; the stored byte order is
+  unchanged. K codes are staged with `cp.async` (80 B key stride, conflict-free word reads), K
+  meta is register-staged and widened to FP32.
+- **O += P V in FP16.** V is register-staged and dequantized to FP16 as in the generic kernel;
+  `mma.sync.m16n8k16` with FP16 accumulate runs at twice the FP32-accumulate rate. P is `2^(s - mx)`
+  with `mx` the stage maximum of the row, so its largest element is 1 and the stage sum carries
+  full FP16 precision; the stage result is folded with `2^(mx - m_run)`.
+- **Stage** = 64 keys, double-buffered, one barrier per stage, 8 warps x 2 m-tiles, one CTA per SM
+  (240 registers per thread).
+
+Measured alternatives (T=2048 chunk at 63488 / 260096 context, TFLOP/s; adopted: 192 / 181):
+32-key stage 180 / 171; 128-key stage 209 / 189 in one run but with mixed results over the
+other shapes and twice the shared memory, not adopted; `offset * qsum` as a third integer MMA
+instead of an FMA: equal; an 8-bit Q (no low plane, which would need its own numerical criterion):
++3%, so the exact 16-bit route is the only one; FP32-accumulate `P V`: 155; half of the warps
+running S/P/F one stage behind so that tensor-core and ALU phases of the two warps of a scheduler
+alternate: 176 / 164 (255 registers and spills); Q MMAs interleaved with the previous stage's
+`P V` MMAs inside each warp: 156 / 151. The kernel is limited by the tensor pipe (ncu: 46% of the
+samples on the MMA instructions with `math` stall, 3% barrier), not by memory: removing every load
+after the first stage gains 12-17%. For 1-4 query columns the integer route is not used: at T=1
+it equals the generic kernel (both DRAM-bound) and at T=4 it is 25-65% slower (16/32-key stages).
+
+## 6. Qualification (`ninfer_muse_attention_test`, all cases pass)
 
 Oracle: test-owned FP64 evaluation of the full formulas; cache bytes are decoded by a test-owned
 INT4/FP16/BF16 decoder; cache memory is initialized to NaN patterns so any read outside the
@@ -193,11 +241,17 @@ populated key set fails; the output buffer is guarded and checked finite everywh
 - Prefill chunks (T x ctx): ring and paged: (1,0), (9,0), (100,0), (2048,0), (17,1), (5,2047),
   (129,2048), (2048,2040), (1000,5000), (2048,5000), plus (300,40000) for global; 13 sampled
   columns incl. 8/16-column tile edges plus 12 random ones, heads {0,15,16,31}.
+- Operand-range edges (all three storages; they target the integer-code route): K groups that
+  are constant, that have a large offset over a tiny span, and that are exactly zero; V scaled by
+  300; query rows peaked on one key, dominated by one dimension, tiny (4e-3), exactly zero and
+  ordinary. T x ctx: (1,0), (8,0), (8,31), (16,33), (3,700), (16,3000), (300,0), (600,5000),
+  (2048,40000), and B=4 x T=16 with contexts {5, 2048, 3000, 7000}. Global prefill also runs
+  (2048,100000).
 - Workspace capacity over an interval bounds every exact-T capacity.
 
 Not run: Compute Sanitizer; CUDA-Graph capture of the Ops other than through the benchmark (the
 benchmark replays `muse_attention` from a Graph); B>3 and T>8 with B>1 combinations; contexts
-beyond 131072 (benchmark) / 40000 (oracle); contexts needing positions > 2^24.
+beyond 1046528 (benchmark) / 100000 (oracle); contexts needing positions > 2^24.
 
 ## 7. Performance (RTX 4090, cold L2, Graph replay of the public Op)
 
@@ -224,9 +278,21 @@ B=4/8 at T=1 reach 88%/91% (BF16, 32K) and 73%/80% (INT4, 32K). Sliding ring (wi
 context): 12.3 us at T=1 (B=1), 18.4 us at B=4, 27.6 us at B=8; with 39 sliding layers this is
 ~0.5 ms/token at B=1.
 
-Prefill (T=2048 chunk, B=1), TFLOP/s of causal attention FLOPs: ring 58 (ctx 0) / 77 (ctx 8192+);
-global BF16 61 / 84 / 92 (ctx 0/8192/32768); global INT4 69 / 97 / 102. The 2048-token chunk at
-32768 context costs 12.3 ms/layer (BF16) or 11.1 ms (INT4).
+Prefill (T=2048 chunk, B=1), TFLOP/s of causal attention FLOPs (ms per layer):
+
+| context | ring | global BF16 | global INT4 |
+|---:|---|---|---|
+| 0 | 79 | 83 | 127 |
+| 14336 | 103 (0.67) | 116 (4.4) | 194 (2.7) |
+| 63488 | 103 (0.67) | 125 (17.3) | 183 (11.8) |
+| 260096 | 103 (0.67) | 122 (71.8) | 181 (48.3) |
+| 1046528 | 103 (0.67) | 123 (286) | 182 (194) |
+
+The INT4 column is the integer-code kernel of section 5.1; the generic FP16 route it replaces
+measured 115 / 124 / 123 / 122 TFLOP/s at 14336 / 63488 / 260096 / 1046528 (288 ms per layer at
+1M). Speculative verify blocks on the INT4 profile (B=4, us per layer, generic -> integer-code):
+T=8 at 4096 / 16384 / 131072 context 36.9 / 91.1 / 590 -> 30.7 / 63.5 / 364; T=16 60.4 / 161 /
+1117 -> 46.1 / 112 / 676. The decode table above is unchanged by it (T=1 at 1046528: 375 us).
 
 ## 8. Integration notes and what is not done
 
@@ -238,11 +304,8 @@ Not implemented here (out of the requested scope or not verified):
    `DeviceKVPagePoolSpec` with the four planes of section 3.3; the sliding ring needs a Muse-shaped
    `CyclicKVCache` (BF16 V, 2 heads, `R>=window+T-1`, lane snapshots for prefix reuse). Neither the
    storage enum, `paged_kv_storage`, the capacity calculator nor the context cache were changed.
-3. **Integer-code INT4 path (optional speed-up)**: store the 4 groups' codes in lane-fragment order
-   and run the S MMA on exact integer codes with per-group scale/offset applied on the accumulator;
-   it removes the dequant ALU work and the FP16 rounding, and should move INT4 T=1..4 toward the DRAM
-   bound (70% at T=1/128K today). It changes the on-cache byte order, so it is a layout decision to
-   take once, before the pool is wired up.
+3. **Integer-code INT4 path (done for the 8-column tile)**: section 5.1. It needed no change of
+   the on-cache byte order.
 4. **Masked tails (done)**: a speculative verify block whose tail is not live repeats the last live
    position, so `muse_qk_prepare` takes an optional `params.valid_columns` (I32 [B]) and skips the
    cache write of columns `t >= valid_columns[b]` (q is still normalized; attention is unchanged
@@ -250,7 +313,7 @@ Not implemented here (out of the requested scope or not verified):
    `test_muse_attention.cpp` ("muse_qk_prepare valid_columns": masked 6-column call equals the
    5-column call on ring, paged BF16 and paged INT4 at several ring offsets, plus a control showing
    the unmasked duplicate overwrites the live column) and T = 12, 16 attention cases.
-5. **Prefill speed**: 60-100 TFLOP/s is near the 4090 FP32-accumulate tensor peak; no FP16-accumulate
-   variant was tried (it is a numerics change).
+5. **Prefill speed**: the BF16 routes (sliding ring, paged BF16) are at 105-115 TFLOP/s with FP32
+   accumulation; an FP16-accumulate `P V` for them was not built.
 6. Contexts above 2^24 positions are rejected; 1M-token (model limit) paged addressing uses 32-bit
-   `position>>6` and 64-bit element offsets and was benchmarked only to 131072.
+   `position>>6` and 64-bit element offsets; benchmarked to 1046528, oracle-qualified to 100000.
