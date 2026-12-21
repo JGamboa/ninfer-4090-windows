@@ -343,11 +343,15 @@ Program::progress_context_transaction(runtime::CancellationFlagView cancellation
 
 void Program::finalize_context_transaction() noexcept { impl_->finalize_context_transaction(); }
 
+bool Program::has_unsettled_state_fork() const noexcept {
+    return impl_->has_unsettled_state_fork();
+}
 bool Program::has_context_transaction() const noexcept { return impl_->has_context_transaction(); }
 
 PrefillProgress Program::advance_prefill(SequenceHandle sequence,
-                                         runtime::ExecutionTiming* failed_timing) {
-    return impl_->advance_prefill(sequence, failed_timing);
+                                         runtime::ExecutionTiming* failed_timing,
+                                         std::uint32_t step_limit) {
+    return impl_->advance_prefill(sequence, failed_timing, step_limit);
 }
 
 CaptureAssessment

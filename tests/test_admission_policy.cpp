@@ -180,9 +180,11 @@ int main() {
                           !scheduler.should_attempt_admission(true, true, false, false, true) &&
                           scheduler.choose_execution(true, false, false, 0) == ExecutionAction::Decode,
                       "admission and GPU-unit fairness gates changed");
-    scheduler.set_prefill_lane(0);
+    // A staged prefill no longer closes admission; the per-candidate prefill gate decides.
+    scheduler.add_prefill(0, 200000);
     failures +=
-        check(!scheduler.should_attempt_admission(true, true, true, true, false) &&
+        check(scheduler.should_attempt_admission(true, true, true, true, false) &&
+                  !scheduler.should_attempt_admission(true, true, true, false, false) &&
                   scheduler.choose_execution(true, true, false, 1) == ExecutionAction::Decode &&
                   scheduler.choose_execution(true, true, true, 0) == ExecutionAction::Prefill,
               "prefill/decode alternation changed");
@@ -208,7 +210,160 @@ int main() {
                               Sched::decode_rounds_after_prefill(1024, 1024, 1024) == 1024,
                           "decode rounds owed after a prefill step changed");
     }
-    scheduler.clear_prefill_lane(0);
+    scheduler.remove_prefill(0);
+
+    {
+        // Prefill gate: hot requests always start beside a prefill; a cold one only when no
+        // cold prefill is staged, or when it is at least four times shorter than what the staged
+        // cold prefill has left and it would be the second.
+        using namespace ninfer::runtime;
+        Scheduler gate;
+        failures += check(Scheduler::is_hot(kHotPrefillTokens) &&
+                              !Scheduler::is_hot(kHotPrefillTokens + 1) &&
+                              gate.prefill_gate_admits(214000),
+                          "an idle prefill gate refused a cold request");
+        gate.add_prefill(0, 214000);
+        failures += check(gate.prefill_gate_admits(0) && gate.prefill_gate_admits(4096) &&
+                              gate.prefill_gate_admits(40000) && gate.prefill_gate_admits(53500) &&
+                              !gate.prefill_gate_admits(53501) && !gate.prefill_gate_admits(214000),
+                          "prefill gate beside one cold prefill changed");
+        gate.on_prefill_step(0, 100000, 0);
+        failures += check(!gate.prefill_gate_admits(40000) && gate.prefill_gate_admits(28500),
+                          "prefill gate did not follow the remaining cold suffix");
+        gate.add_prefill(1, 20000);
+        failures += check(!gate.prefill_gate_admits(4097) && gate.prefill_gate_admits(4096) &&
+                              gate.prefill_count() == 2,
+                          "prefill gate admitted a third cold prefill");
+        gate.add_prefill(2, 512);
+        failures += check(!gate.prefill_gate_admits(4097) && gate.prefill_gate_admits(1),
+                          "a hot prefill changed the cold prefill gate");
+
+        // Step order: the shortest prefill and the oldest alternate, so a hot suffix runs at
+        // once and the oldest prompt keeps every other step.
+        std::array<bool, ninfer::kMaximumConcurrency> runnable{};
+        runnable[0] = runnable[1] = runnable[2] = true;
+        failures += check(gate.select_prefill_lane(runnable) == 2U,
+                          "the shortest prefill did not run first");
+        gate.on_prefill_step(2, 256, 1000);
+        failures += check(gate.select_prefill_lane(runnable) == 0U,
+                          "the oldest prefill did not get the step after a younger one");
+        gate.on_prefill_step(0, 2048, 1000);
+        failures += check(gate.select_prefill_lane(runnable) == 2U,
+                          "the shortest prefill did not resume after the oldest ran");
+        gate.on_prefill_step(2, 256, 1000);
+        gate.remove_prefill(2);
+        failures += check(gate.select_prefill_lane(runnable) == 0U, "oldest prefill lost its turn");
+        gate.on_prefill_step(0, 2048, 1000);
+        failures += check(gate.select_prefill_lane(runnable) == 1U,
+                          "second cold prefill did not alternate with the oldest");
+        // A lane whose capture is pending is not runnable; the others keep going.
+        runnable[1] = false;
+        failures += check(gate.select_prefill_lane(runnable) == 0U,
+                          "a non-runnable prefill blocked the runnable one");
+        runnable[0] = false;
+        failures += check(!gate.select_prefill_lane(runnable).has_value(),
+                          "a prefill step was selected with no runnable lane");
+        // No starvation: with a hot prefill always staged, the oldest still runs every other
+        // step until it completes.
+        Scheduler fair;
+        fair.add_prefill(0, 8 * 2048);
+        std::array<bool, ninfer::kMaximumConcurrency> both{};
+        both[0] = both[1] = true;
+        std::uint32_t oldest_steps = 0;
+        std::uint32_t total_steps  = 0;
+        fair.add_prefill(1, 4096);
+        while (fair.is_prefill_lane(0) && total_steps < 64) {
+            const auto lane = fair.select_prefill_lane(both);
+            if (!lane) { break; }
+            ++total_steps;
+            fair.on_prefill_step(*lane, 2048, 1000);
+            if (*lane == 0) { ++oldest_steps; }
+            if (fair.prefill_owner(*lane).remaining_tokens == 0) {
+                fair.remove_prefill(*lane);
+                if (*lane == 1) { fair.add_prefill(1, 4096); }
+            }
+        }
+        failures += check(!fair.is_prefill_lane(0) && oldest_steps == 8 && total_steps <= 17,
+                          "a stream of hot prefills starved the oldest prefill");
+        failures += check(throws_logic([&] { fair.add_prefill(1, 1); }) &&
+                              throws_logic([&] { fair.remove_prefill(5); }) &&
+                              throws_logic([&] { fair.on_prefill_step(5, 1, 1); }),
+                          "invalid prefill ownership transitions were accepted");
+    }
+
+    {
+        // Time-based sharing and step sizing.
+        using Sched = Scheduler;
+        failures += check(Sched::decode_time_after_prefill(600, 0) == 0 &&
+                              Sched::decode_time_after_prefill(600, 50) == 600 &&
+                              Sched::decode_time_after_prefill(600, 25) == 200 &&
+                              Sched::decode_time_after_prefill(630'000'000ULL, 33) ==
+                                  310'298'507ULL &&
+                              Sched::decode_time_after_prefill(100, 99) == 900,
+                          "decode time owed after a prefill step changed");
+        Sched sized;
+        sized.add_prefill(3, 214000);
+        const std::uint64_t target = 200'000'000ULL;
+        failures += check(sized.prefill_step_limit(3, false, 2048, target) == 0 &&
+                              sized.prefill_step_limit(3, true, 2048, 0) == 0 &&
+                              sized.prefill_step_limit(3, true, 2048, target) == 1024 &&
+                              sized.prefill_step_limit(3, true, 1024, target) == 0,
+                          "first shared prefill step changed");
+        sized.on_prefill_step(3, 2048, 630'000'000ULL); // 256K-deep chunk: 3250 tok/s
+        failures += check(sized.prefill_step_limit(3, true, 2048, target) == 640,
+                          "prefill step did not follow the measured step time");
+        sized.on_prefill_step(3, 2048, 4'200'000'000ULL); // 1M-deep chunk
+        failures += check(sized.prefill_step_limit(3, true, 2048, target) == 256,
+                          "prefill step went below its minimum");
+        sized.on_prefill_step(3, 1024, 100'000'000ULL); // fast: a full chunk fits the target
+        failures += check(sized.prefill_step_limit(3, true, 2048, target) == 0 &&
+                              sized.prefill_step_limit(3, false, 2048, target) == 0,
+                          "a fast prefill was not given a full chunk");
+        failures += check(throws_logic([&] { (void)sized.prefill_step_limit(4, true, 2048, 1); }),
+                          "step limit was computed for a lane without prefill");
+    }
+
+    {
+        // Head bypass: a later request may pass the head a bounded number of times; the head
+        // keeps its place, and a donor epoch opened for it is dropped.
+        using ninfer::runtime::kMaximumHeadBypasses;
+        Scheduler bypass;
+        failures += check(!bypass.head_bypass_available() &&
+                              throws_logic([&] { (void)bypass.grant_bypass(31, 1); }),
+                          "bypass was available with no FIFO head");
+        bypass.observe_fifo_head(30);
+        failures += check(throws_logic([&] { (void)bypass.grant_bypass(30, 1); }) &&
+                              throws_logic([&] { (void)bypass.grant_bypass(31, 0); }),
+                          "invalid bypass grants were issued");
+        failures += check(bypass.protect_blocked_head(30, incumbents, revision(50)) &&
+                              bypass.protection_epoch().has_value(),
+                          "blocked head did not open a donor epoch");
+        for (std::uint32_t pass = 0; pass < kMaximumHeadBypasses; ++pass) {
+            auto grant = bypass.grant_bypass(31 + pass, 5);
+            failures += check(grant.kind() == Scheduler::GrantKind::Bypass &&
+                                  bypass.validate_grant(grant),
+                              "bypass grant was not valid for the observed head");
+            bypass.commit_admission(std::move(grant));
+            failures += check(bypass.head_bypass_count() == pass + 1 &&
+                                  !bypass.protection_epoch().has_value(),
+                              "bypass did not count against the head or kept a stale epoch");
+        }
+        failures += check(!bypass.head_bypass_available() &&
+                              throws_logic([&] { (void)bypass.grant_bypass(99, 1); }),
+                          "the head was passed beyond its bypass budget");
+        auto head = bypass.grant_head(30, 1);
+        failures += check(head.kind() == Scheduler::GrantKind::Head && bypass.validate_grant(head),
+                          "a bypassed head could not be admitted");
+        bypass.commit_admission(std::move(head));
+        bypass.observe_fifo_head(40);
+        failures += check(bypass.head_bypass_available() && bypass.head_bypass_count() == 0,
+                          "a new head inherited the previous head's bypass count");
+        auto stale_bypass = bypass.grant_bypass(41, 1);
+        bypass.observe_fifo_head(42);
+        failures += check(!bypass.validate_grant(stale_bypass) &&
+                              throws_logic([&] { bypass.commit_admission(std::move(stale_bypass)); }),
+                          "a bypass grant survived a FIFO head change");
+    }
 
     std::array<std::shared_ptr<SchedulerRequest>, ninfer::kMaximumConcurrency> slots{};
     slots[0]                      = std::make_shared<SchedulerRequest>();

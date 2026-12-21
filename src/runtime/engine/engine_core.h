@@ -72,8 +72,10 @@ public:
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
-          prefill_chunk_(options.prefill_chunk),
+          prefill_chunk_(instance.prefill_chunk),
           decode_rounds_per_prefill_(options.decode_rounds_per_prefill),
+          decode_share_percent_(options.decode_share_percent),
+          prefill_step_target_ns_(std::uint64_t{options.prefill_step_target_ms} * 1'000'000ULL),
           context_cache_enabled_(options.context_cache.enabled),
           resources_(max_concurrency_, options.context_cache.max_private_continuations.value(),
                      options.context_cache.max_shared_prefixes.value(),
@@ -81,7 +83,8 @@ public:
                      options.context_cache.max_long_anchors_per_continuation.value_or(0),
                      std::move(context_cost)) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
-            options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
+            options.max_pending_requests == 0 || pending_timeout_.count() <= 0 ||
+            prefill_chunk_ == 0 || decode_share_percent_ > kMaximumDecodeSharePercent) {
             throw std::invalid_argument("Engine core bounds are invalid");
         }
         if (!options.context_cache.max_private_continuations ||
@@ -765,9 +768,11 @@ private:
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
         }
         snapshot.prefilling_requests = 0;
-        if (const auto lane = scheduler_.prefill_lane();
-            lane && slots_[*lane] != nullptr && !slots_[*lane]->capture_pending) {
-            snapshot.prefilling_requests = 1;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (scheduler_.is_prefill_lane(lane) && slots_[lane] != nullptr &&
+                !slots_[lane]->capture_pending) {
+                ++snapshot.prefilling_requests;
+            }
         }
         snapshot.materializing_requests = materializing_.has_value() ? 1U : 0U;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -1295,7 +1300,7 @@ private:
             auto aborted = resources_.abort(*instance_.program, *request->lane, *request->sequence);
             request->generation_timings = aborted.timings;
             request->speculative_stats  = std::move(aborted.speculative);
-            if (scheduler_.prefill_lane() == lane) { scheduler_.clear_prefill_lane(lane); }
+            if (scheduler_.is_prefill_lane(lane)) { scheduler_.remove_prefill(lane); }
             append_output(request, request->output.commit_preview());
             settled.push_back(SettledRequest{.request = request, .reason = FinishReason::Cancelled});
             remove_completed_slot(lane);
@@ -1634,12 +1639,20 @@ private:
     void
     resolve_prefill_progress(const std::shared_ptr<Request>& request,
                              typename ModelContract::PrefillProgress&& progress,
+                             std::uint64_t step_ns,
                              const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
-        Scheduling::consume_service_work(*request, 1);
+        // The plan projects one quantum per prefill unit; a limited step that stops inside its
+        // unit has not finished one.
+        if (progress.unit_complete) { Scheduling::consume_service_work(*request, 1); }
+        if (!request->lane || !scheduler_.is_prefill_lane(request->lane->value)) {
+            throw std::logic_error("prefill progress has no staged-prefill owner");
+        }
+        scheduler_.on_prefill_step(request->lane->value, progress.processed_prompt_tokens,
+                                   step_ns);
         if (!request->admitted_begin) {
             throw std::logic_error("prefill progress has no committed admission summary");
         }
@@ -1674,10 +1687,8 @@ private:
             throw std::logic_error("runtime Begin summary differs from committed admission");
         }
         const std::uint32_t lane = request->lane->value;
-        if (scheduler_.prefill_lane() == lane) {
-            scheduler_.clear_prefill_lane(lane);
-            request_admission_check();
-        }
+        scheduler_.remove_prefill(lane);
+        request_admission_check();
         request->begin = progress.summary;
         const std::array<std::uint32_t, 1> lanes{lane};
         phase.finish();
@@ -1685,15 +1696,22 @@ private:
         progress.pending.reset();
     }
 
-    // Returns the prompt tokens the step consumed, which sets the decode rounds the other lanes owe.
-    [[nodiscard]] std::uint32_t run_prefill_step(
+    struct PrefillStep {
+        std::uint32_t tokens = 0;
+        std::uint64_t ns     = 0;
+    };
+
+    // Returns the prompt tokens the step consumed and the time it took, which set the decode
+    // rounds and decode time the other lanes are owed.
+    [[nodiscard]] PrefillStep run_prefill_step(
+        std::uint32_t lane, std::uint32_t step_limit,
         const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange prefill_range(nvtx::Name::Prefill, nvtx::Category::Prefill);
         EnginePhaseScope setup(*this, EngineHostPhase::CommitOutput);
-        const auto prefill_lane = scheduler_.prefill_lane();
-        if (!prefill_lane) { throw std::logic_error("no request owns staged prefill"); }
-        const std::uint32_t lane = *prefill_lane;
-        const auto request       = slots_[lane];
+        if (!scheduler_.is_prefill_lane(lane)) {
+            throw std::logic_error("no request owns staged prefill");
+        }
+        const auto request = slots_[lane];
         if (request == nullptr || !request->is_prefilling() || request->capture_pending) {
             throw std::logic_error("staged prefill lane has invalid request state");
         }
@@ -1703,15 +1721,15 @@ private:
         setup.finish();
         ProgramCallScope program_call(*this);
         const Clock::time_point prefill_started = Clock::now();
-        auto progress =
-            instance_.program->advance_prefill(*request->sequence, &program_call.failed_timing());
-        cumulative_stats_.prefill_seconds_total +=
-            std::chrono::duration<double>(Clock::now() - prefill_started).count();
+        auto progress = instance_.program->advance_prefill(
+            *request->sequence, &program_call.failed_timing(), step_limit);
+        const std::uint64_t step_ns = elapsed_ns(prefill_started, Clock::now());
+        cumulative_stats_.prefill_seconds_total += static_cast<double>(step_ns) * 1.0e-9;
         program_call.finish(progress.timing);
         const std::uint32_t processed_tokens = progress.processed_prompt_tokens;
-        resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
+        resolve_prefill_progress(request, std::move(progress), step_ns, cancelled_at_unit_start);
         publish_runtime_stats();
-        return processed_tokens;
+        return PrefillStep{.tokens = processed_tokens, .ns = step_ns};
     }
 
     [[nodiscard]] FifoSnapshot pending_snapshot() const {
@@ -1853,8 +1871,9 @@ private:
                     request->queue_wait_recorded = true;
                     slots_[lane]                 = request;
                     record_prefix_selection(control.summary);
+                    scheduler_.add_prefill(lane, control.summary.prompt_tokens -
+                                                     control.summary.reusable_prompt_tokens);
                     materializing_.reset();
-                    scheduler_.set_prefill_lane(lane);
                     request_admission_check();
                     publish_runtime_stats();
                     return AdmissionProgress::ControlProgress;
@@ -1956,6 +1975,9 @@ private:
         }
         request->model_state = EngineRequestState::Materializing;
         materializing_.emplace(std::move(control));
+        if (grant.kind() == Scheduling::GrantKind::Bypass) {
+            ++cumulative_stats_.bypass_admissions;
+        }
         scheduler_.commit_admission(std::move(grant));
         publish_generation_start(
             request, BeginSummary{.prompt_tokens        = summary.prompt_tokens,
@@ -2025,6 +2047,33 @@ private:
                 if (!head_inspection.choice) {
                     throw std::logic_error("ready resource inspection has no admission choice");
                 }
+                const std::uint32_t head_suffix = prompt_suffix(head_inspection.choice->summary());
+                const bool head_passes_gate     = scheduler_.prefill_gate_admits(head_suffix);
+                // A cold head yields to a later hot request, and a head the prefill gate holds
+                // yields to any later request the gate admits; both within its bypass budget.
+                if (!Scheduling::is_hot(head_suffix) && scheduler_.head_bypass_available()) {
+                    for (const std::shared_ptr<Request>& candidate :
+                         queued.backfill_candidates()) {
+                        auto candidate_inspection =
+                            inspect_candidate(candidate, allowance, control_progress);
+                        if (!candidate_inspection) { continue; }
+                        const RequestPlanSummary& plan = candidate_inspection->choice->summary();
+                        const std::uint32_t suffix     = prompt_suffix(plan);
+                        if (!Scheduling::is_hot(suffix) &&
+                            (head_passes_gate || !scheduler_.prefill_gate_admits(suffix))) {
+                            continue;
+                        }
+                        AdmissionGrant grant =
+                            scheduler_.grant_bypass(candidate->id, plan.service_work_quanta);
+                        return admit_planned_request(candidate,
+                                                     std::move(*candidate_inspection->choice),
+                                                     std::move(grant));
+                    }
+                }
+                if (!head_passes_gate) {
+                    return control_progress ? AdmissionProgress::ControlProgress
+                                            : AdmissionProgress::None;
+                }
                 AdmissionGrant grant = scheduler_.grant_head(
                     head->id, head_inspection.choice->summary().service_work_quanta);
                 return admit_planned_request(head, std::move(*head_inspection.choice),
@@ -2061,60 +2110,81 @@ private:
             }
 
             for (const std::shared_ptr<Request>& candidate : queued.backfill_candidates()) {
-                if (candidate->cancelled.load(std::memory_order_acquire)) {
-                    if (erase_pending(candidate)) {
-                        on_waiting_removed(candidate);
-                        complete_detached_cancelled(candidate);
-                        publish_runtime_stats();
-                        control_progress = true;
-                    }
-                    continue;
-                }
-                if (Clock::now() >= candidate->deadline) {
-                    (void)remove_pending_error(
-                        candidate, std::make_exception_ptr(RequestError(
-                                       RequestErrorKind::QueueTimeout,
-                                       "inference request expired while waiting for admission")));
-                    control_progress = true;
-                    continue;
-                }
-                try {
-                    ensure_base_plan(candidate);
-                } catch (...) {
-                    (void)remove_pending_error(candidate, std::current_exception());
-                    control_progress = true;
-                    continue;
-                }
-                auto candidate_inspection = inspect_admission(candidate, allowance);
-                if (candidate_inspection.readiness == Readiness::PermanentlyInfeasible) {
-                    (void)remove_pending_error(
-                        candidate, std::make_exception_ptr(RequestError(
-                                       RequestErrorKind::ContextLengthExceeded,
-                                       "request reservation exceeds Engine shared KV capacity")));
-                    control_progress = true;
-                    continue;
-                }
-                if ((candidate_inspection.readiness != Readiness::Ready &&
-                     candidate_inspection.readiness != Readiness::NeedsTransfer) ||
-                    !candidate_inspection.choice) {
-                    continue;
-                }
+                auto candidate_inspection =
+                    inspect_candidate(candidate, allowance, control_progress);
+                if (!candidate_inspection) { continue; }
+                const RequestPlanSummary& candidate_plan = candidate_inspection->choice->summary();
+                if (!scheduler_.prefill_gate_admits(prompt_suffix(candidate_plan))) { continue; }
                 const auto proof = resources_.prove_persistent_backfill(
-                    *instance_.program, *head->base_plan, *candidate_inspection.choice,
+                    *instance_.program, *head->base_plan, *candidate_inspection->choice,
                     std::span<const SequenceHandle>(persistent_borrowers.data(),
                                                     persistent_borrower_count));
                 if (!proof) { continue; }
-                const RequestPlanSummary& candidate_plan = candidate_inspection.choice->summary();
                 auto grant =
                     scheduler_.qualify_backfill(candidate->id, candidate_plan.service_work_quanta,
                                                 active.span(), proof->resource_revision());
                 if (grant) {
-                    return admit_planned_request(candidate, std::move(*candidate_inspection.choice),
+                    return admit_planned_request(candidate,
+                                                 std::move(*candidate_inspection->choice),
                                                  std::move(*grant));
                 }
             }
             return control_progress ? AdmissionProgress::ControlProgress : AdmissionProgress::None;
         }
+    }
+
+    [[nodiscard]] static std::uint32_t prompt_suffix(const RequestPlanSummary& summary) {
+        if (summary.reusable_prompt_tokens > summary.prompt_tokens) {
+            throw std::logic_error("admission plan reuses more than its prompt");
+        }
+        return summary.prompt_tokens - summary.reusable_prompt_tokens;
+    }
+
+    // Inspects a waiting request behind the FIFO head. Returns an inspection that carries an
+    // admission choice, or nothing when the request cannot be admitted now; a request that was
+    // cancelled, expired or can never fit is completed and removed on the way.
+    [[nodiscard]] std::optional<ResourceInspection>
+    inspect_candidate(const std::shared_ptr<Request>& candidate, PlanningAllowance allowance,
+                      bool& control_progress) {
+        if (candidate->cancelled.load(std::memory_order_acquire)) {
+            if (erase_pending(candidate)) {
+                on_waiting_removed(candidate);
+                complete_detached_cancelled(candidate);
+                publish_runtime_stats();
+                control_progress = true;
+            }
+            return std::nullopt;
+        }
+        if (Clock::now() >= candidate->deadline) {
+            (void)remove_pending_error(
+                candidate, std::make_exception_ptr(RequestError(
+                               RequestErrorKind::QueueTimeout,
+                               "inference request expired while waiting for admission")));
+            control_progress = true;
+            return std::nullopt;
+        }
+        try {
+            ensure_base_plan(candidate);
+        } catch (...) {
+            (void)remove_pending_error(candidate, std::current_exception());
+            control_progress = true;
+            return std::nullopt;
+        }
+        auto inspection = inspect_admission(candidate, allowance);
+        if (inspection.readiness == Readiness::PermanentlyInfeasible) {
+            (void)remove_pending_error(
+                candidate, std::make_exception_ptr(RequestError(
+                               RequestErrorKind::ContextLengthExceeded,
+                               "request reservation exceeds Engine shared KV capacity")));
+            control_progress = true;
+            return std::nullopt;
+        }
+        if ((inspection.readiness != Readiness::Ready &&
+             inspection.readiness != Readiness::NeedsTransfer) ||
+            !inspection.choice) {
+            return std::nullopt;
+        }
+        return inspection;
     }
 
     void run_decode_round(const RoundMembership& membership,
@@ -2255,6 +2325,7 @@ private:
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
         std::uint32_t decode_rounds_owed = 0;
+        std::uint64_t decode_time_owed_ns = 0;
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex_);
@@ -2292,7 +2363,9 @@ private:
                     admission_check_pending_.load(std::memory_order_acquire);
                 if (scheduler_.should_attempt_admission(
                         have_pending, admission_check_pending, !membership.empty(),
-                        previous_unit_was_decode, instance_.program->has_context_transaction()) &&
+                        previous_unit_was_decode,
+                        instance_.program->has_context_transaction() ||
+                            instance_.program->has_unsettled_state_fork()) &&
                     consume_admission_check()) {
                     (void)try_admit_one();
                     membership = scheduler_.build_round_membership(slots_, max_concurrency_);
@@ -2314,33 +2387,56 @@ private:
                 }
                 membership = scheduler_.build_round_membership(slots_, max_concurrency_);
 
-                bool prefill_runnable = false;
-                if (const auto lane = scheduler_.prefill_lane(); lane) {
-                    if (slots_[*lane] == nullptr || !slots_[*lane]->is_prefilling()) {
+                // A resource transition (another request's materialization, or a capture) runs to
+                // its terminal state before the next prefill step: decode rounds still interleave
+                // with it, and a request admitted beside a long prompt is not held behind that
+                // prompt's steps.
+                const bool resource_transition_open = instance_.program->has_context_transaction();
+                std::array<bool, kMaximumConcurrency> prefill_runnable_lanes{};
+                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                    if (!scheduler_.is_prefill_lane(lane)) { continue; }
+                    if (slots_[lane] == nullptr || !slots_[lane]->is_prefilling()) {
                         throw std::logic_error("prefill owner has no active Engine request");
                     }
-                    prefill_runnable = !slots_[*lane]->capture_pending;
+                    prefill_runnable_lanes[lane] =
+                        !resource_transition_open && !slots_[lane]->capture_pending;
                 }
-                // Rounds owed to the decoding lanes belong to a prefill step; with none running
-                // the debt is void.
-                if (!prefill_runnable) { decode_rounds_owed = 0; }
+                const std::optional<std::uint32_t> prefill_lane =
+                    scheduler_.select_prefill_lane(prefill_runnable_lanes);
+                const bool prefill_runnable = prefill_lane.has_value();
+                // Rounds and time owed to the decoding lanes belong to a prefill step; with none
+                // running, or no lane left to decode, the debt is void.
+                if (!prefill_runnable || membership.empty()) {
+                    decode_rounds_owed  = 0;
+                    decode_time_owed_ns = 0;
+                }
                 const ExecutionAction action = scheduler_.choose_execution(
                     !membership.empty(), prefill_runnable, previous_unit_was_decode,
-                    decode_rounds_owed);
+                    decode_rounds_owed != 0 ? decode_rounds_owed
+                                            : (decode_time_owed_ns != 0 ? 1U : 0U));
                 if (action == ExecutionAction::Prefill) {
                     set_host_work_class(HostWorkClass::Prefill);
                     finish_engine_phase(boundary, EngineHostPhase::Boundary);
-                    const std::uint32_t step_tokens = run_prefill_step(cancelled_at_unit_start);
+                    const std::uint32_t step_limit = scheduler_.prefill_step_limit(
+                        *prefill_lane, !membership.empty(), prefill_chunk_,
+                        prefill_step_target_ns_);
+                    const PrefillStep step =
+                        run_prefill_step(*prefill_lane, step_limit, cancelled_at_unit_start);
                     decode_rounds_owed = Scheduling::decode_rounds_after_prefill(
-                        decode_rounds_per_prefill_, step_tokens, prefill_chunk_);
+                        decode_rounds_per_prefill_, step.tokens, prefill_chunk_);
+                    decode_time_owed_ns =
+                        Scheduling::decode_time_after_prefill(step.ns, decode_share_percent_);
                     previous_unit_was_decode = false;
                     continue;
                 }
                 if (action == ExecutionAction::Decode) {
                     set_host_work_class(HostWorkClass::Decode, membership.lane_span());
                     finish_engine_phase(boundary, EngineHostPhase::Boundary);
+                    const Clock::time_point round_started = Clock::now();
                     run_decode_round(membership, cancelled_at_unit_start);
+                    const std::uint64_t round_ns = elapsed_ns(round_started, Clock::now());
                     if (decode_rounds_owed > 0) { --decode_rounds_owed; }
+                    decode_time_owed_ns -= std::min(decode_time_owed_ns, round_ns);
                     previous_unit_was_decode = true;
                     continue;
                 }
@@ -2370,6 +2466,8 @@ private:
     const std::chrono::milliseconds pending_timeout_;
     const std::uint32_t prefill_chunk_;
     const std::uint32_t decode_rounds_per_prefill_;
+    const std::uint32_t decode_share_percent_;
+    const std::uint64_t prefill_step_target_ns_;
     const bool context_cache_enabled_;
     ResourceManagement resources_;
 

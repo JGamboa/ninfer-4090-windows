@@ -4,6 +4,7 @@
 #include "core/startup.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/measurement.h"
+#include "models/qwen3_5/program/planning/scheduling_profile.h"
 
 #include <algorithm>
 #include <chrono>
@@ -54,6 +55,9 @@ void validate_options(const EngineOptions& options) {
         options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {
         throw std::invalid_argument("Engine decode_rounds_per_prefill must be in [1,1024]");
     }
+    if (options.decode_share_percent > 90) {
+        throw std::invalid_argument("Engine decode_share_percent must be in [0,90]");
+    }
     if (options.enable_vision && options.media_live_bytes == 0) {
         throw std::invalid_argument(
             "Engine media_live_bytes must be nonzero when Vision is enabled");
@@ -81,6 +85,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.max_pending_requests = 1;
         options.prefill_chunk        = 1024;
         options.decode_rounds_per_prefill = 1;
+        options.decode_share_percent      = 0;
+        options.prefill_step_target_ms    = 0;
         options.kv_capacity          = KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
         options.enable_vision        = false;
@@ -181,7 +187,15 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
                 context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
             .prefill_signature = signature},
         options.context_cost.preset_path);
-    auto planner    = models::qwen3_5::make_sequence_planner(instance->parameters, device, options);
+    EngineOptions planned_options = options;
+    if (planned_options.prefill_chunk == 0) {
+        planned_options.prefill_chunk =
+            models::qwen3_5::scheduling_profile(instance->model->config().text.architecture)
+                .prefill_chunk;
+    }
+    instance->prefill_chunk = std::min(planned_options.prefill_chunk, options.max_context);
+    auto planner =
+        models::qwen3_5::make_sequence_planner(instance->parameters, device, planned_options);
     auto resolution = resolve_kv_capacity(options.kv_capacity, planner.capacity_curve(),
                                           current_free_device_bytes());
     auto sequence   = std::move(planner).finalize(resolution.main_page_groups);

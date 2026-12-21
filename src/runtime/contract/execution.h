@@ -65,6 +65,9 @@ struct PrefillStepResult {
     GeneratedRound round;
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
+    // False only for a limited step that stopped inside its nominal prefill unit; the next step
+    // continues that unit. One unit is one service-work quantum whatever its step count.
+    bool unit_complete = true;
     ExecutionTiming timing;
 };
 

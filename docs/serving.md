@@ -848,9 +848,11 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` | `8192` |
 | `--max-concurrency N` | maximum admitted requests; valid range `1..8` | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
-| `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
-| `--prefill-chunk N` | text-prefill chunk | `1024` |
-| `--decode-rounds-per-prefill N` | decode rounds the other lanes run after each full prefill chunk while one request prefills (`1`..`1024`); a shorter step owes proportionally fewer, at least one. `1` alternates one round with one chunk, so a lane decoding beside a long prompt gets about one round per chunk; a larger value keeps it generating and slows that prompt's prefill (Bonsai 2.5, 260K prompt, one streaming lane: 2.2, 8.2 and at least 18.6 rounds per second for `1`, `4` and `16`, with the prompt's first token 109, 119 and 136 s after it arrives) | `1` |
+| `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000 + 2 * max-context` (60 s at 16K, 554 s at 262144) |
+| `--prefill-chunk N` | prompt tokens of one full prefill unit, a multiple of 128 | model default (`1024` for every current model) |
+| `--decode-share-percent N` | GPU time, in percent, that decoding lanes receive while a request prefills beside them (`0`..`90`): after a prefill step that took `t` they decode for `t * N / (100 - N)`. `33` keeps them at about a third of their solo rate and makes the prefill take about 1.5x as long; `50` is an even split; `0` leaves only `--decode-rounds-per-prefill` | `33` |
+| `--prefill-step-target-ms N` | target duration of one prefill step while other lanes decode: the step is shortened below the chunk (to at least 256 tokens) from the measured speed, which bounds the pause a prefill puts in their streams. `0` always runs full chunks | `200` |
+| `--decode-rounds-per-prefill N` | minimum decode rounds the other lanes run after each full prefill chunk while a request prefills (`1`..`1024`), whatever `--decode-share-percent` grants; a shorter step owes proportionally fewer, at least one | `1` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--log-level trace\|debug\|info\|warning\|error\|critical\|off` | pretty stderr verbosity | `info` |
 | `--device N` | CUDA device index | `0` |
@@ -1044,7 +1046,20 @@ CPU/media preparation and completed model results whose response has not yet bee
 capacity returns HTTP 429 with code `server_overloaded`. The absolute
 `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO
 waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time.
-There is no admission ETA or unbounded overflow queue.
+There is no admission ETA or unbounded overflow queue. The default deadline grows with
+`--max-context` (30 s plus 2 ms per context token) because a request queued behind a cold prompt of
+the full context waits for that prefill.
+
+Admission is FIFO with two bounded exceptions. A request is *hot* when the prompt suffix it still
+has to compute after prefix reuse is at most 4096 tokens (a fork, a restored session, a short
+continuation) and *cold* otherwise. A hot request starts beside any running prefill, and is
+admitted ahead of a cold queue head; a cold request starts beside a running cold prefill only when
+its suffix is at most a quarter of what that prefill has left (at most two cold prefills run at
+once). One queue head is passed at most 8 times before strict FIFO order resumes for it, so no
+waiting request is delayed without bound. While several requests prefill, their steps alternate
+between the oldest prefill and the one with the least prompt left. Decoding lanes keep
+`--decode-share-percent` of the GPU time during a prefill, and each prefill step is shortened to
+about `--prefill-step-target-ms` while lanes decode.
 
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting
