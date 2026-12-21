@@ -685,6 +685,12 @@ int main(int argc, char** argv) {
                           MuseKvStorage::PagedInt4G32}) {
         failures += run_attention_case(std::string(name_of(st)) + " B=3 ctx={5,2048,3000} T=2", st,
                                        {5, 2048, 3000}, 2, true);
+        // Speculative verify blocks of several lanes (the one-CTA-per-SM split plan).
+        for (int T : {8, 16}) {
+            failures += run_attention_case(std::string(name_of(st)) + " B=4 ctx={5,2048,3000,7000} T=" +
+                                               std::to_string(T),
+                                           st, {5, 2048, 3000, 7000}, T, true);
+        }
     }
 
     std::puts("muse_attention prefill chunks");
