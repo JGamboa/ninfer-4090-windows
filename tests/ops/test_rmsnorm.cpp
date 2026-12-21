@@ -176,6 +176,14 @@ int main() {
             failures += run_case("rmsnorm QK scale/unaligned", {256, 4, 17}, offset, 2002U, scale,
                                  true, true);
         }
+    // Muse hidden width (13 BF16 pairs per thread of a 256-thread CTA).
+    for (int t : {1, 8, 16, 64, 129})
+        for (bool offset : {false, true})
+            failures += run_case("rmsnorm hidden6656", {6656, 1, t}, offset, 2100U + t, 4.f, false,
+                                 t <= 16);
+    for (float scale : {0.0f, 1.e-5f, 4096.f})
+        failures += run_case("rmsnorm hidden6656 scale/unaligned", {6656, 1, 17}, false, 2101U,
+                             scale, true, true);
     std::cout << (failures ? "FAIL" : "OK") << " rmsnorm\n";
     return failures ? 1 : 0;
 }

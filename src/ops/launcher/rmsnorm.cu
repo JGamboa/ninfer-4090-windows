@@ -45,6 +45,16 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                     reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
             return;
         }
+        if (aligned2 && d == 6656) {
+            // Muse hidden rows: thirteen pairs per thread, same fixed-width geometry. The
+            // functional fallback takes 10.6 us for an 8-column decode block; this takes 1.6.
+            rmsnorm_cta_bf16x2_kernel<Epilogue, 256, 13, true, 6656>
+                <<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+                    reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                    reinterpret_cast<const __nv_bfloat162*>(w_bf16), nullptr,
+                    reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
+            return;
+        }
     }
     if constexpr (Epilogue == RmsEpilogue::Offset) {
         if (aligned2 && d == 256) {
