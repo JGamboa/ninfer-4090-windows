@@ -98,6 +98,14 @@ __device__ __forceinline__ std::uint32_t pack_operand(float lo, float hi) {
     return Fp16 ? pack_f16(lo, hi) : pack_bf16(lo, hi);
 }
 
+// 2^x by the hardware approximation (about 2 ulp, 2^-inf = 0). The build does not use fast-math,
+// so exp2f would expand to the correctly rounded software sequence, which dominated the softmax.
+__device__ __forceinline__ float muse_ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+    return y;
+}
+
 // ---- BF16 tiles: cp.async, K tile 32 keys x 16 chunks followed by V -------------------------
 template <MuseKvStorage Storage, int Threads, int KT>
 __device__ __forceinline__ void muse_issue_tile_bf16(const MuseKvDevice& kv, int row, int head,
@@ -351,27 +359,45 @@ __launch_bounds__(MuseMmaShape<QT>::kThreads) __global__ void muse_attention_ker
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             float mx[2] = {-CUDART_INF_F, -CUDART_INF_F};
+            // A stage whose keys are all visible to this column (every stage but the causal
+            // front, the range end and the window edge) needs no per-key mask.
+            const bool open = kb + KT <= range_end && kb + KT - 1 <= pq[mt] &&
+                              (a.window == 0 || pq[mt] - kb < a.window);
+            if (open) {
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
+                for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int kp  = kb + nt * 8 + 2 * tig + j;
-                    const bool ok = kp < range_end && kp <= pq[mt] &&
-                                    (a.window == 0 || pq[mt] - kp < a.window);
-#pragma unroll
-                    for (int half = 0; half < 2; ++half) {
-                        const float v = ok ? s[mt][nt][half * 2 + j] * a.scale_log2 : -CUDART_INF_F;
-                        s[mt][nt][half * 2 + j] = v;
-                        mx[half]                = fmaxf(mx[half], v);
+                    for (int e = 0; e < 4; ++e) {
+                        const float v = s[mt][nt][e] * a.scale_log2;
+                        s[mt][nt][e]  = v;
+                        mx[e >> 1]    = fmaxf(mx[e >> 1], v);
                     }
-                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int kp  = kb + nt * 8 + 2 * tig + j;
+                        const bool ok = kp < range_end && kp <= pq[mt] &&
+                                        (a.window == 0 || pq[mt] - kp < a.window);
+#pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            const float v =
+                                ok ? s[mt][nt][half * 2 + j] * a.scale_log2 : -CUDART_INF_F;
+                            s[mt][nt][half * 2 + j] = v;
+                            mx[half]                = fmaxf(mx[half], v);
+                        }
+                    }
+            }
             float alpha[2];
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 1));
                 mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 2));
-                const float m_new = fmaxf(m_run[mt][half], mx[half]);
-                alpha[half]       = m_new == -CUDART_INF_F ? 1.0F : exp2f(m_run[mt][half] - m_new);
+                const float m_old = m_run[mt][half];
+                const float m_new = fmaxf(m_old, mx[half]);
+                const bool dead   = m_new == -CUDART_INF_F;
+                alpha[half]       = m_new > m_old ? muse_ex2(m_old - m_new) : 1.0F;
                 m_run[mt][half]   = m_new;
                 float lsum        = 0.0F;
 #pragma unroll
@@ -379,17 +405,20 @@ __launch_bounds__(MuseMmaShape<QT>::kThreads) __global__ void muse_attention_ker
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         float& v = s[mt][nt][half * 2 + j];
-                        v        = m_new == -CUDART_INF_F ? 0.0F : exp2f(v - m_new);
+                        v        = dead ? 0.0F : muse_ex2(v - m_new);
                         lsum += v;
                     }
                 l_run[mt][half] = l_run[mt][half] * alpha[half] + lsum;
             }
+            // The running maximum of a row rarely moves after its first stages.
+            if (alpha[0] != 1.0F || alpha[1] != 1.0F) {
 #pragma unroll
-            for (int nd = 0; nd < 16; ++nd) {
-                acc[mt][nd][0] *= alpha[0];
-                acc[mt][nd][1] *= alpha[0];
-                acc[mt][nd][2] *= alpha[1];
-                acc[mt][nd][3] *= alpha[1];
+                for (int nd = 0; nd < 16; ++nd) {
+                    acc[mt][nd][0] *= alpha[0];
+                    acc[mt][nd][1] *= alpha[0];
+                    acc[mt][nd][2] *= alpha[1];
+                    acc[mt][nd][3] *= alpha[1];
+                }
             }
 #pragma unroll
             for (int kq = 0; kq < NKQ; ++kq) {
@@ -511,7 +540,7 @@ __launch_bounds__(256) __global__ void muse_attention_reduce_kernel(MuseAttnArgs
     float lloc = 0.0F;
     for (int s = tid; s < a.nsplit; s += 256) {
         const float ms = a.ws_m[(part0 + s) * Rows + r];
-        const float w  = ms == -CUDART_INF_F ? 0.0F : exp2f(ms - gm);
+        const float w  = ms == -CUDART_INF_F ? 0.0F : muse_ex2(ms - gm);
         weights[s]     = w;
         lloc += a.ws_l[(part0 + s) * Rows + r] * w;
     }
