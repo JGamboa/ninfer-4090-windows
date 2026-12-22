@@ -188,16 +188,33 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
             .prefill_signature = signature},
         options.context_cost.preset_path);
     EngineOptions planned_options = options;
+    const models::qwen3_5::SchedulingProfile scheduling =
+        models::qwen3_5::scheduling_profile(instance->model->config().text.architecture);
     if (planned_options.prefill_chunk == 0) {
-        planned_options.prefill_chunk =
-            models::qwen3_5::scheduling_profile(instance->model->config().text.architecture)
-                .prefill_chunk;
+        planned_options.prefill_chunk = scheduling.prefill_chunk;
     }
-    instance->prefill_chunk = std::min(planned_options.prefill_chunk, options.max_context);
     auto planner =
         models::qwen3_5::make_sequence_planner(instance->parameters, device, planned_options);
-    auto resolution = resolve_kv_capacity(options.kv_capacity, planner.capacity_curve(),
-                                          current_free_device_bytes());
+    const std::size_t available_bytes = current_free_device_bytes();
+    auto resolution =
+        resolve_kv_capacity(options.kv_capacity, planner.capacity_curve(), available_bytes);
+    // An automatic prefill unit becomes the model's wide unit when that takes no KV capacity.
+    if (options.prefill_chunk == 0 && !options.stable_session_layout &&
+        scheduling.wide_prefill_chunk > planned_options.prefill_chunk &&
+        scheduling.wide_prefill_chunk <= options.max_context) {
+        EngineOptions wide_options = planned_options;
+        wide_options.prefill_chunk = scheduling.wide_prefill_chunk;
+        auto wide_planner =
+            models::qwen3_5::make_sequence_planner(instance->parameters, device, wide_options);
+        if (auto wide = resolve_without_capacity_loss(options.kv_capacity, resolution,
+                                                      wide_planner.capacity_curve(),
+                                                      available_bytes)) {
+            planned_options = std::move(wide_options);
+            planner         = std::move(wide_planner);
+            resolution      = *wide;
+        }
+    }
+    instance->prefill_chunk = std::min(planned_options.prefill_chunk, options.max_context);
     auto sequence   = std::move(planner).finalize(resolution.main_page_groups);
     if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
         sequence.kv_capacity() != resolution.resolved_tokens) {

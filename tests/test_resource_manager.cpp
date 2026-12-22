@@ -987,6 +987,8 @@ public:
         return transaction_kind_ != TransactionKind::None;
     }
 
+    [[nodiscard]] bool has_unsettled_state_fork() const noexcept { return unsettled_state_fork; }
+
     [[nodiscard]] FakeCaptureAssessment inspect_capture(const FakeCaptureOffer&,
                                                         const FakeSharedPrefixHandle*,
                                                         const FakeSharedPrefixHandle*,
@@ -1153,7 +1155,8 @@ public:
     bool finish_release                                  = false;
     bool finish_with_rewrite                             = false;
     bool abort_capture_start                             = false;
-    bool report_shared_source_summary                    = false;
+    bool unsettled_state_fork                            = false;
+    bool report_shared_source_summary                   = false;
     bool change_shared_source_residency_on_second_report = false;
     std::uint32_t reported_shared_active_references      = 0;
     ContextTransactionStatus capture_status              = ContextTransactionStatus::Published;
@@ -3262,6 +3265,31 @@ void test_terminal_settlement_waits_for_open_resource_transaction() {
             "terminal settlement changed topology during an open resource transaction");
 }
 
+// A decode or verify row may offer a capture while another admitted lane still reads its fork
+// source; the Program cannot reserve one then, so the optional capture is skipped (it used to fail
+// the Engine with "capture transaction is not reservable").
+void test_capture_skipped_while_state_fork_open() {
+    FakeManager manager = make_manager(2, 3);
+    FakeProgram program;
+    const ActiveRequest active = start_active(manager, program, 41, make_base(41), 1);
+    program.capture_assessment = FakeCaptureAssessment{
+        .shortlist_key     = FakeShortlistKey{.digest = 41, .frontier = 24},
+        .publishes_private = true,
+    };
+    program.unsettled_state_fork = true;
+    const auto capture =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 10}, 1, {});
+    require(capture == FakeManager::ActiveCaptureReserveResult::Skipped &&
+                program.skipped_captures == 1 && !manager.context_transaction_kind() &&
+                !program.has_context_transaction(),
+            "capture was reserved while a state fork was open");
+    program.unsettled_state_fork = false;
+    const auto settled =
+        manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 11}, 1, {});
+    require(settled == FakeManager::ActiveCaptureReserveResult::Reserved,
+            "capture was not reserved once the state fork settled");
+}
+
 void test_commit_and_discard_terminal_states() {
     FakeManager manager = make_manager(2, 2);
     FakeProgram program;
@@ -3742,6 +3770,8 @@ int main() {
     run_test("terminal fallback", test_terminal_fallback_releases_failed_retention);
     run_test("terminal waits for resource transaction",
              test_terminal_settlement_waits_for_open_resource_transaction);
+    run_test("capture skipped while a state fork is open",
+             test_capture_skipped_while_state_fork_open);
     run_test("commit and discard", test_commit_and_discard_terminal_states);
     run_test("backfill proof and stats", test_backfill_proof_and_stats_follow_program_revision);
     run_test("shortlist exact verification",

@@ -579,8 +579,11 @@ tokens），结果为 `TemporarilyBlocked`（`awaiting_in_flight_prefix`），�
 任何物理或逻辑状态。
 
 等待由 capture offer 解除：offer 按 frontier 递增到达，`reserve_active_capture` 在读取 offer 的 frontier 后
-删除该 lane 不晚于它的 in-flight 记录（发布、private-only 或 skip 都一样）；因 open transaction 而无法读取
-frontier 的 skip 清空该 lane 的全部记录；terminal settlement 清空 active entry。Engine 在每个 capture
+删除该 lane 不晚于它的 in-flight 记录（发布、private-only 或 skip 都一样）；因 open transaction 或另一
+lane 尚未结算的 State Fork（`has_unsettled_state_fork()`，Program 此时不能 reserve capture）而无法读取
+frontier 的 skip 清空该 lane 的全部记录。Engine 让尚未运行过 step 的 prefill（其第一个 step 关闭 Fork）
+先于已运行的 prefill，所以 prefill 路径不会在 Fork 未结算时到达 capture frontier；这个 skip 只覆盖另一
+lane 的 decode/verify row 恰好 offer capture 的情况；terminal settlement 清空 active entry。Engine 在每个 capture
 outcome 之后请求 admission check，等待者随即重新 inspection 并 Fork 已发布的 prefix。每条记录另有一个
 liveness deadline：`3 × price(rebuild to frontier) + 1 s`，使用同一个 machine cost model；Program 从未 offer
 的 capture 不会无限期阻塞等待者。Shortlist key 相等不是命中证明：等待只推迟决定，之后的采用仍然经过

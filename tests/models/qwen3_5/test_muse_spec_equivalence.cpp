@@ -188,6 +188,9 @@ ninfer::EngineOptions make_options(const std::string& artifact, bool speculative
     options.max_context   = 8192;
     options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(8192);
     options.kv_cache      = ninfer::KvCacheStorage::Int4Group32;
+    // Pinned: the automatic unit may be the wide one (2048), whose 4096-slot ring would move the
+    // wrap away from the "ring-wrap-in-verify" prompt.
+    options.prefill_chunk  = 1024;
     options.use_cuda_graph = graphs;
     if (speculative) {
         options.speculative.backend      = ninfer::SpeculativeBackend::DFlash2;
@@ -357,19 +360,37 @@ int main(int argc, char** argv) {
         // The CUDA Graph allowance is a planning constant that sizes the KV pool before the
         // graphs exist. A serving-shaped plan (four lanes, every topology class of a long
         // context) must stay within it, or a later capture would fail for lack of memory.
-        for (const std::uint32_t lanes : {1U, 4U}) {
-            ninfer::EngineOptions options = make_options(artifact, true, true);
-            options.max_context           = 131072;
-            options.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(131072);
-            options.max_concurrency       = lanes;
-            options.speculative.draft_tokens = 7;
-            ninfer::Engine engine(std::move(options));
-            const ninfer::MemorySummary memory = engine.memory_summary();
-            std::printf("graph allowance lanes=%u reserved=%zu measured=%zu\n", lanes,
+        // The automatic prefill unit (0) is the wide one where it costs no KV capacity (one lane);
+        // its graphs take the same memory as those of the 1024 unit (39.8 MB each at startup of a
+        // fresh ninfer-serve). The measurement reads free Device memory around graph preparation,
+        // and memory a destroyed Engine of this process released is partly reused by the next
+        // one, so the shapes run in increasing graph size: a second one-lane Engine after the
+        // first would measure nothing.
+        struct Shape { std::uint32_t lanes, prefill_chunk; };
+        for (const Shape shape : {Shape{1U, 0U}, Shape{4U, 1024U}}) {
+            const std::uint32_t lanes = shape.lanes;
+            ninfer::MemorySummary memory;
+            {
+                ninfer::EngineOptions options = make_options(artifact, true, true);
+                options.prefill_chunk         = shape.prefill_chunk;
+                options.max_context           = 131072;
+                options.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(131072);
+                options.max_concurrency       = lanes;
+                options.speculative.draft_tokens = 7;
+                ninfer::Engine engine(std::move(options));
+                memory = engine.memory_summary();
+            }
+            std::printf("graph allowance lanes=%u prefill_chunk=%u (resolved %u) reserved=%zu "
+                        "measured=%zu\n",
+                        lanes, shape.prefill_chunk, memory.prefill_chunk,
                         memory.cuda_graph_allowance_bytes, memory.cuda_graph_measured_bytes);
             if (memory.cuda_graph_measured_bytes == 0 ||
                 memory.cuda_graph_measured_bytes > memory.cuda_graph_allowance_bytes) {
                 std::cerr << "CUDA Graph allowance does not cover the measured graph memory\n";
+                graph_allowance_failures += 1;
+            }
+            if (shape.prefill_chunk == 0 && memory.prefill_chunk != 2048) {
+                std::cerr << "the automatic prefill unit is not the wide one at one lane\n";
                 graph_allowance_failures += 1;
             }
         }

@@ -230,8 +230,13 @@ struct EngineOptions {
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     // Prompt tokens of one full prefill unit, a nonzero multiple of 128; 0 selects the model's
-    // default (1024 for every current model).
+    // default: 1024, or the model's wide unit (Muse Glimmer: 2048) when startup finds that it
+    // takes no Main KV capacity. MemorySummary::prefill_chunk reports the resolved unit.
     std::uint32_t prefill_chunk        = 0;
+    // Session files record the StateImage layout, which on Muse Glimmer depends on the prefill
+    // unit. When set, an automatic prefill unit is the model's default whatever memory is free,
+    // so files written by one start of the same configuration load in the next.
+    bool stable_session_layout         = false;
     // GPU time, in percent, that decode-ready lanes receive while a request prefills beside them:
     // after a prefill step that took t, they decode for t * share / (100 - share) before the next
     // step. 0 leaves only `decode_rounds_per_prefill`. Valid range [0, 90].
@@ -1009,6 +1014,7 @@ struct MemorySummary {
     std::uint32_t kv_capacity                 = 0; // Resolved page-aligned Main KV capacity.
     std::uint32_t kv_capacity_page_groups     = 0;
     std::uint32_t kv_capacity_max_page_groups = 0;
+    std::uint32_t prefill_chunk               = 0; // Resolved prefill unit, in prompt tokens.
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
     ArenaMemorySummary weights;
     ArenaMemorySummary sequence;

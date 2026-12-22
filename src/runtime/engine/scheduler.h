@@ -101,6 +101,7 @@ public:
         bool cold                      = false;
         std::uint64_t last_step_ns     = 0;
         std::uint32_t last_step_tokens = 0;
+        bool started                   = false; // has run a prefill step
     };
 
     class FifoSnapshot {
@@ -375,12 +376,26 @@ public:
     // The lane whose prefill runs next among the runnable staged prefills. Steps alternate
     // between the oldest prefill and the one with the least prompt left: a short suffix admitted
     // beside a long prompt runs at once, and the long prompt keeps at least every other step.
+    //
+    // `state_fork_open` reports that an admitted lane still reads the state it was forked from.
+    // Its first step closes that Fork, and no capture can be reserved before it does: a prefill
+    // that has not stepped yet then runs ahead of every prefill that could reach a capture
+    // frontier.
     [[nodiscard]] std::optional<std::uint32_t>
-    select_prefill_lane(const std::array<bool, kMaximumConcurrency>& runnable) const noexcept {
+    select_prefill_lane(const std::array<bool, kMaximumConcurrency>& runnable,
+                        bool state_fork_open = false) const noexcept {
+        bool unstarted_only = false;
+        if (state_fork_open) {
+            for (std::uint32_t lane = 0; lane < prefill_owners_.size(); ++lane) {
+                unstarted_only = unstarted_only || (prefill_owners_[lane] && runnable[lane] &&
+                                                    !prefill_owners_[lane]->started);
+            }
+        }
         std::optional<std::uint32_t> oldest;
         std::optional<std::uint32_t> shortest;
         for (std::uint32_t lane = 0; lane < prefill_owners_.size(); ++lane) {
             if (!prefill_owners_[lane] || !runnable[lane]) { continue; }
+            if (unstarted_only && prefill_owners_[lane]->started) { continue; }
             const PrefillOwner& owner = *prefill_owners_[lane];
             if (!oldest || owner.order < prefill_owners_[*oldest]->order) { oldest = lane; }
             if (!shortest ||
@@ -420,6 +435,7 @@ public:
         }
         oldest_prefill_owed_ = oldest != lane;
         PrefillOwner& owner  = *prefill_owners_[lane];
+        owner.started        = true;
         owner.remaining_tokens -= std::min(owner.remaining_tokens, tokens);
         if (tokens != 0 && step_ns != 0) {
             owner.last_step_tokens = tokens;

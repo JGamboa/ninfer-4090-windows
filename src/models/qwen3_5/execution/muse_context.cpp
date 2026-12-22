@@ -124,6 +124,10 @@ void TextContext::muse_run_layers(Tensor& x, std::int32_t tokens, std::int32_t b
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
         if (sink != nullptr) { sink->capture_layer(static_cast<int>(layer), x, ctx_.stream); }
+        if (probe.observe_summary != nullptr && sparse_global && !geometry.sliding) {
+            probe.observe_summary(probe.summary_user, static_cast<int>(layer), positions, kv_rows,
+                                  valid_columns, cache, sparse.summary, ctx_.stream);
+        }
         if (probe.observe != nullptr) {
             probe.observe(probe.user, "layer", static_cast<int>(layer), muse_probe_position_, x,
                           ctx_.stream);

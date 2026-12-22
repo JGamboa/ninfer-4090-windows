@@ -183,6 +183,7 @@ int main(int argc, char** argv) {
         fill_cuda_environment(env, options.device);
         env.load   = engine.load_summary();
         env.memory = engine.memory_summary();
+        env.prefill_chunk = env.memory.prefill_chunk; // the resolved unit
 
         prime_decode_graph(engine, env, corpus);
 

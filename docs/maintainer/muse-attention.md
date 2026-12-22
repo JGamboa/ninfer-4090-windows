@@ -316,7 +316,12 @@ Not implemented here (out of the requested scope or not verified):
    5-column call on ring, paged BF16 and paged INT4 at several ring offsets, plus a control showing
    the unmasked duplicate overwrites the live column) and T = 12, 16 attention cases.
 5. **Prefill speed**: the BF16 routes (sliding ring, paged BF16) are at 105-115 TFLOP/s with FP32
-   accumulation; an FP16-accumulate `P V` for them was not built.
+   accumulation. An FP16-accumulate `P V` for the sliding ring (stage-normalized `P`, V converted
+   BF16 to FP16 in registers, section 5.1 style) was built, passed the FP64 oracle and was
+   discarded: the Op went from 667 to 613 us per 2048-token call (496 to 464 us at 1024), which is
+   about 1 us/token over the 39 sliding layers, and three interleaved end-to-end A/B runs of
+   `ninfer_bench` (3584, 15872 and 32768 tokens, 4 repetitions each) moved by +0.1 %, +0.5 % and
+   +0.6 %, inside the run-to-run spread.
 6. Contexts above 2^24 positions are rejected; 1M-token (model limit) paged addressing uses 32-bit
    `position>>6` and 64-bit element offsets; benchmarked to 1046528, oracle-qualified to 100000.
 
@@ -512,8 +517,61 @@ launches cost about what the shorter key read saves. At 1.02M a sparse round is 
   mass spread over the whole context are the expected weak point.
 - Exact prefill at 1.02M was not re-run (18 min of a shared GPU); exact retrieval at 641K-1M comes
   from the earlier dense run of the same needle prompt.
-- Multi-lane serving, prefix reuse, turn checkpoints and slot save/restore in sparse mode were not
-  exercised: the summary plane rides the generic page pool, and `ninfer_muse_spec_equivalence_test`
-  runs in exact mode only (sparse mode is not expected to pass it, section 9.1).
-- BF16 global KV with sparse attention is covered by the Op test only, not end to end.
+- `ninfer_muse_spec_equivalence_test` runs in exact mode only (sparse mode is not expected to pass
+  it, section 9.1); the serving paths of sparse mode are qualified in section 9.8.
 - Vision inputs were not tried.
+
+### 9.8 Serving qualification
+
+`ninfer_muse_sparse_reuse_test <text artifact> [<dflash2 artifact>]` drives the public Engine in
+sparse mode with a reduced selection (`top=8,sink=1,local=4`, active above 832 tokens) and audits
+the key-summary plane through the `MuseProbe::observe_summary` hook: after every audited global
+layer call it downloads the lane's block table, its stored keys and the summary plane, and requires
+every summary sub-block at or below the row's last written position to equal the FP64 mean of the
+independently decoded keys (INT4 codes with their stored group scales, or BF16). All prefill calls
+and a sample of decode and verify calls are audited (worst observed 0.44 of the tolerance). The
+scenarios, each for INT4 with 16- and 64-token summaries and for BF16 global KV:
+
+- cold prefill and decode; a turn continuation on the retained prefix; a branch on a shared system
+  prompt; slot save, erase, restore and a continuation on the restored session;
+- two lanes under KV pressure: a 7.6K-token session spilled to the Host by two 3K-token sessions
+  (89 pages out, 88 back) and resumed;
+- DFlash-2 K=7 verify blocks on two lanes that share a prefix, and a continuation;
+- session files across configurations: an exact server rejects sparse files and the reverse, a
+  different summary width or KV dtype is rejected, the same configuration loads in a new Engine.
+  Files that differ only in `top`, `sink`, `local` or `tile` load, as intended: those change the
+  selection, not the stored state. A file saved under another prefill unit is rejected (the
+  sliding rings are sized by it).
+
+What is not equivalent in sparse mode, by construction (section 9.1):
+
+- a prefill that resumes from a reused prefix is not bit-equal to the cold prefill of the same
+  prompt unless the reuse frontier is a multiple of the tile width: tiles are counted from the
+  first column of each call. The stored summaries are identical; only the selection differs.
+  Measured on a 3.6K-token prompt: first-token candidate error 0.15-0.18 against the cold run, and
+  8 to 24 of the next 24 greedy tokens equal;
+- decode (one column), speculative verify (K+1 columns sharing a selection) and prefill select
+  blocks for different column groups, so accepted speculative tokens are those of the verify-block
+  selection, not of a one-column decode. Acceptance is unaffected in practice (below).
+
+Serving runs (`tools/bench/run_serve_multi_agent.py`, RTX 4090, INT4, DFlash-2 K=7,
+`--kv-capacity auto`, `--host-kv-mib 4096`, GPU shared with other work), all without errors:
+
+| Run | Prefill of the shared prefix | Reused requests, TTFT | Decode per lane | Tokens per round |
+|---|---|---|---|---|
+| exact, 4 lanes x 262144, 190.7K-token prefix | 49.4 s (3.86K tok/s, unit 2048) | 0.42-0.56 s | 84-130 tok/s | 2.79 |
+| sparse, 4 lanes x 262144, same prompts | 33.3 s (5.73K tok/s, unit 1024) | 0.39-0.50 s | 96-155 tok/s | 2.78 |
+| sparse, 4 lanes, default explicit 262144-token KV | 32.3 s | 0.25-8.3 s (Host spill between lanes) | 107-180 tok/s | 2.88 |
+| sparse, 8 lanes x 131072, 123.6K-token prefix | 22.0 s (5.63K tok/s) | 0.46-1.06 s | 90-156 tok/s | 3.09 |
+| sparse, BF16 global KV, 2 lanes x 65536, 59.8K prefix | 10.0 s (5.97K tok/s) | 0.20-0.24 s | 108-184 tok/s | 3.00 |
+
+The `mixed` scenario (two 2500-token decodes on the reused prefix, a cold 44.8K-token request and
+a returning request) also completed in sparse mode at 4 x 262144 and 8 x 131072.
+
+Slot save/restore through the HTTP route (`--slot-save-path`, 4 lanes x 262144, INT4, DFlash-2 K=7):
+a 123,736-token sparse session saves in 0.82 s (1,026 MB); a restarted exact server refuses the file
+with 400 `slot_restore_failed` ("session snapshot KV configuration does not match the server"); a
+restarted sparse server restores it in 0.79 s, and the next turn reuses 123,734 of 123,754 prompt
+tokens and returns the same greedy answer as the same turn on the original server.
+
+Not covered: `--auto-save-evicted` in sparse mode.

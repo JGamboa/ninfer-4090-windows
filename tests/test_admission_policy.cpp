@@ -263,6 +263,28 @@ int main() {
         runnable[0] = false;
         failures += check(!gate.select_prefill_lane(runnable).has_value(),
                           "a prefill step was selected with no runnable lane");
+        // An admitted lane that still reads its fork source steps before any started prefill: a
+        // capture reached by the older prompt cannot be reserved while that Fork is open.
+        Scheduler forked;
+        forked.add_prefill(0, 214000);
+        forked.on_prefill_step(0, 213000, 1000);
+        forked.add_prefill(1, 150000);
+        forked.add_prefill(2, 180000);
+        std::array<bool, ninfer::kMaximumConcurrency> all{};
+        all[0] = all[1] = all[2] = true;
+        failures += check(forked.select_prefill_lane(all) == 0U,
+                          "settled forks changed the prefill step order");
+        failures += check(forked.select_prefill_lane(all, true) == 1U,
+                          "a started prefill ran ahead of an open state fork");
+        forked.on_prefill_step(1, 1024, 1000);
+        failures += check(forked.select_prefill_lane(all, true) == 2U,
+                          "the second open state fork did not step next");
+        forked.on_prefill_step(2, 0, 0);
+        failures += check(forked.select_prefill_lane(all, true) == 0U,
+                          "an open fork with every prefill started blocked the staged prefills");
+        all[1] = all[2] = false;
+        failures += check(forked.select_prefill_lane(all, true) == 0U,
+                          "a non-runnable unstarted prefill blocked the runnable one");
         // No starvation: with a hot prefill always staged, the oldest still runs every other
         // step until it completes.
         Scheduler fair;

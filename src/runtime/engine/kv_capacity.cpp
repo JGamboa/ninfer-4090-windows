@@ -141,4 +141,26 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
     };
 }
 
+std::optional<KvCapacityResolution>
+resolve_without_capacity_loss(const KvCapacityPolicy& policy, const KvCapacityResolution& base,
+                              const SequenceCapacityCurve& costlier,
+                              std::size_t available_runtime_bytes) {
+    validate_curve(costlier);
+    const std::uint32_t pages = base.main_page_groups;
+    if (pages < costlier.minimum_main_page_groups || pages > costlier.maximum_main_page_groups) {
+        return std::nullopt;
+    }
+    // The capacity of the base plan must fit in the costlier one; an automatic policy keeps its
+    // headroom free as well, also at the minimum capacity, where the base plan may use it.
+    const std::size_t reserve =
+        policy.mode == KvCapacityMode::Automatic ? policy.automatic_headroom_bytes : 0;
+    const std::size_t needed = costlier.reservation_bytes(pages);
+    if (needed > available_runtime_bytes || available_runtime_bytes - needed < reserve) {
+        return std::nullopt;
+    }
+    KvCapacityResolution resolution = resolve_kv_capacity(policy, costlier, available_runtime_bytes);
+    if (resolution.main_page_groups < pages) { return std::nullopt; }
+    return resolution;
+}
+
 } // namespace ninfer::runtime

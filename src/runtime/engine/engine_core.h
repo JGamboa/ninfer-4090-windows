@@ -264,6 +264,7 @@ public:
         out.kv_capacity_mode                   = resolution.mode;
         out.kv_capacity_page_groups            = resolution.main_page_groups;
         out.kv_capacity_max_page_groups        = resolution.maximum_main_page_groups;
+        out.prefill_chunk                      = prefill_chunk_;
         out.minimum_runtime_reservation_bytes  = resolution.minimum_runtime_reservation_bytes;
         out.kv_capacity_increment_bytes        = resolution.bytes_per_additional_main_page_group;
         out.runtime_reservation_bytes          = resolution.runtime_reservation_bytes;
@@ -2402,7 +2403,8 @@ private:
                         !resource_transition_open && !slots_[lane]->capture_pending;
                 }
                 const std::optional<std::uint32_t> prefill_lane =
-                    scheduler_.select_prefill_lane(prefill_runnable_lanes);
+                    scheduler_.select_prefill_lane(prefill_runnable_lanes,
+                                                   instance_.program->has_unsettled_state_fork());
                 const bool prefill_runnable = prefill_lane.has_value();
                 // Rounds and time owed to the decoding lanes belong to a prefill step; with none
                 // running, or no lane left to decode, the debt is void.

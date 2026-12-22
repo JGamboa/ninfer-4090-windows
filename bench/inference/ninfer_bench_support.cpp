@@ -305,7 +305,7 @@ std::string usage_text(std::string_view program) {
         << ")\n"
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
-        << " (default: " << kDefaultPrefillChunk << ")\n"
+        << " (default: the model's automatic unit, reported in config)\n"
         << "  --kv-dtype <bf16|int8|int4|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8>  KV cache "
            "storage (default: bf16)\n"
         << "  --global-attention <exact|sparse>  Muse Glimmer global attention (default: exact)\n"
