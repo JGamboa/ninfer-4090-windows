@@ -434,12 +434,17 @@ slot is vacant (`--max-shared-prefixes`); any number of later requests fork it c
 while the first one is still generating. A request that arrives while another one is still
 prefilling the same prefix waits for that publication instead of recomputing it, so it must be
 allowed to wait that long: raise `--pending-timeout-ms` above the prefill time of the longest
-shared prefix (a 200K-token prefix takes about a minute on Muse Glimmer; the default is 30 s).
+shared prefix (a 191K-token prefix takes 29.5 s on Muse Glimmer with sparse global attention and
+48.4 s with exact, on an RTX 4090; the default is 30 s).
 These candidates do not count against the four writes and need no request field;
 `mode:"explicit"` restricts writes to the request's own breakpoints.
 
 These fields are optimization hints. A legal boundary that cannot be represented as an exact
-rendered-token frontier is ignored without changing prompt content. `prompt_cache_key` is not an
+rendered-token frontier is ignored without changing prompt content. This happens to a breakpoint
+between two text parts of one message when one token spans both: `):` and the blank line after it are
+a single Muse Glimmer token, so a part ending in `):` before a part starting with a blank line
+publishes nothing and the next request prefills it all again. End the marked part with the blank
+line instead. `prompt_cache_key` is not an
 Engine session key or prefix identity. Valid TTL/retention values are accepted, but NInfer does not
 promise their wall-clock residency; physical retention follows the resource scheduler.
 
@@ -927,6 +932,29 @@ independent startup-fixed pinned-memory capacities; Host KV is shared by Main an
 Backend pool and is consumed in physical page extents. `--no-prefix-reuse` selects root-only Engine
 mode and cannot be combined with any of the seven explicit context-cache capacity flags, including
 zero-valued flags.
+
+`--anchor-interval-tokens` helps one shape of workload, prompts that diverge inside a long message,
+and costs another. Muse Glimmer on the RTX 4090 (sparse global attention, INT4 KV, DFlash-2,
+2026-12-22), a second 131K-token prompt that differs from the first in its last ~190 tokens, both in
+one user message:
+
+| Configuration | Tokens computed | Prefill |
+|---|---:|---:|
+| `0` (default) | 131,041 | 20.2 s |
+| `16384` | 16,353 | 2.6 s |
+| `8192` | 8,161 | 1.3 s |
+| `4096` | 4,065 | 0.7 s |
+| `0`, explicit breakpoint after the shared text | 243 | 0.1 s |
+| `0`, shared text as the system message | 23 | 0.1 s |
+
+The first prefill costs the same in every row (20 s). Interval anchors share the
+`--max-long-anchors-per-continuation` slots with the message-boundary anchors, and a full set drops
+its shallowest anchor. With the default cap of 2 a last message longer than two intervals therefore
+loses the anchor before it: replacing a 26K-token last message after a 107K-token history computes
+26K tokens (4 s) at `0`, all 134K (21 s) at `8192`, and 26K again at `8192` with a cap of 4. Mark
+the shared text or put it in its own message when the client can; otherwise set the interval
+together with a cap above the longest message divided by the interval. Each retained anchor holds one
+Device or Host StateImage slot.
 
 Run `./build/apps/ninfer-serve --help` for the exact option contract.
 

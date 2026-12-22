@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Multi-agent shared-prefix scenarios against a resident ninfer-serve.
 
-Each scenario sends OpenAI chat requests whose system message is one long document (the shared
-prefix) and whose user message differs per agent, then reads the server's request-log JSONL for
+Each scenario sends OpenAI chat requests that share one long document, normally as the system
+message with a different user message per agent, then reads the server's request-log JSONL for
 what the Engine actually did: prefill tokens computed against reused, the reuse path, queue wait,
 planner fallbacks and slot occupancy. The client side supplies TTFT and token rates.
 
@@ -11,6 +11,8 @@ Scenarios (``--scenario``):
   mixed    two agents decode long answers on the prefix while a cold prompt of another document
            arrives, then one more agent returns to the first prefix.
   single   one agent on the prefix, then a second question on it (cold cost against warm cost).
+  tail     like single, but the document and a ``--tail-chars`` tail that differs per request are
+           one user message, so no message boundary marks where the prompts diverge.
 
 The script can start the server itself (``--serve-exe`` and ``--weights``, plus any server flags
 after ``--``) or attach to a running one (``--url`` and ``--request-log``). Python standard library
@@ -83,15 +85,19 @@ class Client:
         self.results: list[dict] = []
         self.origin = time.time()
 
-    def request(self, tag: str, system: str, user: str, max_tokens: int) -> None:
-        content: object = system
+    def request(self, tag: str, document: str, user: str, max_tokens: int,
+                one_message: bool = False) -> None:
+        part: dict = {"type": "text", "text": document}
         if self.mark:
-            content = [{"type": "text", "text": system,
-                        "prompt_cache_breakpoint": {"mode": "explicit"}}]
+            part["prompt_cache_breakpoint"] = {"mode": "explicit"}
+        if one_message:
+            messages = [{"role": "user", "content": [part, {"type": "text", "text": user}]}]
+        else:
+            messages = [{"role": "system", "content": [part] if self.mark else document},
+                        {"role": "user", "content": user}]
         body = json.dumps({
             "model": self.model,
-            "messages": [{"role": "system", "content": content},
-                         {"role": "user", "content": user}],
+            "messages": messages,
             "max_tokens": max_tokens, "temperature": 0, "stream": True,
             "stream_options": {"include_usage": True},
         }).encode()
@@ -231,16 +237,19 @@ class GpuMemoryPeak(threading.Thread):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--scenario", choices=["shared", "mixed", "single"], default="shared")
+    parser.add_argument("--scenario", choices=["shared", "mixed", "single", "tail"],
+                        default="shared")
     parser.add_argument("--agents", type=int, default=4)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--prefix-chars", type=int, default=700_000,
-                        help="characters of the shared system document")
+                        help="characters of the shared document")
+    parser.add_argument("--tail-chars", type=int, default=700,
+                        help="characters after the shared document that differ per request (tail)")
     parser.add_argument("--cold-chars", type=int, default=150_000,
                         help="characters of the unrelated cold document (mixed)")
     parser.add_argument("--max-tokens", type=int, default=300)
     parser.add_argument("--mark", action="store_true",
-                        help="put an explicit prompt_cache_breakpoint on the system message")
+                        help="put an explicit prompt_cache_breakpoint after the shared document")
     parser.add_argument("--url", default="http://127.0.0.1:18431")
     parser.add_argument("--model", default=None, help="model id (default: ask /v1/models)")
     parser.add_argument("--request-log", type=pathlib.Path, default=None)
@@ -296,6 +305,15 @@ def main() -> int:
         elif args.scenario == "single":
             for round_index in range(args.rounds):
                 client.request(f"r{round_index}a0", prefix, next(question), args.max_tokens)
+        elif args.scenario == "tail":
+            # The blank line belongs to the document: a breakpoint inside a message only exists when
+            # the text before and after it does not share a token, and "):" + "\n\n" would.
+            document = prefix + "\n\n"
+            for round_index in range(args.rounds):
+                tail = f"Request {round_index}: {next(question)} Context of the question: "
+                tail += build_corpus(args.tail_chars, variant=round_index + 1)
+                client.request(f"r{round_index}a0", document, tail[: args.tail_chars],
+                               args.max_tokens, True)
         else:
             client.request("warm", prefix, next(question), 16)
             cold = build_corpus(args.cold_chars, variant=7)

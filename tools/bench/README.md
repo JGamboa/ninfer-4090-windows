@@ -163,11 +163,11 @@ not alter the measurement method.
 ## Multi-agent shared-prefix benchmark
 
 `run_serve_multi_agent.py` measures what several agents on one long shared prefix cost: it sends
-OpenAI chat requests whose system message is one long document built from this repository's own
-documentation and whose user message differs per agent, and joins the client view (TTFT, total,
-tokens per second) with the server's request log (prefill tokens computed against reused, reuse
-path, queue wait, planner fallbacks, in-flight prefix waits, slot occupancy) and the sampled GPU
-memory peak. It starts the server itself, or attaches to a running one with `--url` and
+OpenAI chat requests that share one long document built from this repository's own documentation
+(the system message, except in `tail`) and differ in the text after it, and joins the client view
+(TTFT, total, tokens per second) with the server's request log (prefill tokens computed against
+reused, reuse path, queue wait, planner fallbacks, in-flight prefix waits, slot occupancy) and the
+sampled GPU memory peak. It starts the server itself, or attaches to a running one with `--url` and
 `--request-log`.
 
 ```bash
@@ -183,11 +183,15 @@ python3 tools/bench/run_serve_multi_agent.py --scenario mixed --prefix-chars 620
 
 # one agent: cold cost of the prefix against the warm second question
 python3 tools/bench/run_serve_multi_agent.py --scenario single --prefix-chars 2900000 ...
+
+# two prompts that diverge ~192 tokens before the end of one long user message
+python3 tools/bench/run_serve_multi_agent.py --scenario tail --prefix-chars 425000 --tail-chars 640 ...
 ```
 
-`--mark` puts an explicit `prompt_cache_breakpoint` on the system message, which is the reference
-for what the automatic structural prefix should reach without it. About 2.9 characters of this
-corpus are one Muse Glimmer token.
+`--mark` puts an explicit `prompt_cache_breakpoint` after the shared document, which is the
+reference for what the automatic structural prefix (`shared`, `single`) or
+`--anchor-interval-tokens` (`tail`) should reach without it. About 3.2 characters of this corpus
+are one Muse Glimmer token.
 
 ## Concurrent serving benchmark
 
