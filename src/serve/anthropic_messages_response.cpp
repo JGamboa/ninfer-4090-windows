@@ -244,10 +244,10 @@ std::string AnthropicMessagesStream::start_with_cache(std::optional<int> cache_r
 }
 
 std::vector<std::string> AnthropicMessagesStream::reasoning_delta(const std::string& text) {
-    if (!started_ || finished_ || text_open_) {
+    if (!started_ || finished_) {
         throw std::logic_error("invalid Anthropic reasoning delta state");
     }
-    std::vector<std::string> events;
+    std::vector<std::string> events = close_text();
     if (!thinking_open_) {
         thinking_index_ = next_index_++;
         thinking_open_  = true;
@@ -318,12 +318,7 @@ std::vector<std::string> AnthropicMessagesStream::finish(const GenerationOutcome
 
     std::vector<std::string> events;
     const std::string reasoning_suffix = outcome.reasoning.substr(reasoning_.size());
-    if (!reasoning_suffix.empty()) {
-        if (text_open_) {
-            throw std::logic_error("terminal Anthropic reasoning appeared after streamed text");
-        }
-        append(events, reasoning_delta(reasoning_suffix));
-    }
+    if (!reasoning_suffix.empty()) { append(events, reasoning_delta(reasoning_suffix)); }
     const std::string content_suffix = outcome.text.substr(content_.size());
     if (!content_suffix.empty()) { append(events, content_delta(content_suffix)); }
     append(events, close_thinking());

@@ -747,6 +747,62 @@ int test_stream_response() {
     return failures;
 }
 
+// Muse Glimmer addresses several messages to itself and to the user in one turn, so the Engine may
+// return to the Reasoning channel after Content. Chat Completions has one flat field per channel: a
+// client that concatenates each field must obtain the aggregate message.
+int test_stream_alternating_channels() {
+    int failures = 0;
+    OpenAIChatStream stream(identity(), true);
+    std::vector<std::string> events{stream.start()};
+    events.push_back(stream.content_delta("Checking."));
+    events.push_back(stream.reasoning_delta("first "));
+    events.push_back(stream.reasoning_delta("thought"));
+    events.push_back(stream.content_delta("\n\nans"));
+    events.push_back(stream.reasoning_delta("\n\nsecond"));
+
+    GenerationOutcome outcome = sample_outcome();
+    outcome.text              = "Checking.\n\nanswer";
+    outcome.reasoning         = "first thought\n\nsecond thought";
+    for (std::string& event : stream.finish(outcome)) { events.push_back(std::move(event)); }
+
+    failures += check(events.back() == "data: [DONE]\n\n", "alternating stream ends with DONE");
+    std::string reasoning;
+    std::string content;
+    std::string order;
+    int finish_chunks = 0;
+    for (std::size_t index = 0; index + 1 < events.size(); ++index) {
+        const Json event = parse_sse(events[index]);
+        failures += check(!event.contains("error"), "alternating stream reports no error");
+        if (event["choices"].empty()) { continue; }
+        const Json& choice = event["choices"][0];
+        if (!choice["finish_reason"].is_null()) { ++finish_chunks; }
+        const Json& delta = choice["delta"];
+        if (delta.contains("reasoning_content")) {
+            reasoning += delta["reasoning_content"].get<std::string>();
+            order += 'r';
+        }
+        if (delta.contains("content") && !delta.contains("role")) {
+            content += delta["content"].get<std::string>();
+            order += 'c';
+        }
+    }
+    const Json message =
+        Json::parse(make_chat_completion_response(identity(), outcome))["choices"][0]["message"];
+    failures += check(reasoning == message["reasoning_content"].get<std::string>() &&
+                          content == message["content"].get<std::string>(),
+                      "concatenated alternating deltas equal the aggregate message");
+    failures += check(order.starts_with("crrcr") && finish_chunks == 1,
+                      "alternating deltas keep generation order before one terminal chunk");
+
+    OpenAIChatStream mismatch(identity(), false);
+    (void)mismatch.start();
+    (void)mismatch.content_delta("Checking.");
+    (void)mismatch.reasoning_delta("different");
+    failures += check(throws_logic([&] { (void)mismatch.finish(outcome); }),
+                      "stream encoder rejects terminal/reasoning divergence");
+    return failures;
+}
+
 int test_stream_observations() {
     int failures = 0;
     OpenAIChatStream stream(identity(), true, true, true);
@@ -849,6 +905,7 @@ int main() {
     failures += test_stops_and_ranges();
     failures += test_aggregate_response();
     failures += test_stream_response();
+    failures += test_stream_alternating_channels();
     failures += test_stream_observations();
     failures += test_common_objects();
     if (failures == 0) { std::cout << "OpenAI Chat protocol tests passed\n"; }

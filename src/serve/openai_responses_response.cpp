@@ -31,12 +31,62 @@ std::string response_status(ninfer::FinishReason reason) {
     return "failed";
 }
 
-struct ItemIds {
-    std::string reasoning;
-    std::string message;
-    std::vector<std::string> function_calls;
-    std::vector<std::string> call_ids;
+// One run of output on one channel: a `reasoning` or `message` Item. A model may return to a channel
+// it already left, so a response holds any number of them in generation order.
+struct TextItem {
+    ninfer::OutputChannel channel = ninfer::OutputChannel::Content;
+    std::string id;
+    std::string text;
+    std::string status = "in_progress";
 };
+
+struct CallItem {
+    std::string id;
+    std::string call_id;
+};
+
+struct OutputItems {
+    std::vector<TextItem> text;
+    std::vector<CallItem> calls;
+};
+
+bool is_reasoning(const TextItem& item) { return item.channel == ninfer::OutputChannel::Reasoning; }
+
+TextItem new_text_item(ninfer::OutputChannel channel, std::string text = {}) {
+    return TextItem{.channel = channel,
+                    .id      = new_openai_response_item_id(
+                        channel == ninfer::OutputChannel::Reasoning ? "rs" : "msg"),
+                    .text    = std::move(text)};
+}
+
+std::vector<CallItem> new_call_items(std::size_t count) {
+    std::vector<CallItem> items;
+    items.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        items.push_back(CallItem{.id      = new_openai_response_item_id("fc"),
+                                 .call_id = new_openai_response_item_id("call")});
+    }
+    return items;
+}
+
+Json content_part(const TextItem& item, const std::string& text) {
+    if (is_reasoning(item)) { return Json{{"type", "reasoning_text"}, {"text", text}}; }
+    return Json{{"type", "output_text"}, {"annotations", Json::array()}, {"text", text}};
+}
+
+Json text_item_json(const TextItem& item) {
+    Json content = item.status == "in_progress" ? Json::array()
+                                                : Json::array({content_part(item, item.text)});
+    Json value   = {{"id", item.id}, {"status", item.status}, {"content", std::move(content)}};
+    if (is_reasoning(item)) {
+        value["type"]    = "reasoning";
+        value["summary"] = Json::array();
+    } else {
+        value["type"] = "message";
+        value["role"] = "assistant";
+    }
+    return value;
+}
 
 void add_wire_function_identity(Json& object, const OpenAIResponsesCreateRequest& request,
                                 std::string_view engine_name) {
@@ -92,54 +142,45 @@ bool needs_message_item(const GenerationOutcome& outcome, const std::string& sta
     return status == "completed";
 }
 
+// Status of the last text Item, the only one the end of generation can cut. Calls after reasoning
+// prove that the reasoning was complete.
+std::string last_text_item_status(const TextItem& last, const GenerationOutcome& outcome) {
+    return response_status(outcome.finish_reason) == "completed" ||
+                   (is_reasoning(last) && !outcome.tool_calls.empty())
+               ? "completed"
+               : "incomplete";
+}
+
+// An aggregate outcome carries one text per channel, without the order in which they alternated.
+OutputItems aggregate_items(const GenerationOutcome& outcome) {
+    OutputItems items;
+    if (!outcome.reasoning.empty()) {
+        items.text.push_back(new_text_item(ninfer::OutputChannel::Reasoning, outcome.reasoning));
+    }
+    if (needs_message_item(outcome, response_status(outcome.finish_reason))) {
+        items.text.push_back(new_text_item(ninfer::OutputChannel::Content, outcome.text));
+    }
+    for (TextItem& item : items.text) { item.status = "completed"; }
+    if (!items.text.empty()) {
+        items.text.back().status = last_text_item_status(items.text.back(), outcome);
+    }
+    items.calls = new_call_items(outcome.tool_calls.size());
+    return items;
+}
+
 BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_at,
                                    const OpenAIResponsesCreateRequest& request,
                                    const OpenAIResponsesRuntimeValues& runtime,
-                                   const GenerationOutcome& outcome, ItemIds ids) {
+                                   const GenerationOutcome& outcome, const OutputItems& items) {
     BuiltOpenAIResponse built;
-    const std::string status      = response_status(outcome.finish_reason);
-    const std::string item_status = status == "completed" ? "completed" : "incomplete";
-
-    if (!outcome.reasoning.empty()) {
-        if (ids.reasoning.empty()) { ids.reasoning = new_openai_response_item_id("rs"); }
-        const char* reasoning_status = (!outcome.text.empty() || !outcome.tool_calls.empty())
-                                           ? "completed"
-                                           : item_status.c_str();
-        built.output_items.push_back(
-            Json{{"id", ids.reasoning},
-                 {"type", "reasoning"},
-                 {"status", reasoning_status},
-                 {"summary", Json::array()},
-                 {"content",
-                  Json::array({Json{{"type", "reasoning_text"}, {"text", outcome.reasoning}}})}});
-    }
-
-    if (needs_message_item(outcome, status)) {
-        if (ids.message.empty()) { ids.message = new_openai_response_item_id("msg"); }
-        built.output_items.push_back(
-            Json{{"id", ids.message},
-                 {"type", "message"},
-                 {"status", item_status},
-                 {"role", "assistant"},
-                 {"content", Json::array({Json{{"type", "output_text"},
-                                               {"annotations", Json::array()},
-                                               {"text", outcome.text}}})}});
-    }
-
-    ids.function_calls.resize(outcome.tool_calls.size());
-    ids.call_ids.resize(outcome.tool_calls.size());
+    const std::string status = response_status(outcome.finish_reason);
+    for (const TextItem& item : items.text) { built.output_items.push_back(text_item_json(item)); }
     for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
-        if (ids.function_calls[index].empty()) {
-            ids.function_calls[index] = new_openai_response_item_id("fc");
-        }
-        if (ids.call_ids[index].empty()) {
-            ids.call_ids[index] = new_openai_response_item_id("call");
-        }
         const ninfer::GeneratedToolCall& call = outcome.tool_calls[index];
-        Json item                             = {{"id", ids.function_calls[index]},
+        Json item                             = {{"id", items.calls[index].id},
                                                  {"type", "function_call"},
                                                  {"status", "completed"},
-                                                 {"call_id", ids.call_ids[index]},
+                                                 {"call_id", items.calls[index].call_id},
                                                  {"arguments", call.arguments_json}};
         add_wire_function_identity(item, request, call.name);
         built.output_items.push_back(std::move(item));
@@ -153,15 +194,16 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
         history.tool_calls.reserve(outcome.tool_calls.size());
         for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
             const ninfer::GeneratedToolCall& call = outcome.tool_calls[index];
-            history.tool_calls.push_back(ToolCall{.id             = ids.call_ids[index],
+            history.tool_calls.push_back(ToolCall{.id             = items.calls[index].call_id,
                                                   .name           = call.name,
                                                   .arguments_json = call.arguments_json});
         }
-        if (!outcome.text.empty()) {
+        for (const TextItem& item : items.text) {
+            if (is_reasoning(item) || item.text.empty()) { continue; }
             ContentPart part;
             part.kind     = ContentKind::Text;
             part.type_raw = "output_text";
-            part.text     = outcome.text;
+            part.text     = item.text;
             history.content.push_back(std::move(part));
         }
         built.output_history.push_back(std::move(history));
@@ -211,7 +253,7 @@ BuiltOpenAIResponse make_openai_response_object(const std::string& id, std::int6
                                                 const OpenAIResponsesCreateRequest& request,
                                                 const OpenAIResponsesRuntimeValues& runtime,
                                                 const GenerationOutcome& outcome) {
-    return build_response(id, created_at, request, runtime, outcome, {});
+    return build_response(id, created_at, request, runtime, outcome, aggregate_items(outcome));
 }
 
 std::string make_openai_response_input_tokens_body(int input_tokens) {
@@ -231,90 +273,77 @@ public:
         return fields;
     }
 
-    std::vector<std::string> ensure_reasoning() {
-        if (reasoning_started) { return {}; }
-        reasoning_started = true;
-        ids.reasoning     = new_openai_response_item_id("rs");
-        reasoning_index   = next_output_index++;
-        const Json item   = {{"id", ids.reasoning},
-                             {"type", "reasoning"},
-                             {"status", "in_progress"},
-                             {"summary", Json::array()},
-                             {"content", Json::array()}};
-        const Json part   = {{"type", "reasoning_text"}, {"text", ""}};
+    // Text Items precede calls, so an Item's position is its output index.
+    std::vector<std::string> open_text(ninfer::OutputChannel channel) {
+        items.text.push_back(new_text_item(channel));
+        text_open                  = true;
+        const TextItem& item       = items.text.back();
+        const std::size_t position = items.text.size() - 1;
         return {sse(event("response.output_item.added",
-                          Json{{"output_index", reasoning_index}, {"item", item}})),
-                sse(event("response.content_part.added", Json{{"item_id", ids.reasoning},
-                                                              {"output_index", reasoning_index},
+                          Json{{"output_index", position}, {"item", text_item_json(item)}})),
+                sse(event("response.content_part.added", Json{{"item_id", item.id},
+                                                              {"output_index", position},
                                                               {"content_index", 0},
-                                                              {"part", part}}))};
+                                                              {"part", content_part(item, "")}}))};
     }
 
-    std::vector<std::string> close_reasoning(const std::string& final_text,
-                                             const char* item_status = "completed") {
-        if (!reasoning_started || reasoning_done) { return {}; }
-        reasoning_done  = true;
-        reasoning_text  = final_text;
-        const Json part = {{"type", "reasoning_text"}, {"text", reasoning_text}};
-        const Json item = {{"id", ids.reasoning},
-                           {"type", "reasoning"},
-                           {"status", item_status},
-                           {"summary", Json::array()},
-                           {"content", Json::array({part})}};
-        return {sse(event("response.reasoning_text.done", Json{{"item_id", ids.reasoning},
-                                                               {"output_index", reasoning_index},
-                                                               {"content_index", 0},
-                                                               {"text", reasoning_text}})),
-                sse(event("response.content_part.done", Json{{"item_id", ids.reasoning},
-                                                             {"output_index", reasoning_index},
-                                                             {"content_index", 0},
-                                                             {"part", part}})),
+    std::vector<std::string> close_text(const std::string& status) {
+        if (!text_open) { return {}; }
+        text_open                  = false;
+        TextItem& item             = items.text.back();
+        item.status                = status;
+        const std::size_t position = items.text.size() - 1;
+        Json text_done             = {{"item_id", item.id},
+                                      {"output_index", position},
+                                      {"content_index", 0},
+                                      {"text", item.text}};
+        if (!is_reasoning(item)) { text_done["logprobs"] = Json::array(); }
+        return {sse(event(is_reasoning(item) ? "response.reasoning_text.done"
+                                             : "response.output_text.done",
+                          std::move(text_done))),
+                sse(event("response.content_part.done",
+                          Json{{"item_id", item.id},
+                               {"output_index", position},
+                               {"content_index", 0},
+                               {"part", content_part(item, item.text)}})),
                 sse(event("response.output_item.done",
-                          Json{{"output_index", reasoning_index}, {"item", item}}))};
+                          Json{{"output_index", position}, {"item", text_item_json(item)}}))};
     }
 
-    std::vector<std::string> ensure_message() {
-        if (message_started) { return {}; }
-        message_started = true;
-        ids.message     = new_openai_response_item_id("msg");
-        message_index   = next_output_index++;
-        const Json item = {{"id", ids.message},
-                           {"type", "message"},
-                           {"status", "in_progress"},
-                           {"role", "assistant"},
-                           {"content", Json::array()}};
-        const Json part = {{"type", "output_text"}, {"annotations", Json::array()}, {"text", ""}};
-        return {sse(event("response.output_item.added",
-                          Json{{"output_index", message_index}, {"item", item}})),
-                sse(event("response.content_part.added", Json{{"item_id", ids.message},
-                                                              {"output_index", message_index},
-                                                              {"content_index", 0},
-                                                              {"part", part}}))};
+    // A change of channel completes the open Item and starts the next one.
+    std::vector<std::string> text_delta(ninfer::OutputChannel channel, const std::string& text) {
+        if (text.empty()) { return {}; }
+        std::vector<std::string> events;
+        if (!text_open || items.text.back().channel != channel) {
+            events                         = close_text("completed");
+            std::vector<std::string> added = open_text(channel);
+            events.insert(events.end(), std::make_move_iterator(added.begin()),
+                          std::make_move_iterator(added.end()));
+        }
+        TextItem& item = items.text.back();
+        item.text += text;
+        Json fields = {{"item_id", item.id},
+                       {"output_index", items.text.size() - 1},
+                       {"content_index", 0},
+                       {"delta", text}};
+        if (!is_reasoning(item)) { fields["logprobs"] = Json::array(); }
+        events.push_back(sse(event(is_reasoning(item) ? "response.reasoning_text.delta"
+                                                      : "response.output_text.delta",
+                                   std::move(fields))));
+        return events;
     }
 
-    std::vector<std::string> close_message(const std::string& final_text,
-                                           const char* item_status = "completed") {
-        if (!message_started || message_done) { return {}; }
-        message_done    = true;
-        content_text    = final_text;
-        const Json part = {
-            {"type", "output_text"}, {"annotations", Json::array()}, {"text", content_text}};
-        const Json item = {{"id", ids.message},
-                           {"type", "message"},
-                           {"status", item_status},
-                           {"role", "assistant"},
-                           {"content", Json::array({part})}};
-        return {sse(event("response.output_text.done", Json{{"item_id", ids.message},
-                                                            {"output_index", message_index},
-                                                            {"content_index", 0},
-                                                            {"text", content_text},
-                                                            {"logprobs", Json::array()}})),
-                sse(event("response.content_part.done", Json{{"item_id", ids.message},
-                                                             {"output_index", message_index},
-                                                             {"content_index", 0},
-                                                             {"part", part}})),
-                sse(event("response.output_item.done",
-                          Json{{"output_index", message_index}, {"item", item}}))};
+    // The part of a channel's terminal text that has not been streamed yet.
+    std::string unstreamed(ninfer::OutputChannel channel, const std::string& complete) const {
+        std::size_t streamed = 0;
+        for (const TextItem& item : items.text) {
+            if (item.channel != channel) { continue; }
+            if (complete.compare(streamed, item.text.size(), item.text) != 0) {
+                throw std::logic_error("streamed output does not match terminal output");
+            }
+            streamed += item.text.size();
+        }
+        return complete.substr(streamed);
     }
 
     std::string id;
@@ -322,19 +351,11 @@ public:
     OpenAIResponsesCreateRequest request;
     OpenAIResponsesRuntimeValues runtime;
     std::uint64_t sequence = 0;
-    int next_output_index  = 0;
-    int reasoning_index    = -1;
-    int message_index      = -1;
     bool started           = false;
-    bool reasoning_started = false;
-    bool reasoning_done    = false;
-    bool message_started   = false;
-    bool message_done      = false;
+    bool text_open         = false;
     bool finish_built      = false;
     bool terminal_emitted  = false;
-    std::string reasoning_text;
-    std::string content_text;
-    ItemIds ids;
+    OutputItems items;
 };
 
 OpenAIResponsesEventStream::OpenAIResponsesEventStream(std::string response_id,
@@ -363,34 +384,14 @@ std::vector<std::string> OpenAIResponsesEventStream::reasoning_delta(const std::
     if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid reasoning delta event state");
     }
-    if (text.empty()) { return {}; }
-    std::vector<std::string> events = impl_->ensure_reasoning();
-    impl_->reasoning_text += text;
-    events.push_back(sse(
-        impl_->event("response.reasoning_text.delta", Json{{"item_id", impl_->ids.reasoning},
-                                                           {"output_index", impl_->reasoning_index},
-                                                           {"content_index", 0},
-                                                           {"delta", text}})));
-    return events;
+    return impl_->text_delta(ninfer::OutputChannel::Reasoning, text);
 }
 
 std::vector<std::string> OpenAIResponsesEventStream::content_delta(const std::string& text) {
     if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid content delta event state");
     }
-    if (text.empty()) { return {}; }
-    std::vector<std::string> events = impl_->close_reasoning(impl_->reasoning_text);
-    std::vector<std::string> added  = impl_->ensure_message();
-    events.insert(events.end(), std::make_move_iterator(added.begin()),
-                  std::make_move_iterator(added.end()));
-    impl_->content_text += text;
-    events.push_back(
-        sse(impl_->event("response.output_text.delta", Json{{"item_id", impl_->ids.message},
-                                                            {"output_index", impl_->message_index},
-                                                            {"content_index", 0},
-                                                            {"delta", text},
-                                                            {"logprobs", Json::array()}})));
-    return events;
+    return impl_->text_delta(ninfer::OutputChannel::Content, text);
 }
 
 OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationOutcome& outcome) {
@@ -399,60 +400,35 @@ OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationO
     }
     impl_->finish_built = true;
     OpenAIResponsesStreamFinish finished;
-    const std::string status = response_status(outcome.finish_reason);
-    const char* item_status  = status == "completed" ? "completed" : "incomplete";
 
     auto append = [&](std::vector<std::string> events) {
         finished.events_before_terminal.insert(finished.events_before_terminal.end(),
                                                std::make_move_iterator(events.begin()),
                                                std::make_move_iterator(events.end()));
     };
-    if (!outcome.reasoning.empty() && !impl_->reasoning_started) {
-        append(impl_->ensure_reasoning());
-        impl_->reasoning_text = outcome.reasoning;
-        finished.events_before_terminal.push_back(sse(impl_->event(
-            "response.reasoning_text.delta", Json{{"item_id", impl_->ids.reasoning},
-                                                  {"output_index", impl_->reasoning_index},
-                                                  {"content_index", 0},
-                                                  {"delta", outcome.reasoning}})));
+    append(impl_->text_delta(
+        ninfer::OutputChannel::Reasoning,
+        impl_->unstreamed(ninfer::OutputChannel::Reasoning, outcome.reasoning)));
+    append(impl_->text_delta(ninfer::OutputChannel::Content,
+                             impl_->unstreamed(ninfer::OutputChannel::Content, outcome.text)));
+    if (impl_->items.text.empty() &&
+        needs_message_item(outcome, response_status(outcome.finish_reason))) {
+        append(impl_->open_text(ninfer::OutputChannel::Content));
     }
-    const char* reasoning_status =
-        (!outcome.text.empty() || !outcome.tool_calls.empty()) ? "completed" : item_status;
-    append(impl_->close_reasoning(outcome.reasoning, reasoning_status));
-
-    if (needs_message_item(outcome, status)) {
-        append(impl_->ensure_message());
-        if (outcome.text != impl_->content_text) {
-            if (!outcome.text.starts_with(impl_->content_text)) {
-                throw std::logic_error("streamed content does not match terminal content");
-            }
-            const std::string suffix = outcome.text.substr(impl_->content_text.size());
-            if (!suffix.empty()) {
-                impl_->content_text += suffix;
-                finished.events_before_terminal.push_back(sse(impl_->event(
-                    "response.output_text.delta", Json{{"item_id", impl_->ids.message},
-                                                       {"output_index", impl_->message_index},
-                                                       {"content_index", 0},
-                                                       {"delta", suffix},
-                                                       {"logprobs", Json::array()}})));
-            }
-        }
-        append(impl_->close_message(outcome.text, item_status));
+    if (impl_->text_open) {
+        append(impl_->close_text(last_text_item_status(impl_->items.text.back(), outcome)));
     }
 
-    impl_->ids.function_calls.reserve(outcome.tool_calls.size());
-    impl_->ids.call_ids.reserve(outcome.tool_calls.size());
-    for (const ninfer::GeneratedToolCall& call : outcome.tool_calls) {
-        const std::string item_id = new_openai_response_item_id("fc");
-        const std::string call_id = new_openai_response_item_id("call");
-        impl_->ids.function_calls.push_back(item_id);
-        impl_->ids.call_ids.push_back(call_id);
-        const int output_index = impl_->next_output_index++;
-        Json added_item        = {{"id", item_id},
-                                  {"type", "function_call"},
-                                  {"status", "in_progress"},
-                                  {"call_id", call_id},
-                                  {"arguments", ""}};
+    impl_->items.calls = new_call_items(outcome.tool_calls.size());
+    for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) {
+        const ninfer::GeneratedToolCall& call = outcome.tool_calls[index];
+        const auto& [item_id, call_id]        = impl_->items.calls[index];
+        const std::size_t output_index        = impl_->items.text.size() + index;
+        Json added_item                       = {{"id", item_id},
+                                                 {"type", "function_call"},
+                                                 {"status", "in_progress"},
+                                                 {"call_id", call_id},
+                                                 {"arguments", ""}};
         add_wire_function_identity(added_item, impl_->request, call.name);
         finished.events_before_terminal.push_back(
             sse(impl_->event("response.output_item.added",
@@ -481,7 +457,7 @@ OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationO
     }
 
     finished.response = build_response(impl_->id, impl_->created_at, impl_->request, impl_->runtime,
-                                       outcome, impl_->ids);
+                                       outcome, impl_->items);
     return finished;
 }
 

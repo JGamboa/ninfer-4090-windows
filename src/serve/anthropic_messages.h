@@ -50,6 +50,8 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
                                              const GenerationOutcome& outcome);
 std::string make_anthropic_count_tokens_response(int input_tokens);
 
+// Every change of channel closes the open content block and starts the next one, so output that
+// alternates reasoning and text becomes a sequence of Thinking and text blocks.
 class AnthropicMessagesStream {
 public:
     AnthropicMessagesStream(AnthropicResponseIdentity identity, int input_tokens);

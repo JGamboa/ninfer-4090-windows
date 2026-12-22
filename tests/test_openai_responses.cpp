@@ -480,15 +480,14 @@ int test_assistant_item_boundaries_and_errors() {
                 Json{{"model", "m"}, {"input", std::move(input)}}, limits());
         });
     };
-    const ApiError reasoning_after_content = rejected(Json::array({first, reasoning}));
-    failures +=
-        check(reasoning_after_content.status == 400 &&
-                  reasoning_after_content.type == "invalid_request_error" &&
-                  reasoning_after_content.code == "invalid_assistant_history" &&
-                  reasoning_after_content.param == "input" &&
-                  reasoning_after_content.message.find(
-                      "reasoning cannot follow assistant message content") != std::string::npos,
-              "reasoning after assistant content did not fail precisely");
+    const ApiError reasoning_after_call = rejected(Json::array({call, reasoning}));
+    failures += check(reasoning_after_call.status == 400 &&
+                          reasoning_after_call.type == "invalid_request_error" &&
+                          reasoning_after_call.code == "invalid_assistant_history" &&
+                          reasoning_after_call.param == "input" &&
+                          reasoning_after_call.message.find(
+                              "reasoning cannot follow function_call Items") != std::string::npos,
+                      "reasoning after calls did not fail precisely");
     const ApiError content_after_call = rejected(Json::array({call, first}));
     failures += check(content_after_call.code == "invalid_assistant_history" &&
                           content_after_call.message.find(
@@ -947,6 +946,107 @@ int test_sse_sequence_and_failures() {
     return failures;
 }
 
+// Rebuilds response.output from the stream and checks the Item lifecycle: one text Item open at a
+// time, contiguous output indices, and concatenated deltas equal to the completed Item.
+nlohmann::json accumulate_items(const std::vector<std::string>& wire, int& failures) {
+    nlohmann::json items = nlohmann::json::array();
+    std::string open_id;
+    std::string deltas;
+    for (const std::string& value : wire) {
+        const Json event       = parse_event(value);
+        const std::string type = event.at("type").get<std::string>();
+        if (type == "response.output_item.added") {
+            failures += check(open_id.empty() && event.at("output_index") == items.size(),
+                              "an output Item started before the previous one was done");
+            open_id = event.at("item").at("id").get<std::string>();
+            deltas.clear();
+        } else if (type.ends_with(".delta")) {
+            failures += check(event.at("item_id") == open_id &&
+                                  event.at("output_index") == items.size() &&
+                                  type.starts_with("response.reasoning_text") ==
+                                      open_id.starts_with("rs_") &&
+                                  type.starts_with("response.output_text") ==
+                                      open_id.starts_with("msg_"),
+                              "a delta addressed an Item that is not open");
+            deltas += event.at("delta").get<std::string>();
+        } else if (type == "response.output_item.done") {
+            const Json& item = event.at("item");
+            failures += check(item.at("id") == open_id && event.at("output_index") == items.size(),
+                              "an output Item was completed twice or out of order");
+            const std::string text = item.at("type") == "function_call"
+                                         ? item.at("arguments").get<std::string>()
+                                         : item.at("content").at(0).at("text").get<std::string>();
+            failures += check(text == deltas, "Item deltas differ from the completed Item");
+            items.push_back(nlohmann::json(item));
+            open_id.clear();
+        }
+    }
+    failures += check(open_id.empty(), "the stream ended with an open Item");
+    return items;
+}
+
+// Muse Glimmer may return to its reasoning after user-visible text. Responses represents that as a
+// sequence of reasoning and message Items; the terminal object lists the streamed Items, and a
+// client may send them back as history.
+int test_sse_alternating_channels() {
+    const OpenAIResponsesCreateRequest request = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"input", "hello"}, {"stream", true}}, limits());
+    GenerationOutcome outcome = sample_outcome();
+    outcome.text              = "Checking.\n\nanswer";
+    outcome.reasoning         = "thought\n\nsecond\n\nthird";
+
+    const auto run = [&](const GenerationOutcome& terminal, int& failures) {
+        OpenAIResponsesEventStream encoder("resp_alternating", 123, request, {});
+        std::vector<std::string> wire = encoder.start();
+        const auto append             = [&](const std::vector<std::string>& events) {
+            wire.insert(wire.end(), events.begin(), events.end());
+        };
+        append(encoder.content_delta("Check"));
+        append(encoder.content_delta("ing."));
+        append(encoder.reasoning_delta("thought"));
+        append(encoder.reasoning_delta("\n\nsecond"));
+        append(encoder.content_delta("\n\nanswer"));
+        append(encoder.reasoning_delta("\n\nth"));
+        OpenAIResponsesStreamFinish finish = encoder.finish(terminal);
+        append(finish.events_before_terminal);
+        failures += check(accumulate_items(wire, failures) == finish.response.body.at("output"),
+                          "terminal output differs from the streamed Items");
+        return finish.response;
+    };
+
+    int failures                    = 0;
+    const BuiltOpenAIResponse built = run(outcome, failures);
+    const auto& items               = built.output_items;
+    const auto is                   = [&](std::size_t index, const char* type, const char* text) {
+        return items.at(index).at("type") == type && items.at(index).at("status") == "completed" &&
+               items.at(index).at("content").at(0).at("text") == text;
+    };
+    failures += check(items.size() == 4 && is(0, "message", "Checking.") &&
+                          is(1, "reasoning", "thought\n\nsecond") &&
+                          is(2, "message", "\n\nanswer") && is(3, "reasoning", "\n\nthird"),
+                      "alternating channels were not streamed as ordered Items");
+
+    Json input = Json::array({Json{{"type", "message"}, {"role", "user"}, {"content", "hello"}}});
+    for (const Json& item : items) { input.push_back(item); }
+    input.push_back(Json{{"type", "message"}, {"role", "user"}, {"content", "Continue"}});
+    const OpenAIResponsesCreateRequest replay = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"input", std::move(input)}}, limits());
+    failures += check(built.output_history.size() == 1 && replay.prompt.input_turns.size() == 3 &&
+                          same_assistant_turn(replay.prompt.input_turns[1],
+                                              built.output_history[0]) &&
+                          built.output_history[0].reasoning_content == outcome.reasoning,
+                      "alternating Items do not replay as their stored assistant turn");
+
+    outcome.finish_reason             = ninfer::FinishReason::OutputLimit;
+    const BuiltOpenAIResponse limited = run(outcome, failures);
+    failures += check(limited.output_items.size() == 4 &&
+                          limited.output_items[1].at("status") == "completed" &&
+                          limited.output_items[2].at("status") == "completed" &&
+                          limited.output_items[3].at("status") == "incomplete",
+                      "only the Item cut by the output limit is incomplete");
+    return failures;
+}
+
 int test_input_tokens_uses_shared_state_path() {
     OpenAIResponsesStore store(8, 1ULL << 20);
     store.put(stored_parent(
@@ -996,6 +1096,7 @@ int main() {
     failures += test_previous_response_call_graph();
     failures += test_response_object();
     failures += test_sse_sequence_and_failures();
+    failures += test_sse_alternating_channels();
     failures += test_input_tokens_uses_shared_state_path();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

@@ -42,6 +42,8 @@ OpenAIChatResponseIdentity make_openai_chat_response_identity(std::string model)
 std::string make_chat_completion_response(const OpenAIChatResponseIdentity& identity,
                                           const GenerationOutcome& outcome);
 
+// Reasoning and content deltas are accepted in any order and any number of runs: the wire format has
+// one flat field per channel, so clients reassemble each field by concatenation.
 class OpenAIChatStream {
 public:
     OpenAIChatStream(OpenAIChatResponseIdentity identity, bool include_usage,
@@ -73,7 +75,6 @@ private:
     bool started_                           = false;
     bool admitted_                          = false;
     bool progress_started_                  = false;
-    bool content_started_                   = false;
     bool finished_                          = false;
 };
 

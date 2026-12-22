@@ -767,6 +767,113 @@ int test_stream() {
     return failures;
 }
 
+// Rebuilds the Message a client accumulates from an SSE stream and checks the block lifecycle:
+// one open block at a time, contiguous indices, deltas of the block's own type, and a signature
+// that closes every Thinking block.
+Json accumulate_blocks(const std::vector<std::string>& events, int& failures) {
+    Json blocks       = Json::array();
+    bool open         = false;
+    bool signature_ok = true;
+    for (const std::string& wire : events) {
+        const Json event       = parse_event(wire);
+        const std::string type = event.at("type").get<std::string>();
+        if (type == "content_block_start") {
+            failures += check(!open && event.at("index") == blocks.size(),
+                              "a block started before the previous one stopped or skipped an index");
+            open = true;
+            blocks.push_back(event.at("content_block"));
+            signature_ok = blocks.back().at("type") != "thinking";
+        } else if (type == "content_block_delta") {
+            failures += check(open && event.at("index") == blocks.size() - 1,
+                              "a delta addressed a block that is not open");
+            Json& block             = blocks.back();
+            const Json& delta       = event.at("delta");
+            const std::string kind  = delta.at("type").get<std::string>();
+            const std::string field = kind == "thinking_delta"    ? "thinking"
+                                      : kind == "signature_delta" ? "signature"
+                                      : kind == "text_delta"      ? "text"
+                                                                  : "partial_json";
+            if (kind == "input_json_delta") { continue; }
+            failures += check(block.contains(field), "a delta does not match its block type");
+            failures += check(kind != "thinking_delta" || !signature_ok,
+                              "thinking text followed the block signature");
+            if (kind == "signature_delta") { signature_ok = true; }
+            block[field] = block.value(field, std::string()) + delta.at(field).get<std::string>();
+        } else if (type == "content_block_stop") {
+            failures += check(open && event.at("index") == blocks.size() - 1 && signature_ok,
+                              "a block stopped twice or without its signature");
+            open = false;
+        } else if (type == "message_delta" || type == "message_stop") {
+            failures += check(!open, "the message ended with an open block");
+        }
+    }
+    return blocks;
+}
+
+// Muse Glimmer may return to its reasoning after user-visible text. Messages represents that as a
+// sequence of Thinking and text blocks, and the client sends the same sequence back as history.
+int test_stream_alternating_channels() {
+    const AnthropicResponseIdentity identity =
+        make_anthropic_response_identity("req_alternating", "claude-local");
+    GenerationOutcome outcome = sample_outcome();
+    outcome.text              = "Checking.\n\nanswer";
+    outcome.reasoning         = "thought\n\nsecond";
+    outcome.finish_reason     = ninfer::FinishReason::StopToken;
+    outcome.matched_stop_string.reset();
+    outcome.tool_calls.push_back(
+        ninfer::GeneratedToolCall{.name = "Read", .arguments_json = R"({"path":"a"})"});
+
+    AnthropicMessagesStream stream(identity, 100);
+    std::vector<std::string> events{stream.start()};
+    const auto append_events = [&](std::vector<std::string> values) {
+        events.insert(events.end(), std::make_move_iterator(values.begin()),
+                      std::make_move_iterator(values.end()));
+    };
+    append_events(stream.content_delta("Check"));
+    append_events(stream.content_delta("ing."));
+    append_events(stream.reasoning_delta("thought"));
+    append_events(stream.content_delta("\n\nanswer"));
+    append_events(stream.reasoning_delta("\n\nsecond"));
+    append_events(stream.finish(outcome));
+
+    int failures      = 0;
+    const Json blocks = accumulate_blocks(events, failures);
+    failures += check(blocks.size() == 5 && blocks[0].at("type") == "text" &&
+                          blocks[0].at("text") == "Checking." &&
+                          blocks[1].at("type") == "thinking" &&
+                          blocks[1].at("thinking") == "thought" &&
+                          blocks[1].at("signature") == identity.message_id &&
+                          blocks[2].at("type") == "text" && blocks[2].at("text") == "\n\nanswer" &&
+                          blocks[3].at("type") == "thinking" &&
+                          blocks[3].at("thinking") == "\n\nsecond" &&
+                          blocks[4].at("type") == "tool_use",
+                      "alternating channels were not streamed as ordered Thinking/text blocks");
+
+    const auto replay = [&](Json content) {
+        Json body     = base_request();
+        Json& history = body["messages"];
+        history.push_back(Json{{"role", "assistant"}, {"content", std::move(content)}});
+        history.push_back(
+            Json{{"role", "user"},
+                 {"content", Json::array({Json{{"type", "tool_result"},
+                                               {"tool_use_id", "toolu_replay"},
+                                               {"content", "file"}}})}});
+        const ninfer::PromptInput input = prompt(parse(body).generation);
+        std::string text;
+        for (const auto& part : input.messages.at(1).parts) { text += part.text; }
+        return std::pair(input.messages.at(1).reasoning_content, text);
+    };
+    Json streamed_blocks         = blocks;
+    streamed_blocks.back()["id"] = "toolu_replay";
+    Json aggregate_blocks =
+        Json::parse(make_anthropic_messages_response(identity, outcome)).at("content");
+    aggregate_blocks.back()["id"] = "toolu_replay";
+    const auto expected           = std::pair(outcome.reasoning, outcome.text);
+    failures += check(replay(streamed_blocks) == expected && replay(aggregate_blocks) == expected,
+                      "streamed and aggregate Messages do not replay as one assistant turn");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -783,6 +890,7 @@ int main() {
     failures += test_aggregate_and_errors();
     failures += test_tool_call_presentation();
     failures += test_stream();
+    failures += test_stream_alternating_channels();
     if (failures != 0) {
         std::cerr << failures << " Anthropic adapter checks failed\n";
         return 1;

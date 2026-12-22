@@ -529,24 +529,26 @@ enum class AssistantInputPhase {
 
 [[noreturn]] void invalid_assistant_history(std::size_t index, std::string message) {
     bad_request("input Item " + std::to_string(index) + " " + std::move(message) +
-                    "; supported assistant Item order is reasoning, message content, then "
+                    "; supported assistant Item order is reasoning and message content, then "
                     "function calls",
                 "input", "invalid_assistant_history");
 }
 
+// Lowers contiguous assistant-owned Items to one history turn. Reasoning and message Items may
+// alternate, which is how Responses streams a model that reasons again after user-visible text; the
+// turn keeps one text per channel, the same turn that previous_response_id reconstructs.
 struct AssistantInputRun {
     AssistantInputRun() { reset(); }
 
     void append_reasoning(std::string reasoning, std::size_t index) {
         switch (phase) {
         case AssistantInputPhase::Empty:
-            turn.reasoning_content = std::move(reasoning);
-            phase                  = AssistantInputPhase::Reasoning;
+        case AssistantInputPhase::Content:
+            turn.reasoning_content += reasoning;
+            phase = AssistantInputPhase::Reasoning;
             return;
         case AssistantInputPhase::Reasoning:
             invalid_assistant_history(index, "reasoning cannot follow another reasoning Item");
-        case AssistantInputPhase::Content:
-            invalid_assistant_history(index, "reasoning cannot follow assistant message content");
         case AssistantInputPhase::Calls:
             invalid_assistant_history(index, "reasoning cannot follow function_call Items");
         }

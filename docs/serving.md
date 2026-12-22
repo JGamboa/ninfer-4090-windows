@@ -296,7 +296,10 @@ options override server defaults set with `--no-thinking` and `--preserve-thinki
 thinking, effort and preservation options use the template's defaults.
 
 Streaming begins with an assistant-role chunk, sends separate reasoning and content deltas, then a
-finish-reason chunk and `[DONE]`. When `stream_options.include_usage` is true, a final empty
+finish-reason chunk and `[DONE]`. Deltas follow generation order: Qwen reasons once before it
+answers, while Muse Glimmer may write user-visible text, reason again and continue, so
+`reasoning_content` deltas can arrive after `content` deltas. Concatenating the deltas of each field
+gives the aggregate message. When `stream_options.include_usage` is true, a final empty
 `choices` chunk contains completed usage. Aggregate and streamed usage include cached prompt tokens
 and reasoning-token details; choices carry `logprobs: null` when log probabilities were not
 requested, and aggregate assistant messages carry `refusal: null` because refusal output is not
@@ -533,15 +536,17 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `function_call` | completed assistant call with optional `id` and namespace, plus required `call_id`, `name`, and JSON-object string `arguments` |
 | `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`/`input_image` parts |
 
-Contiguous assistant-owned Items form one assistant history turn in the representable order
-`reasoning` -> assistant message content -> `function_call`. Multiple message Items append their
-content parts, multiple calls retain declaration order, and a reasoning-only turn is retained. A
-user, system, developer, or `function_call_output` Item ends the group; an order that would require
-rearranging assistant content fails with `invalid_assistant_history`. Results are validated by
-`call_id` and reordered to call declaration order before prompt rendering; unknown, duplicate, or
-unrepresentable partial result sets fail with `invalid_tool_history`. Canonical input Items retain
-client order. Input Item IDs are preserved when supplied and generated otherwise; duplicate IDs
-fail.
+Contiguous assistant-owned Items form one assistant history turn: `reasoning` and message Items, then
+`function_call` Items. Multiple message Items append their content parts, multiple calls retain
+declaration order, and a reasoning-only turn is retained. `reasoning` and message Items may
+alternate, as in the output of a model that reasons again after user-visible text; the turn holds the
+concatenated reasoning and the concatenated content, exactly as `previous_response_id` stores it. Two
+adjacent `reasoning` Items, or reasoning or message content after a `function_call`, fail with
+`invalid_assistant_history`. A user, system, developer, or `function_call_output` Item ends the
+group. Results are validated by `call_id` and reordered to call declaration order before prompt
+rendering; unknown, duplicate, or unrepresentable partial result sets fail with
+`invalid_tool_history`. Canonical input Items retain client order. Input Item IDs are preserved when
+supplied and generated otherwise; duplicate IDs fail.
 
 System and developer message Items retain their positions in the input array. Top-level
 `instructions` is represented as a leading developer turn for the current request; target-specific
@@ -611,9 +616,14 @@ invocation are also rejected because their semantics cannot be honored.
 A terminal wire response has `object: "response"`, one of `completed`, `incomplete`, or
 `cancelled` in `status`, and a typed `output` array. NInfer may emit:
 
-- a `reasoning` Item containing raw `reasoning_text` and an empty summary;
-- an assistant `message` containing an `output_text` part;
-- one or more `function_call` Items.
+- `reasoning` Items containing raw `reasoning_text` and an empty summary;
+- assistant `message` Items containing an `output_text` part;
+- one or more `function_call` Items, after the other Items.
+
+A non-streaming Response carries at most one `reasoning` Item followed by at most one `message`. A
+streaming Response keeps generation order: a change between reasoning and answer text completes the
+current Item and starts a new one, so Muse Glimmer output can alternate several of them. The terminal
+and stored objects list exactly the streamed Items.
 
 Ordinary model/string stops produce `completed`. Output-token or context-capacity exhaustion
 produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`. Errors accepted after
@@ -765,9 +775,13 @@ completed zero-output cache-prewarm lifecycle. `temperature`, `top_p`, `top_k`, 
 Thinking supports `disabled`, `adaptive`, and `enabled`. Enabled Thinking requires
 `budget_tokens >= 1024` and less than `max_tokens`, and that budget is passed to Engine. Visible
 Thinking is returned with an opaque compatibility signature; SSE emits its `signature_delta`
-before closing the block. Request lowering reconstructs the local prompt from the visible
-`thinking` text and treats `signature` as non-semantic transport metadata, so retained history
-remains usable across serve restarts.
+before closing the block. A stream keeps generation order: when a model reasons again after
+user-visible text (Muse Glimmer), the open text block stops and a new Thinking block starts, so a
+message can hold several alternating Thinking and text blocks. An aggregate response holds the same
+text as one Thinking block followed by one text block. Request lowering reconstructs the local
+prompt from the visible `thinking` text, concatenated over the blocks of the message, and treats
+`signature` as non-semantic transport metadata, so retained history remains usable across serve
+restarts.
 `display:"omitted"` is rejected because NInfer cannot provide Anthropic's
 encrypted hidden-reasoning restore semantics. `preserve_thinking` remains a NInfer extension for
 closed-turn reasoning history. `output_config.effort` passes its protocol-validated value to the

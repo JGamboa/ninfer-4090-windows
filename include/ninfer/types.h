@@ -713,6 +713,10 @@ enum class FinishReason : std::uint8_t {
     Cancelled,
 };
 
+// Deltas arrive in generation order. A model may alternate channels any number of times (Muse
+// Glimmer reasons again after user-visible text), so a consumer must not treat Reasoning as a phase
+// that ends with the first Content delta. Concatenating the deltas of one channel yields that
+// channel's complete text in GenerationResult.
 struct OutputDelta {
     OutputChannel channel = OutputChannel::Content;
     std::string text;

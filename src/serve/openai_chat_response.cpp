@@ -362,7 +362,7 @@ Json OpenAIChatStream::live_timings_json() const {
 }
 
 std::string OpenAIChatStream::reasoning_delta(const std::string& text) {
-    if (!started_ || finished_ || content_started_) {
+    if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat reasoning delta state");
     }
     reasoning_ += text;
@@ -374,7 +374,6 @@ std::string OpenAIChatStream::content_delta(const std::string& text) {
     if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat content delta state");
     }
-    content_started_ = true;
     content_ += text;
     return chunk(identity_, Json{{"content", text}}, nullptr, include_usage_, live_timings_json());
 }
@@ -392,9 +391,6 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
     std::vector<std::string> events;
     const std::string reasoning_suffix = outcome.reasoning.substr(reasoning_.size());
     if (!reasoning_suffix.empty()) {
-        if (content_started_) {
-            throw std::logic_error("terminal reasoning appeared after streamed content");
-        }
         events.push_back(chunk(identity_, Json{{"reasoning_content", reasoning_suffix}}, nullptr,
                                include_usage_, output_timings));
     }

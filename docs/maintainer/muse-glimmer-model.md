@@ -547,6 +547,9 @@ Rules:
   accompany it (the template's choice), so a round trip through a client that stores it as
   content is stable. HF's `response_template` does not map commentary at all.
 - Two messages of one channel are separated by `"\n\n"`; nothing is stripped.
+- Messages are published in generation order and the model may address itself again after a
+  user-visible message, so Reasoning deltas can follow Content deltas. The protocol adapters carry
+  that order (see [HTTP serving](../serving.md)); `GenerationResult` keeps one text per channel.
 - A tool body that does not parse (malformed, duplicate parameter, trailing text, undeclared
   tool) is restored verbatim as Content, with the fallback reason in the diagnostics, as for
   Qwen. A body cut off by a limit or stop string is not executed.

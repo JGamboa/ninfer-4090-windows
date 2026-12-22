@@ -79,6 +79,8 @@ struct Result {
     std::string stop_string;
     std::uint32_t reasoning_tokens = 0;
     std::size_t deltas             = 0;
+    // Channel transitions in publication order: 'r' for Reasoning, 'c' for Content.
+    std::string channels;
 };
 
 struct Setup {
@@ -110,8 +112,12 @@ std::unique_ptr<m::detail::OutputBackend> make(const Setup& setup) {
 void collect(Result& result, const m::PublishedOutput& published) {
     result.deltas += published.size();
     for (const auto& delta : published) {
-        (delta.channel == OutputChannel::Reasoning ? result.reasoning : result.content) +=
-            delta.text;
+        const bool reasoning = delta.channel == OutputChannel::Reasoning;
+        (reasoning ? result.reasoning : result.content) += delta.text;
+        const char channel = reasoning ? 'r' : 'c';
+        if (!delta.text.empty() && !result.channels.ends_with(channel)) {
+            result.channels += channel;
+        }
     }
 }
 
@@ -172,7 +178,8 @@ Result run_all(const std::string& name, const Setup& setup, const Stream& stream
         const bool same = other.reasoning == reference.reasoning &&
                           other.content == reference.content && other.finish == reference.finish &&
                           other.calls.size() == reference.calls.size() &&
-                          other.diagnostics == reference.diagnostics;
+                          other.diagnostics == reference.diagnostics &&
+                          other.channels == reference.channels;
         expect(same, name + ": round size " + std::to_string(round) +
                          " decodes differently from single-token rounds\n  want content " +
                          nlohmann::json(reference.content).dump() + "\n  got  content " +
@@ -238,6 +245,16 @@ int main() {
                 cat({first_message("self", "one", kEom), next_message("self", "two", kEom),
                      next_message("user", "x", kEot)}));
             expect(result.reasoning == "one\n\ntwo", "reasoning messages join: " + result.reasoning);
+        }
+        {   // the model may address itself again after user-visible text
+            const auto result = run_all(
+                "reasoning after content", plain,
+                cat({first_message("commentary", "Checking.", kEom),
+                     next_message("self", "one", kEom), next_message("user", "Part.", kEom),
+                     next_message("self", "two", kEom), next_message("user", "Done.", kEot)}));
+            expect(result.channels == "crcrc" && result.reasoning == "one\n\ntwo" &&
+                       result.content == "Checking.\n\nPart.\n\nDone.",
+                   "messages keep generation order across channels: " + result.channels);
         }
         // --- tool calls ----------------------------------------------------------------------
         const std::string call_a =
