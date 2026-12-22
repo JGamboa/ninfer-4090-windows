@@ -1067,6 +1067,22 @@ between the oldest prefill and the one with the least prompt left. Decoding lane
 `--decode-share-percent` of the GPU time during a prefill, and each prefill step is shortened to
 about `--prefill-step-target-ms` while lanes decode.
 
+The share moves GPU time between the two sides without creating any: a request that outlasts the
+prefill finishes at the same moment whatever the share, and only the cold request pays for a larger
+one. Measured on an RTX 4090 with Muse Glimmer 1.5 INT4 (DFlash2 K=7, INT4 KV, sparse global
+attention, four lanes of 262144 tokens; agents generating 4000 tokens each on a shared
+191,000-token prefix while an unrelated prompt of about 45,000 tokens arrives; two runs, which
+agree within 6 %):
+
+| `--decode-share-percent` | cold TTFT (6.9 s alone) | decode of 2 agents before -> during the prefill | decode of 3 agents before -> during | mean time to finish, 2 / 3 agents |
+|---|---|---|---|---|
+| 33 (default) | 11.0 s | 285 -> 92 tok/s | 420 -> 148 tok/s | 34.7 / 34.2 s |
+| 50 | 14.7 s | 256 -> 132 tok/s | 424 -> 225 tok/s | 35.7 / 33.8 s |
+| 66 | 21.1 s | 248 -> 179 tok/s | 433 -> 301 tok/s | 35.8 / 34.1 s |
+
+The longest pause in an agent's stream is the prefill step, 0.19-0.20 s in every row. Raise the share
+only when the visible speed of the running streams matters more than the latency of new prompts.
+
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting
 media request retains the same cancellation and timeout deadline. Model output is bounded by the
