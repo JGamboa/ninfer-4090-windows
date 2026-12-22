@@ -356,19 +356,21 @@ oracle in `E:\LLM\muse-oracle` (independent of NInfer). RTX 4090, artifact
 
 | prompt | oracle mode | KV | embedding | L0 out | L3 out | final norm | logits (rel / abs RMS) | top-1 |
 |---|---|---|---|---|---|---|---|---|
-| 24 tok | q | int4 | 0 | 0.0177 | 0.0427 | 0.277 | 0.091 / 0.64 | 21456 = ref |
-| 24 tok | q | bf16 | 0 | 0.0177 | 0.0446 | 0.277 | 0.085 / 0.59 | 21456 = ref |
-| 24 tok | w | bf16 | 0 | 0.0466 | 0.0968 | 0.229 | 0.059 / 0.40 | 21456 = ref |
-| 2300 tok | q | int4 | 0 | 0.0192 | 0.0581 | 0.401 | 0.058 / 0.56 | 21 = ref |
-| 2300 tok | q | bf16 | 0 | 0.0192 | 0.0590 | 0.400 | 0.058 / 0.57 | 21 = ref |
-| 2300 tok | w | bf16 | 0 | 0.0515 | 0.1279 | 0.314 | 0.043 / 0.43 | 21 = ref |
+| 24 tok | q | int4 | 0 | 0.0174 | 0.0431 | 0.282 | 0.080 / 0.56 | 21456 = ref |
+| 24 tok | q | bf16 | 0 | 0.0174 | 0.0445 | 0.275 | 0.118 / 0.83 | 21456 = ref |
+| 24 tok | w | bf16 | 0 | 0.0468 | 0.0969 | 0.225 | 0.087 / 0.59 | 21456 = ref |
+| 2300 tok | q | int4 | 0 | 0.0193 | 0.0580 | 0.401 | 0.054 / 0.53 | 21 = ref |
+| 2300 tok | q | bf16 | 0 | 0.0193 | 0.0591 | 0.399 | 0.055 / 0.53 | 21 = ref |
+| 2300 tok | w | bf16 | 0 | 0.0515 | 0.1279 | 0.314 | 0.051 / 0.52 | 21 = ref |
 
 Reading: the embedding is exact. Layers 0 and 3 sit at 2-6 % of the `q` oracle and at 5-13 % of
 the `w` oracle, i.e. the kernels replicate the INT8-activation fake-quant (the oracle README puts
 the `q`-versus-`w` gap at 5 % (L0) and 10-13 % (L3)). The final-norm and logit differences are the
 same size as the oracle's own `w`-versus-`q` difference (logit RMS 0.5 at 12 tokens, final norm
 0.23-0.32), the chaotic amplification of INT8 rounding flips through 52 layers, so they are not a
-discriminating criterion; top-1 and the oracle's top-1 inside our top-5 agree on both prompts.
+discriminating criterion (the 24-token logits figure moved between 0.059 and 0.118 across kernel
+revisions and KV dtypes while the layer 0 and 3 errors stayed within 0.0004); top-1 and the
+oracle's top-1 inside our top-5 agree on both prompts.
 
 Ring wrap and chunk invariance (`ninfer_muse_oracle_test <artifact> chunks:<text file>`): 6421
 tokens (rings of 3072/2560/2304 slots wrap) prefilled with chunk 1024/512/256 give last-position

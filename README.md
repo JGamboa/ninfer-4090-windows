@@ -1,8 +1,9 @@
 # NInfer-4090 for Windows
 
 A C++20/CUDA inference engine specialized for **one NVIDIA GeForce RTX 4090** (`sm_89`), built
-and run natively on **Windows 11** (MSVC + CUDA; no WSL, no Docker). It serves 27B models of
-the same architecture through a CLI and an OpenAI- and Anthropic-compatible HTTP server:
+and run natively on **Windows 11** (MSVC + CUDA; no WSL, no Docker). It serves 27B to 35B Qwen
+models and Muse Glimmer 1.5 30B ([below](#muse-glimmer-15-30b)) through a CLI and an OpenAI- and
+Anthropic-compatible HTTP server:
 
 | Model | Artifact | Size | Decode (MTP) | Best decode | Prefill (`pp2048`) |
 |---|---|---:|---:|---:|---:|
@@ -39,6 +40,7 @@ otherwise; the conditions are next to each table. Both models run the full 262K-
 
 - [Quick start](#quick-start)
 - [Performance](#performance)
+- [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b)
 - [Choosing settings](#choosing-settings)
 - [Benchmarking and validation](#benchmarking-and-validation)
 - [How it works](#how-it-works)
@@ -268,6 +270,41 @@ verification kernels of 2026-11-16, which speed DFlash2 up by 9-14 % on the code
 [Qwen3.8-27B](#qwen38-27b)) and were not re-measured on these workloads. The Bonsai default is now MTP 3; on the same CLI
 prompts (2026-10-05, 4090 headless) it gives 368 tok/s on edit-style prompts, 648 with n-gram and
 190-235 tok/s on prose.
+
+## Muse Glimmer 1.5 30B
+
+Meta's dense 52-layer text model, run from its quantization-aware INT4 checkpoint with its DFlash-2
+drafter. No artifact is published: convert the checkpoint yourself
+([model guide](docs/maintainer/muse-glimmer-model.md#11-producing-the-artifact), about 14 GB text
+only, 16 GB with the drafter). Text only; vision is not implemented.
+
+Prefill, one lane, INT4 KV, RTX 4090, 2026-12-22 (`ninfer_bench`):
+
+| Prompt tokens | 3,584 | 15,872 | 65,536 | 262,144 |
+|---|---:|---:|---:|---:|
+| Exact global attention, tok/s | 7,881 | 7,283 | 5,888 | 3,365 |
+| `--global-attention sparse`, tok/s | - | - | 6,986 | 6,830 |
+
+Sparse global attention is opt-in and approximate: +0.021 nats against exact at 262,144 tokens
+([quality and method](docs/maintainer/muse-attention.md)). It does not change outputs below about
+10K tokens.
+
+Decode, one lane, `--draft-tokens 7` (K=15 in brackets), same card:
+
+| Without speculation | Prose | Reasoning | Code |
+|---:|---:|---:|---:|
+| about 60 tok/s | 101 (100) | 201 (225) | 264 (326) |
+
+Copy-heavy code edits reach about 650 tok/s at K=15. Four lanes give 400-750 tok/s aggregate
+([tables](docs/maintainer/muse-glimmer-model.md#dflash2-drafter)).
+
+Long context and agents: a 1M-token context fits one lane; four lanes of 262,144 tokens share a
+191K-token prefix (first prefill about 30 s with sparse attention, later requests about 0.6 s), and
+`--prefix-save-path` keeps that prefix across server restarts.
+
+```powershell
+ninfer-serve muse_glimmer_1_5_int4_dflash2.ninfer --kv-dtype int4 --max-context 262144 --max-concurrency 4 --global-attention sparse --spec dflash2 --draft-tokens 7
+```
 
 ## Choosing settings
 
