@@ -169,6 +169,16 @@ for mode in exact sparse; do
 done
 ```
 
+The Qwen4 RTX 4090 preset used FP8 KV:
+
+```bash
+./build/bench/ninfer_context_cost_bench \
+  --suite prefill --artifact out/qwen4_35b_a3b_a8_rco.ninfer \
+  --kv-dtype fp8 --prefill-chunk 1024 --max-context 98304 --prefill-reps 3 \
+  --json profiles/bench/qwen4_prefill_cost.json \
+  --preset-out profiles/bench/context_cost_presets.json
+```
+
 `--suite all` performs transfer first, releases its fixtures, then loads the artifact for prefill.
 The JSON report retains every repetition, median/MAD, floating and quantized coefficients, and
 training/held-out predictions. A fit is accepted only when both training and held-out p95 relative

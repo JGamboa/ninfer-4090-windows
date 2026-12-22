@@ -41,6 +41,16 @@ constexpr ContextPrefillCost kMuseGlimmer4090SparsePrefill{
     .vision_item_ns        = kGroupwise27bPrefill.vision_item_ns,
     .vision_patch_ns_q32   = kGroupwise27bPrefill.vision_patch_ns_q32,
 };
+// Qwen4-35B-A3B (dense Q5/Q6 RCO artifact) on the RTX 4090 with FP8 KV, one
+// ninfer_context_cost_bench fit on 2026-12-22 (command in bench/README.md): chunk 1024, whole roots
+// up to 65,536 tokens, held-out p95 error 9.0% (training 5.8%).
+constexpr ContextPrefillCost kQwen4Moe4090Prefill{
+    .chunk_ns              = 32'955'345,
+    .token_ns_q32          = 141'321'276'841'671,
+    .attention_pair_ns_q32 = 637'195'431,
+    .vision_item_ns        = 5'559'037,
+    .vision_patch_ns_q32   = 36'070'463'165'376,
+};
 
 } // namespace
 
@@ -100,13 +110,18 @@ const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults() {
             .hardware_class = "nvidia-geforce-rtx-4090-sm89",
             // No transfer corpus was measured on this card; transfers keep the generic estimate.
             .transfer = std::nullopt,
-            // Each signature covers the text-only and the DFlash-2 Muse Glimmer artifacts.
+            // Each Muse signature covers the text-only and the DFlash-2 artifacts. The Qwen4 pair
+            // is one artifact with Vision enabled and disabled.
             .prefill =
                 {
                     {"cd5eb984d7551c4f342ba3fa03bbf69384b63633e15e5d75259d83468b644cf2",
                      kMuseGlimmer4090ExactPrefill},
                     {"1f9e9877ce9eec62aca03c161cb4a255422326a897376045754d1e8c78c88197",
                      kMuseGlimmer4090SparsePrefill},
+                    {"abb9768da080960b92710ce1f384189058186ebee023c0c11f70c8e71a420f59",
+                     kQwen4Moe4090Prefill},
+                    {"33dc4810868a256ee3844c5b9ffb275b68fab245ca6345461dba7c02f5fda7ac",
+                     kQwen4Moe4090Prefill},
                 },
         },
     };

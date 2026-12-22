@@ -89,16 +89,24 @@ std::uint32_t parse_u32(std::string_view value, const char* option) {
     return static_cast<std::uint32_t>(parsed);
 }
 
-// BF16 is the canonical storage of the Qwen measurements; Muse Glimmer was trained with and is
-// served with INT4 global KV, and its attention kernel depends on it.
+// BF16 is the canonical storage of the Qwen3.x measurements; Muse Glimmer was trained with and is
+// served with INT4 global KV, Qwen4 with FP8, and their attention kernels depend on it.
 ninfer::KvCacheStorage parse_kv_cache(std::string_view value) {
     if (value == "bf16") { return ninfer::KvCacheStorage::BFloat16; }
     if (value == "int4") { return ninfer::KvCacheStorage::Int4Group32; }
-    throw std::invalid_argument("--kv-dtype must be bf16 or int4");
+    if (value == "fp8") { return ninfer::KvCacheStorage::Fp8E4M3Row256; }
+    throw std::invalid_argument("--kv-dtype must be bf16, int4 or fp8");
 }
 
 const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
-    return storage == ninfer::KvCacheStorage::Int4Group32 ? "int4" : "bf16";
+    switch (storage) {
+    case ninfer::KvCacheStorage::Int4Group32:
+        return "int4";
+    case ninfer::KvCacheStorage::Fp8E4M3Row256:
+        return "fp8";
+    default:
+        return "bf16";
+    }
 }
 
 std::string usage(const char* executable) {
@@ -113,7 +121,7 @@ std::string usage(const char* executable) {
         << "  --max-context <tokens>     prefill measurement context; above 16384 it adds whole\n"
         << "                             root prefills up to it (default: 8192)\n"
         << "  --prefill-chunk <tokens>   prefill measurement chunk (default: 1024)\n"
-        << "  --kv-dtype <bf16|int4>     prefill KV storage; int4 is Muse Glimmer only "
+        << "  --kv-dtype <bf16|int4|fp8> prefill KV storage; int4 is Muse Glimmer only "
            "(default: bf16)\n"
         << "  --global-attention <exact|sparse>, --sparse-attention <spec>\n"
         << "                             Muse Glimmer global attention (default: exact)\n"
