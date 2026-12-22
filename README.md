@@ -274,9 +274,11 @@ prompts (2026-10-05, 4090 headless) it gives 368 tok/s on edit-style prompts, 64
 ## Muse Glimmer 1.5 30B
 
 Meta's dense 52-layer text model, run from its quantization-aware INT4 checkpoint with its DFlash-2
-drafter. No artifact is published: convert the checkpoint yourself
-([model guide](docs/maintainer/muse-glimmer-model.md#11-producing-the-artifact), about 14 GB text
-only, 16 GB with the drafter). Text only; vision is not implemented.
+drafter. **Download:**
+[jgamboa/Muse-Glimmer-1.5-30B-NInfer-4090](https://huggingface.co/jgamboa/Muse-Glimmer-1.5-30B-NInfer-4090)
+(16 GB, with the drafter), or convert the checkpoint yourself
+([model guide](docs/maintainer/muse-glimmer-model.md#11-producing-the-artifact)). Text only; vision
+is not implemented.
 
 Prefill, one lane, INT4 KV, RTX 4090, 2026-12-22 (`ninfer_bench`):
 
