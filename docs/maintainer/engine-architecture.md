@@ -574,6 +574,11 @@ ResourceManager 与完成所有 request response。内部不变量错误不能�
   （某行可用 draft 达到 `K+3` 才用 `V+1`）。每种宽度拥有独立的 CUDA Graph family 与 ReplaySSM record
   视图，交替的轮次不会更新彼此的 executable；宽轮 profile 的 topology class 来自 attention Op 的
   `causal_softmax_attention_topology_class`。
+- DFlash2 在没有 recurrent layer 的 target（Muse Glimmer）上可以用 `min_draft_tokens` 设第二种更窄的
+  round 宽度：每轮所有行共用 `min_draft_tokens+1` 或 `draft_tokens+1` 列，各自拥有独立的 CUDA Graph
+  family 和 exact-shape frame 视图。选择由 Program 在组轮时做出（`draft_width_policy.h`），只依据该批
+  请求最近各轮的接受结果，不读时钟，也不进入 Scheduler；每个请求的估计属于 `RequestControl`，随请求
+  重置。ReplaySSM record 按单一宽度布局，因此含 recurrent layer 的 target 拒绝该选项。
 - n-gram draft pool 属于 Program，由同一 Program 的所有 lane 共享，只在 Engine worker 中修改；每个
   sequence 只保存已报告给 pool 的 ledger 前缀长度，并在请求重新绑定 ledger、retire 和 session restore
   时归零。pool 只影响 draft 内容，不改变 verify、accept 或提交语义。

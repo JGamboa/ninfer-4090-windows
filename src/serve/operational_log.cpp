@@ -283,6 +283,10 @@ OperationalRecord render_request_done(const RequestLogContext& context,
             << " accepted " << product::format_pretty_count(metrics.speculative_accepted_tokens)
             << '/' << product::format_pretty_count(metrics.speculative_draft_tokens) << " ("
             << product::format_pretty_percent(acceptance) << ')';
+        if (metrics.speculative_backend == SpeculativeBackend::DFlash2 &&
+            metrics.speculative_wide_rounds != 0) {
+            out << ", wide " << product::format_pretty_count(metrics.speculative_wide_rounds);
+        }
     }
     if (metrics.speculative_ngram_draft_tokens != 0) {
         out << " | ngram accepted "

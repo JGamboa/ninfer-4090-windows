@@ -163,6 +163,7 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
         .accepted_per_position = std::vector<std::uint64_t>(verified_positions, 0),
         .verify_window         = speculative_backend == SpeculativeBackend::Mtp ? verify_window : 0U,
     };
+    request.draft_acceptance = {};
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
                            request.sampling_host.frequency_penalty != 0.0F;
     if (penalties) { CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream)); }
@@ -626,7 +627,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                                   state_images->continuation_hidden_store()};
 
         mark_workspace_usage(workspace_plan.mtp_round);
-        mtp_round_width = width;
+        round_width = width;
         execution::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()), width,
                                     draft_window, envelopes, executable);
         submit_range.reset();
@@ -722,9 +723,8 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         throw std::invalid_argument("DFlash batch membership is invalid");
     }
 
-    const std::uint32_t width           = draft_window + 1U;
-    std::uint32_t maximum_frontier      = 0;
-    std::uint32_t maximum_target_tokens = 1;
+    std::uint32_t maximum_frontier = 0;
+    std::array<DraftWidthRow, kMaximumConcurrency> width_rows{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
         if (lane >= max_concurrency ||
@@ -742,7 +742,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             sequence.execution_frontier >= capacity ||
             sequence.text_kv_valid != sequence.execution_frontier ||
             sequence.dflash_context_frontier > sequence.execution_frontier ||
-            sequence.execution_frontier - sequence.dflash_context_frontier > width ||
+            sequence.execution_frontier - sequence.dflash_context_frontier > draft_window + 1U ||
             sequence.ledger_frontier != sequence.execution_frontier + 1 ||
             sequence.ledger.size() != sequence.ledger_frontier ||
             sequence.prefix_identity.size() != sequence.ledger_frontier ||
@@ -752,11 +752,27 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         const std::uint32_t max_by_budget = budgets[row].generated_tokens_remaining > 1
                                                 ? budgets[row].generated_tokens_remaining - 1U
                                                 : 0U;
-        const std::uint32_t extent =
-            std::min({draft_window, max_by_budget, capacity - sequence.execution_frontier - 1U});
         maximum_frontier = std::max(maximum_frontier, sequence.execution_frontier);
+        width_rows[row]  = DraftWidthRow{
+             .acceptance      = request.draft_acceptance,
+             .usable_drafts   = std::min(
+                 {draft_window, max_by_budget, capacity - sequence.execution_frontier - 1U}),
+             .pending_columns = sequence.execution_frontier - sequence.dflash_context_frontier,
+        };
+    }
+    const std::uint32_t round_drafts =
+        select_round_drafts(std::span<const DraftWidthRow>(width_rows.data(), lanes.size()),
+                            narrow_draft_window, draft_window);
+    const std::uint32_t width = round_drafts + 1U;
+    const bool wide_round     = round_drafts != narrow_draft_window;
+    DecodeGraphFamily& graph_family =
+        round_drafts == draft_window ? dflash_graphs : dflash_narrow_graphs;
+    std::uint32_t maximum_target_tokens = 1;
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
         maximum_target_tokens =
-            std::max(maximum_target_tokens, sequence.execution_frontier + extent + 1U);
+            std::max(maximum_target_tokens,
+                     active_sequence(lanes[row]).execution_frontier +
+                         std::min(round_drafts, width_rows[row].usable_drafts) + 1U);
     }
 
     const auto started = Clock::now();
@@ -765,30 +781,27 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         submit_range.emplace(nvtx::Name::DecodeDFlashSubmit, nvtx::Category::DFlash,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable    = nullptr;
-        execution::DFlashEnvelopes envelopes = dflash_envelopes(0, maximum_frontier, draft_window);
+        execution::DFlashEnvelopes envelopes = dflash_envelopes(0, maximum_frontier, round_drafts);
         ops::CausalAttentionExecutionEnvelope target_envelope{1, maximum_target_tokens};
         if (use_cuda_graph) {
             DecodeGraphProfile& profile =
-                select_graph_profile(dflash_graphs, static_cast<std::uint32_t>(lanes.size()),
+                select_graph_profile(graph_family, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "DFlash batch");
-            executable      = &install_graph_profile(dflash_graphs, profile, "DFlash batch");
+            executable      = &install_graph_profile(graph_family, profile, "DFlash batch");
             envelopes       = dflash_envelopes(profile.min_execution_frontier,
-                                               profile.max_execution_frontier, draft_window);
+                                               profile.max_execution_frontier, round_drafts);
             target_envelope = {
                 1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
                        capacity, static_cast<std::uint64_t>(profile.max_execution_frontier) +
-                                     draft_window + 1ULL))};
+                                     round_drafts + 1ULL))};
         }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            SequenceState& sequence           = active_sequence(lanes[row]);
-            const RequestControl& request     = requests[lanes[row]];
-            const std::uint32_t frontier      = sequence.execution_frontier;
-            const std::uint32_t max_by_budget = budgets[row].generated_tokens_remaining > 1
-                                                    ? budgets[row].generated_tokens_remaining - 1U
-                                                    : 0U;
+            SequenceState& sequence       = active_sequence(lanes[row]);
+            const RequestControl& request = requests[lanes[row]];
+            const std::uint32_t frontier  = sequence.execution_frontier;
             const std::uint32_t extent =
-                std::min({draft_window, max_by_budget, capacity - frontier - 1U});
+                std::min(round_drafts, width_rows[row].usable_drafts);
             dflash_host_ingress->anchors[row] = sequence.ledger.back();
             dflash_host_ingress->execution_frontiers[row] =
                 checked_i32(frontier, "DFlash batch frontier");
@@ -828,8 +841,9 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             state_images->continuation_hidden_store()};
 
         mark_workspace_usage(workspace_plan.dflash_round);
+        round_width = width;
         execution::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                       draft_window, envelopes, target_envelope, executable);
+                                       round_drafts, envelopes, target_envelope, executable);
         submit_range.reset();
         timing.begin_wait();
         {
@@ -860,9 +874,11 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                                                           row * width,
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
+            request.draft_acceptance.observe(static_cast<std::uint32_t>(accepted_i), extent);
             if (extent == 0) {
                 request.speculative_stats.fallback_steps += 1;
             } else {
+                if (wide_round) { request.speculative_stats.wide_rounds += 1; }
                 request.speculative_stats.rounds += 1;
                 request.speculative_stats.drafted_tokens += extent;
                 request.speculative_stats.accepted_tokens += static_cast<std::uint32_t>(accepted_i);

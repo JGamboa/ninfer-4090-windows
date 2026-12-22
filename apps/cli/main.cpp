@@ -263,6 +263,10 @@ void print_generation_summary(const ninfer::GenerationResult& result,
             }
             print_metric(backend + " accepted by pos", positions.str());
         }
+        if (speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&
+            speculative.wide_rounds != 0) {
+            print_metric(backend + " wide rounds", std::to_string(speculative.wide_rounds));
+        }
         if (speculative.verify_window > speculative.draft_window) {
             print_metric("ngram verify window", std::to_string(speculative.verify_window));
             print_metric("ngram wide rounds", std::to_string(speculative.wide_rounds));

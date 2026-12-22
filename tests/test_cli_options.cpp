@@ -76,6 +76,12 @@ int main() {
                   }),
                   "CLI accepted an unsupported DFlash2 draft count");
     }
+    const ninfer::cli::Options adaptive =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2",
+               "--draft-tokens", "15", "--draft-tokens-min", "7"});
+    failures += check(adaptive.speculative.draft_tokens == 15 &&
+                          adaptive.speculative.min_draft_tokens == 7,
+                      "CLI did not preserve the DFlash2 draft range");
     const ninfer::cli::Options ngram =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "mtp",
                "--draft-tokens", "3", "--ngram", "chain", "--ngram-max", "12", "--ngram-n", "6",
@@ -95,11 +101,15 @@ int main() {
              {"--spec", "mtp", "--draft-tokens", "3", "--ngram", "chain", "--ngram-pool-mib", "0"},
              {"--spec", "mtp", "--draft-tokens", "3", "--ngram-max", "12"},
              {"--spec", "mtp", "--draft-tokens", "3", "--ngram", "select"},
+             {"--spec", "dflash2", "--draft-tokens", "7", "--draft-tokens-min", "7"},
+             {"--spec", "dflash", "--draft-tokens", "15", "--draft-tokens-min", "7"},
+             {"--spec", "mtp", "--draft-tokens", "3", "--draft-tokens-min", "1"},
+             {"--draft-tokens-min", "7"},
          }) {
         std::vector<std::string> arguments{"ninfer-cli", "model.ninfer", "--prompt", "hello"};
         arguments.insert(arguments.end(), invalid.begin(), invalid.end());
         failures += check(rejects([&] { (void)parse(arguments); }),
-                          "CLI accepted an invalid n-gram configuration");
+                          "CLI accepted an invalid speculative configuration");
     }
     const ninfer::cli::Options nvfp4 =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "nvfp4"});

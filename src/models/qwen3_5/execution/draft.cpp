@@ -654,8 +654,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             k == 0 || k > kDFlashDecodeMaximumDrafts) {
             throw std::logic_error("DFlash decode batch state is incomplete");
         }
-        qwen3_5::DFlashDecodeState& frame = state.frame;
-        const std::int32_t width          = static_cast<std::int32_t>(k) + 1;
+        // The round's drafts may be fewer than the configured window the buffers are sized for.
+        qwen3_5::DFlashDecodeState frame = state.frame.at_width(k);
+        const std::int32_t width         = static_cast<std::int32_t>(k) + 1;
         kernel_copy_async(frame.ingress.data, &state.host_ingress,
                           sizeof(qwen3_5::DFlashDecodeIngress), state.execution.device.stream);
 
@@ -690,9 +691,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                        std::uint64_t(state.execution.parameters.model.config()
                                          .draft->target_layer_ids.size())),
              width, batch_size});
-        ops::prepare_ragged_prefix(dflash_state(state).pending_features, active_lanes,
-                                   context_starts, frontiers, compact_features, append_positions,
-                                   append_counts, state.execution.device.stream);
+        ops::prepare_ragged_prefix(dflash_state(state).pending_features.slice(1, 0, width),
+                                   active_lanes, context_starts, frontiers, compact_features,
+                                   append_positions, append_counts, state.execution.device.stream);
         append_context_impl(state, compact_features, append_positions, append_counts,
                             state_destinations, dflash_rows, envelopes.append);
 

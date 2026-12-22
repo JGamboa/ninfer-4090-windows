@@ -414,6 +414,33 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
     target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
 }
 
+DFlashDecodeState DFlashDecodeState::at_width(std::uint32_t drafts) const {
+    const std::int32_t k = checked_i32(drafts, "DFlash round drafts");
+    if (k == 0 || k > draft_tokens.ne[0]) {
+        throw std::invalid_argument("DFlash round width is outside the configured window");
+    }
+    DFlashDecodeState round = *this;
+    // `axis` is the column axis of each buffer; every other extent is kept.
+    const auto narrow = [](Tensor& tensor, int axis, std::int32_t columns) {
+        if (tensor.data == nullptr) { return; }
+        std::array<std::int32_t, 4> shape{tensor.ne[0], tensor.ne[1], tensor.ne[2], tensor.ne[3]};
+        shape[static_cast<std::size_t>(axis)] = columns;
+        tensor = Tensor(tensor.data, tensor.dtype, {shape[0], shape[1], shape[2], shape[3]});
+    };
+    for (Tensor* tensor :
+         {&round.target_rope_positions, &round.licensed_tokens, &round.proposal_ids,
+          &round.proposal_positions, &round.verify_positions, &round.append_positions,
+          &round.verify_ids, &round.target_argmax}) {
+        narrow(*tensor, 0, k + 1);
+    }
+    narrow(round.draft_tokens, 0, k);
+    narrow(round.target_logits, 1, k + 1);
+    narrow(round.target_hidden, 1, k + 1);
+    narrow(round.candidate_ids, 1, k);
+    narrow(round.proposal_q, 1, k);
+    return round;
+}
+
 RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     if (!layout.complete) { throw std::invalid_argument("RoundState layout is incomplete"); }
     if (layout.ordinary) {

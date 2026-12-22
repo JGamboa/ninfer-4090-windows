@@ -212,6 +212,8 @@ void ProgramImpl::prepare_graphs() {
             }
             cache.page_pool().zero_pages(pages, device.stream);
         };
+    // Drafts of the representative DFlash round: the width of the family being built.
+    std::uint32_t representative_drafts = draft_window;
     const auto prepare_representative = [&](std::uint32_t frontier, std::uint32_t batch_size) {
         if (batch_size == 0 || batch_size > max_concurrency) {
             throw std::logic_error("CUDA Graph representative batch is invalid");
@@ -245,8 +247,8 @@ void ProgramImpl::prepare_graphs() {
         if (io.dflash_decode) {
             *dflash_host_ingress       = {};
             *dflash_host_egress        = {};
-            const std::uint32_t extent = std::min(draft_window, capacity - frontier - 1U);
-            const std::uint32_t width  = draft_window + 1U;
+            const std::uint32_t extent = std::min(representative_drafts, capacity - frontier - 1U);
+            const std::uint32_t width  = representative_drafts + 1U;
             for (std::uint32_t row = 0; row < batch_size; ++row) {
                 dflash_host_ingress->anchors[row] = 0;
                 dflash_host_ingress->execution_frontiers[row] =
@@ -448,9 +450,6 @@ void ProgramImpl::prepare_graphs() {
         }
     }
     if (is_masked_draft_backend(speculative_backend)) {
-        const auto batch_one_profiles =
-            dflash_graph_profiles(speculative_backend, capacity, draft_window, 1);
-        validate_graph_profiles(batch_one_profiles, capacity - 1, "DFlash");
         execution::DFlashBatchContext dflash_state{execution_core(),
                                                    decoder->text_kv,
                                                    *dflash,
@@ -458,42 +457,51 @@ void ProgramImpl::prepare_graphs() {
                                                    *dflash_host_ingress,
                                                    *dflash_host_egress,
                                                    state_images->continuation_hidden_store()};
-        const GraphExecutionProfile code_warm = batch_one_profiles.front();
-        const ops::CausalAttentionExecutionEnvelope code_warm_target{
-            1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                   capacity, static_cast<std::uint64_t>(code_warm.max) + draft_window + 1ULL))};
-        prepare_representative(code_warm.min, 1);
-        device.synchronize();
-        execution::dflash_decode_batch(dflash_state, 1, draft_window,
-                                       dflash_envelopes(code_warm.min, code_warm.max, draft_window),
-                                       code_warm_target, nullptr);
-        device.synchronize();
+        // One family per round width, so each width's executable stays installed across
+        // alternating rounds.
+        const auto capture_family = [&](DecodeGraphFamily& family, std::uint32_t drafts) {
+            representative_drafts      = drafts;
+            const auto target_envelope = [&](const GraphExecutionProfile& profile) {
+                return ops::CausalAttentionExecutionEnvelope{
+                    1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                           capacity, static_cast<std::uint64_t>(profile.max) + drafts + 1ULL))};
+            };
+            const auto batch_one_profiles =
+                dflash_graph_profiles(speculative_backend, capacity, drafts, 1);
+            validate_graph_profiles(batch_one_profiles, capacity - 1, "DFlash");
+            const GraphExecutionProfile code_warm = batch_one_profiles.front();
+            prepare_representative(code_warm.min, 1);
+            device.synchronize();
+            execution::dflash_decode_batch(dflash_state, 1, drafts,
+                                           dflash_envelopes(code_warm.min, code_warm.max, drafts),
+                                           target_envelope(code_warm), nullptr);
+            device.synchronize();
 
-        dflash_graphs.profiles.reserve(batch_one_profiles.size() * max_concurrency);
-        for (std::uint32_t batch_size = 1; batch_size <= max_concurrency; ++batch_size) {
-            const auto planned_profiles = batch_size == 1
-                                              ? batch_one_profiles
-                                              : dflash_graph_profiles(speculative_backend, capacity,
-                                                                      draft_window, batch_size);
-            validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
-            for (const GraphExecutionProfile planned : planned_profiles) {
-                dflash_graphs.profiles.emplace_back();
-                DecodeGraphProfile& profile    = dflash_graphs.profiles.back();
-                profile.batch_size             = batch_size;
-                profile.min_execution_frontier = planned.min;
-                profile.max_execution_frontier = planned.max;
-                profile.topology_class =
-                    planned.topology_class * max_concurrency + (batch_size - 1U);
-                const ops::CausalAttentionExecutionEnvelope target_envelope{
-                    1,
-                    static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                        capacity, static_cast<std::uint64_t>(planned.max) + draft_window + 1ULL))};
-
-                execution::capture_dflash_decode_batch(
-                    dflash_state, static_cast<std::int32_t>(batch_size), draft_window,
-                    dflash_envelopes(planned.min, planned.max, draft_window), target_envelope,
-                    profile.definition);
+            family.profiles.reserve(batch_one_profiles.size() * max_concurrency);
+            for (std::uint32_t batch_size = 1; batch_size <= max_concurrency; ++batch_size) {
+                const auto planned_profiles =
+                    batch_size == 1
+                        ? batch_one_profiles
+                        : dflash_graph_profiles(speculative_backend, capacity, drafts, batch_size);
+                validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
+                for (const GraphExecutionProfile planned : planned_profiles) {
+                    family.profiles.emplace_back();
+                    DecodeGraphProfile& profile    = family.profiles.back();
+                    profile.batch_size             = batch_size;
+                    profile.min_execution_frontier = planned.min;
+                    profile.max_execution_frontier = planned.max;
+                    profile.topology_class =
+                        planned.topology_class * max_concurrency + (batch_size - 1U);
+                    execution::capture_dflash_decode_batch(
+                        dflash_state, static_cast<std::int32_t>(batch_size), drafts,
+                        dflash_envelopes(planned.min, planned.max, drafts),
+                        target_envelope(planned), profile.definition);
+                }
             }
+        };
+        capture_family(dflash_graphs, draft_window);
+        if (narrow_draft_window != draft_window) {
+            capture_family(dflash_narrow_graphs, narrow_draft_window);
         }
     }
 
@@ -510,8 +518,15 @@ void ProgramImpl::prepare_graphs() {
         }
     }
     if (is_masked_draft_backend(speculative_backend)) {
+        representative_drafts = draft_window;
         instantiate_graph_family(dflash_graphs, "DFlash", device, prepare_representative);
         observe_graph_memory();
+        if (!dflash_narrow_graphs.profiles.empty()) {
+            representative_drafts = narrow_draft_window;
+            instantiate_graph_family(dflash_narrow_graphs, "DFlash narrow", device,
+                                     prepare_representative);
+            observe_graph_memory();
+        }
     }
     graph_measured_bytes = free_before_graphs - lowest_free;
     if (graph_measured_bytes > graph_allowance_bytes) {

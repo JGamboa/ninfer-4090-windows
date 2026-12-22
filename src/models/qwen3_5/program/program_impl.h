@@ -15,6 +15,7 @@
 #include "models/qwen3_5/program/storage/kv_store.h"
 #include "models/qwen3_5/program/storage/state_store.h"
 #include "models/qwen3_5/program/prefix_identity.h"
+#include "models/qwen3_5/program/speculative/draft_width_policy.h"
 #include "models/qwen3_5/program/speculative/ngram_pool.h"
 #include "models/qwen3_5/program/planning/resource_projection.h"
 #include "models/qwen3_5/execution/text.h"
@@ -411,6 +412,7 @@ struct RequestControl {
     ops::SamplingConfig sampling_host;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
+    DraftAcceptance draft_acceptance;
     detail::PhysicalResources active_resources;
     detail::PhysicalResources optional_resources;
     bool publish_continuation = true;
@@ -580,9 +582,12 @@ public:
     const std::uint32_t shared_prefix_capacity;
     const std::uint32_t prefill_chunk;
     const std::uint32_t draft_window;
-    // MTP: the widest verify window V, and the width of the round in flight (read at commit).
+    // DFlash2: drafts of a narrow round; equals draft_window when the width is fixed.
+    const std::uint32_t narrow_draft_window;
+    // MTP: the widest verify window V.
     const std::uint32_t verify_window;
-    std::uint32_t mtp_round_width = 0;
+    // Verify columns of the speculative round in flight (read at commit).
+    std::uint32_t round_width = 0;
     const NgramOptions ngram;
     // Shared by every lane of this Program; only the Engine worker mutates it.
     std::optional<NgramDraftPool> ngram_pool;
@@ -655,6 +660,8 @@ public:
     // MTP rounds at the n-gram verify window V+1; empty without n-gram drafts.
     DecodeGraphFamily mtp_wide_graphs;
     DecodeGraphFamily dflash_graphs;
+    // DFlash2 rounds at narrow_draft_window; empty when the width is fixed.
+    DecodeGraphFamily dflash_narrow_graphs;
 
     std::optional<PinnedHostBuffer> round_host;
     std::optional<PinnedHostBuffer> score_logprobs_host;

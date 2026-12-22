@@ -210,8 +210,13 @@ weights reports a missing DFlash2 component when selected.
 
 Muse Glimmer 1.5 artifacts converted with `--components text,dflash2` also accept
 `--spec dflash2 --draft-tokens N` (1 through 15; seven is the measured default, see
-[Muse Glimmer model](maintainer/muse-glimmer-model.md)). The drafter adds 1.6 GiB of weights and
-40 MiB of ring state per lane; MTP, DFlash, n-gram drafts, `--lm-head-draft`, Vision and `--kv-host`
+[Muse Glimmer model](maintainer/muse-glimmer-model.md)). `--draft-tokens-min M` makes every round
+choose between M and `--draft-tokens` drafts from the acceptance its requests showed recently, so
+predictable output uses the long draft and prose does not pay for it; it requires `--spec dflash2`,
+M below `--draft-tokens`, and a model without recurrent layers (Muse Glimmer).
+`--draft-tokens 15 --draft-tokens-min 7` measured 0-26 % faster than `--draft-tokens 7` with one or
+two active requests, depending on the text, and the same with four mixed ones. The drafter adds
+1.6 GiB of weights and 40 MiB of ring state per lane; MTP, DFlash, n-gram drafts, `--lm-head-draft`, Vision and `--kv-host`
 are rejected for Muse. Vision, MTP and DFlash follow the same
 rule: their weights are required only when that component is enabled at startup.
 

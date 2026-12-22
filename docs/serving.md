@@ -942,6 +942,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--sparse-attention SPEC` | same as the CLI option in [cli.md](cli.md); with `--global-attention sparse`: `top=N,sink=N,local=N,tile=1\|2\|4\|8,summary=16\|32\|64,shortlist=N` (64-token blocks: highest-scoring earlier blocks, leading blocks, most recent blocks; query columns sharing one selection; tokens per key summary; earlier blocks a prefill chunk keeps before per-tile scoring, `0` off, otherwise larger than `top`). Contexts up to `(sink+top+local)*64` tokens stay exact | `top=128,sink=1,local=32,tile=8,summary=64,shortlist=1024` (10304 tokens) |
 | `--spec mtp\|dflash\|dflash2` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` | unset |
+| `--draft-tokens-min M` | Muse Glimmer with `--spec dflash2`: each decode round drafts either M or `--draft-tokens` tokens, whichever the recent acceptance of its requests makes faster (see [cli.md](cli.md#speculative-decoding)) | off (always `--draft-tokens`) |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--ngram chain` | extend MTP proposals with host n-gram drafts; requires `--spec mtp` (see [cli.md](cli.md#speculative-decoding)) | off |
 | `--ngram-max V` | n-gram verify window, `draft-tokens + 3 .. 15` | `15` |
@@ -1066,7 +1067,10 @@ preserved for consumer validation, and a stable text-fallback reason. Fallback r
 as full-precision JSON numbers. Its `speculative` object contains `backend`, `draft_window`, `rounds`,
 `drafted_tokens`, `accepted_tokens`, `fallback_steps`, `accepted_per_position`, `verify_window`,
 `wide_rounds`, `ngram_drafted_tokens`, and `ngram_accepted_tokens` (the n-gram pool's share of the
-drafted and accepted counts). `server_start.engine.ngram` records the n-gram mode and, when it is
+drafted and accepted counts). `wide_rounds` counts the rounds at the wider of two widths: the n-gram
+window, or `--draft-tokens` when `--draft-tokens-min` is set (`server_start.engine` reports the pair
+as `speculative_draft_window` and `speculative_min_draft_window`, `0` when the width is fixed).
+`server_start.engine.ngram` records the n-gram mode and, when it is
 enabled, `max_drafts`, `match_tokens`, `min_drafts`, and `pool_bytes`. Rates can be
 derived downstream from raw token counts and seconds instead of rounded stderr strings.
 
@@ -1153,6 +1157,22 @@ waiting request is delayed without bound. While several requests prefill, their 
 between the oldest prefill and the one with the least prompt left. Decoding lanes keep
 `--decode-share-percent` of the GPU time during a prefill, and each prefill step is shortened to
 about `--prefill-step-target-ms` while lanes decode.
+
+The share moves GPU time between the two sides without creating any: a request that outlasts the
+prefill finishes at the same moment whatever the share, and only the cold request pays for a larger
+one. Measured on an RTX 4090 with Muse Glimmer 1.5 INT4 (DFlash2 K=7, INT4 KV, sparse global
+attention, four lanes of 262144 tokens; agents generating 4000 tokens each on a shared
+191,000-token prefix while an unrelated prompt of about 45,000 tokens arrives; two runs, which
+agree within 6 %):
+
+| `--decode-share-percent` | cold TTFT (6.9 s alone) | decode of 2 agents before -> during the prefill | decode of 3 agents before -> during | mean time to finish, 2 / 3 agents |
+|---|---|---|---|---|
+| 33 (default) | 11.0 s | 285 -> 92 tok/s | 420 -> 148 tok/s | 34.7 / 34.2 s |
+| 50 | 14.7 s | 256 -> 132 tok/s | 424 -> 225 tok/s | 35.7 / 33.8 s |
+| 66 | 21.1 s | 248 -> 179 tok/s | 433 -> 301 tok/s | 35.8 / 34.1 s |
+
+The longest pause in an agent's stream is the prefill step, 0.19-0.20 s in every row. Raise the share
+only when the visible speed of the running streams matters more than the latency of new prompts.
 
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting

@@ -743,19 +743,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         out.dflash_context = muse_glimmer::dflash2::append_context_workspace_bytes(muse, chunk);
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
              ++batch) {
-            const std::int32_t aggregate = verify * batch;
-            WorkspaceLayoutBuilder target;
-            matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
-            target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
-                        GdnWorkspacePath::ReplayRecord, batch, verify, verify, text_envelope);
-            const std::size_t accept = ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                dimension(parameters.model.resources().public_token_count), {false}, drafts,
-                drafts, batch, batch);
-            out.dflash_round = std::max(
-                {out.dflash_round, finish(target), accept,
-                 muse_glimmer::dflash2::append_context_workspace_bytes(muse, aggregate),
-                 muse_glimmer::dflash2::propose_workspace_bytes(muse, drafts, batch,
-                                                                 sliding_envelope)});
+            for (const std::int32_t round_drafts :
+                 {static_cast<std::int32_t>(plan.narrow_draft_window), drafts}) {
+                const std::int32_t width     = round_drafts + 1;
+                const std::int32_t aggregate = width * batch;
+                WorkspaceLayoutBuilder target;
+                matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
+                target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
+                            GdnWorkspacePath::ReplayRecord, batch, width, width, text_envelope);
+                const std::size_t accept =
+                    ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                        dimension(parameters.model.resources().public_token_count), {false},
+                        round_drafts, round_drafts, batch, batch);
+                out.dflash_round = std::max(
+                    {out.dflash_round, finish(target), accept,
+                     muse_glimmer::dflash2::append_context_workspace_bytes(muse, aggregate),
+                     muse_glimmer::dflash2::propose_workspace_bytes(muse, round_drafts, batch,
+                                                                    sliding_envelope)});
+            }
         }
     } else if (plan.features.masked_draft()) {
         {
@@ -1082,6 +1087,18 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         }
         break;
     }
+    if (options.speculative.min_draft_tokens != 0) {
+        if (options.speculative.backend != SpeculativeBackend::DFlash2 ||
+            options.speculative.min_draft_tokens >= options.speculative.draft_tokens) {
+            throw std::invalid_argument(
+                "min_draft_tokens requires DFlash2 and must be below draft_tokens");
+        }
+        // ReplaySSM records are laid out for one round width.
+        if (parameters.model.config().text.linear_attention_layers != 0) {
+            throw std::invalid_argument(
+                "min_draft_tokens requires a target without recurrent layers");
+        }
+    }
     if (const NgramOptions& ngram = options.speculative.ngram; ngram.mode != NgramDraftMode::Off) {
         if (ngram.mode != NgramDraftMode::Chain) {
             throw std::invalid_argument("unknown n-gram draft mode");
@@ -1130,6 +1147,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->max_concurrency     = inputs.max_concurrency;
     impl->prefill_chunk       = inputs.prefill_chunk;
     impl->draft_window        = inputs.draft_window;
+    impl->narrow_draft_window = inputs.narrow_draft_window;
     impl->verify_window       = inputs.verify_window;
     impl->ngram               = inputs.ngram;
     // DFlash keeps checkpoint state in its own cyclic mirror that only covers the resident
@@ -1223,24 +1241,30 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             const bool muse_dflash2 =
                 impl->speculative_backend == SpeculativeBackend::DFlash2 &&
                 impl->parameters->model.config().text.architecture == Architecture::MuseGlimmer;
-            const auto class_allowance = [&](std::uint32_t batch_size) {
-                const auto profiles = dflash_graph_profiles(
-                    impl->speculative_backend, impl->capacity, impl->draft_window, batch_size);
+            const auto class_allowance = [&](std::uint32_t batch_size, std::uint32_t drafts) {
+                const auto profiles = dflash_graph_profiles(impl->speculative_backend,
+                                                            impl->capacity, drafts, batch_size);
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) {
                         if (muse_dflash2) { return 12ULL * kMiB; }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
                             impl->capacity,
-                            static_cast<std::uint64_t>(profile.max) + impl->draft_window + 1ULL);
+                            static_cast<std::uint64_t>(profile.max) + drafts + 1ULL);
                         return (final_visible <= 4096 ? 64ULL : 96ULL) * kMiB;
                     },
                     "DFlash graph allowance");
             };
             for (std::uint32_t batch_size = 1; batch_size <= impl->max_concurrency; ++batch_size) {
-                impl->graph_allowance_bytes =
-                    checked_add(impl->graph_allowance_bytes, class_allowance(batch_size),
-                                "DFlash exact-b graph allowance");
+                impl->graph_allowance_bytes = checked_add(
+                    impl->graph_allowance_bytes, class_allowance(batch_size, impl->draft_window),
+                    "DFlash exact-b graph allowance");
+                if (impl->narrow_draft_window != impl->draft_window) {
+                    impl->graph_allowance_bytes =
+                        checked_add(impl->graph_allowance_bytes,
+                                    class_allowance(batch_size, impl->narrow_draft_window),
+                                    "DFlash narrow graph allowance");
+                }
             }
         }
     }
@@ -1263,6 +1287,9 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .max_concurrency     = options.max_concurrency,
         .prefill_chunk       = std::min(options.prefill_chunk, options.max_context),
         .draft_window        = options.speculative.draft_tokens,
+        .narrow_draft_window = options.speculative.min_draft_tokens != 0
+                                   ? options.speculative.min_draft_tokens
+                                   : options.speculative.draft_tokens,
         .verify_window       = options.speculative.backend != SpeculativeBackend::Mtp ? 0U
                                : options.speculative.ngram.mode != NgramDraftMode::Off
                                    ? options.speculative.ngram.max_drafts
