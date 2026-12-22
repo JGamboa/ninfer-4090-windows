@@ -463,6 +463,8 @@ std::string format_server_start_json(
              {"media_preprocess_threads", options.media_preprocess_threads},
              {"request_log_jsonl", options.request_log_jsonl},
              {"slot_save_path", options.slot_save_path},
+             {"prefix_save_path", options.prefix_save_path},
+             {"prefix_save_bytes", options.prefix_save_bytes},
              {"default_output_tokens", options.default_max_tokens},
              {"default_thinking",
               options.enable_thinking ? Json(*options.enable_thinking) : Json(nullptr)},

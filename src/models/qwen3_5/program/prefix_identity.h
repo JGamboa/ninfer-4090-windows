@@ -64,6 +64,8 @@ public:
     void reserve(std::size_t tokens);
     void clear() noexcept;
     void assign(const PreparedPromptData& prompt);
+    // The digests of a resident prefix, equal to those of the prompt it came from.
+    void assign(std::span<const TokenId> tokens, const ResidentPrefixIdentity& identity);
     void swap(PrefixShortlistDigests& other) noexcept;
     void append_generated(std::span<const TokenId> tokens, std::int32_t rope_delta,
                           std::optional<std::uint32_t> execution_split_after = std::nullopt);
@@ -84,6 +86,11 @@ public:
     void restore(std::vector<std::array<std::uint64_t, 2>> image);
 
 private:
+    template <class PositionsAt>
+    void assign(std::span<const TokenId> token_ids, std::span<const std::uint8_t> token_types,
+                const PositionsAt& positions_at, std::span<const VisionItem> vision_items,
+                std::span<const std::uint32_t> rewrite_frontiers);
+
     std::vector<std::array<std::uint64_t, 2>> digests_;
 };
 

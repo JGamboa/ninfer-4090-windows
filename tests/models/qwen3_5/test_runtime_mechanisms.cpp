@@ -336,6 +336,10 @@ void test_prefix_identity() {
 
     expect(q36::detail::prefix_matches(original, ledger, resident, original.token_ids.size()),
            "identical multimodal prefix identity");
+    q36::detail::PrefixShortlistDigests resident_digests;
+    resident_digests.assign(ledger, resident);
+    expect(resident_digests.image() == digests.image(),
+           "digests rebuilt from a resident prefix differ from its prompt's");
 
     q36::PreparedPromptData changed_media = identity_prompt(2);
     expect(!q36::detail::prefix_matches(changed_media, ledger, resident,
@@ -376,6 +380,9 @@ void test_prefix_identity() {
     future_digest.assign(resident_future);
     q36::detail::PrefixShortlistDigests incoming_digest;
     incoming_digest.assign(incoming_future);
+    resident_digests.assign(ledger, resident_with_future);
+    expect(resident_digests.image() == future_digest.image(),
+           "digests rebuilt from a resident prefix lost its execution boundaries");
     expect(future_digest.at(1) == incoming_digest.at(1),
            "future execution boundaries changed an earlier content shortlist");
     expect(future_digest.at(3) != incoming_digest.at(3),

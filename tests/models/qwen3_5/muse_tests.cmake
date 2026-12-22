@@ -44,3 +44,12 @@ ninfer_add_test(ninfer_muse_sparse_reuse_test
   LIBRARIES ninfer_engine ninfer_model_runtime ninfer_core ninfer::json
   NEEDS_SOURCE_DIR)
 set_tests_properties(ninfer_muse_sparse_reuse_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Shared prefixes kept on disk across Engine restarts: same greedy output as resident reuse, and
+# fallback to prefill for damaged or foreign files (skips without NINFER_MUSE_DFLASH2_ARTIFACT or
+# when the GPU cannot hold the engine; other artifacts and draft backends by argument).
+ninfer_add_test(ninfer_saved_prefix_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_saved_prefixes.cpp"
+  LIBRARIES ninfer_engine ninfer_core
+  NEEDS_SOURCE_DIR)
+set_tests_properties(ninfer_saved_prefix_test PROPERTIES SKIP_RETURN_CODE 77)

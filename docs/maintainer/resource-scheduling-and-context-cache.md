@@ -355,6 +355,43 @@ ResourceManager 不推断或放宽这个事实。这样未经客户端改写的 
 `Disabled` 请求仍获得正常 active completion guarantee，但不会留下 private/shared catalog entry、
 SessionIndex binding 或 Device/Host checkpoint replica。Serve warmup 使用这一语义。
 
+### 4.7 跨 Engine 重启的 shared prefix
+
+`EngineOptions::prefix_save_path` 把 structural shared prefix 保存到磁盘，使新的 Engine 不必重算它。磁盘文件
+不是 checkpoint 的第三种 replica：它不属于任何 catalog entry、placement 或 `ResourcePlan`，planner 看不到
+它。恢复的结果是一个普通的 `SharedStablePrefix`，与 capture 发布的完全等价，之后服从同样的 retention、
+demotion 与 eviction。所有权分工：
+
+| 角色 | 职责 |
+|---|---|
+| `SavedPrefixStore`（Engine 拥有，生命周期长于 `EngineCore`） | 目录索引、文件名、checksum、磁盘上限与 LRU、后台 I/O 线程；不解释 snapshot 内容 |
+| `EngineCore` | 何时保存、何时加载、请求等待与回退 |
+| ResourceManager | published prefix 是否 structural、resident 最深匹配、catalog 空位、恢复后的逻辑采用 |
+| Program | snapshot 的写入、验证与物理恢复；唯一判断内容是否可用的一方 |
+
+**格式。** 文件就是 session snapshot（`session_snapshot.cpp`，与 `/slots` 相同的格式与版本）：ledger、
+execution frontier 与 KV coverage 都等于 prefix frontier，没有 rewrite checkpoint 和 long anchors；末尾附加
+一个 checksum。文件名由 `PrefixShortlistKey` 和 configuration binding 的 hash 组成。同名文件的内容必然
+相同，所以不会覆盖有效文件，目录列表就是完整索引。
+
+**Binding。** Snapshot 自带的 config block 覆盖 KV dtype 与 geometry、draft backend 与 window、StateImage
+layout 和格式版本。Binding string 补充 snapshot 自身无法发现、但会使 K/V 数值不同的条件：artifact 的
+container id 与大小、resolved prefill unit、global attention mode 及其全部 sparse 参数。新增会影响已保存
+K/V 数值的执行选项时，必须加入 `saved_prefix_binding`（`engine.cpp`）。
+
+**保存。** 仅限带有 `EngineStructural` evidence 的 publication：explicit 与 automatic candidate 可以落在每个
+turn 的末尾，逐个写盘没有复用价值。Active capture 发布并 finalize 之后，worker 在同一 boundary 把
+prefix 复制到 Host，I/O 线程写临时文件再 rename。Write-through 使强制终止不丢失已发布的 prefix，因此不依赖
+clean shutdown，也不需要 eviction 时再写。
+
+**恢复。** 请求在 inspection 之前查找磁盘索引；仅当匹配比 resident 最深匹配多至少 1,024 tokens、
+shared catalog 有空位并且 Program 报告有空闲容量时才发起加载。等待者与 single-flight 一样停留在 FIFO 中，
+不持有任何资源；每个请求最多发起一次加载，所以失败后必然退化为正常 planning。加载完成后，worker 在
+没有 open transaction、没有未结算 State Fork 且存在空闲 lane 的 boundary 恢复并采用它，再请求 admission
+check。Program 从 snapshot 的 ledger 与 identity 重新计算 shortlist digests，并要求它等于文件名声明的 key；
+随后的采用仍经过 4.5 节的 exact verification。恢复只使用空闲容量，不触发 pressure：磁盘匹配不能使 resident
+owner 被回收。损坏或不兼容的文件被删除并报告，容量不足则保留文件；两种情况都不会使请求或 Engine 失败。
+
 ---
 
 ## 5. State 与 KV 的 placement 语义
@@ -1095,6 +1132,8 @@ Context cache disabled 时采用 root-only 语义：不读取或发布 inactive 
     可行 source 时被采用。
 19. In-flight prefix 等待只推迟 admission 决定，有 capture offer 与 cost-model deadline 两个解除条件，
     不持有资源，也不替代 exact verification。
+20. 磁盘上的 shared prefix 不是 replica，也不参与 planning；它只能在空闲容量中恢复为普通 shared
+    checkpoint，任何失败都退化为重算。
 
 ---
 
@@ -1112,6 +1151,8 @@ Context cache disabled 时采用 root-only 语义：不读取或发布 inactive 
 | common resource summaries | `src/runtime/contract/resources.h` |
 | unique-object projection contract | `src/models/qwen3_5/program/planning/resource_projection.h` |
 | target domain、projection 与 transaction | `src/models/qwen3_5/program/planning/`、`src/models/qwen3_5/program/transactions/` |
+| saved shared prefixes（目录、上限、I/O） | `src/runtime/engine/saved_prefix_store.h` |
+| session 与 shared prefix snapshot | `src/models/qwen3_5/program/session_snapshot.cpp` |
 | State stores | `src/models/qwen3_5/program/storage/state_store.h` |
 | logical KV/address spaces | `src/models/qwen3_5/program/storage/kv_store.h` |
 | Host KV extents | `src/models/qwen3_5/program/storage/host_kv_store.h` |

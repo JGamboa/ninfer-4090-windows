@@ -25,6 +25,10 @@ std::size_t context_resource_index(runtime::ContextResourceClass resource);
 
 runtime::PrefillWork validated_rebuild_work(runtime::PrefillWork work, std::uint32_t frontier);
 
+// PrefixShortlistKey::identity_tag of every checkpoint captured under this configuration.
+std::uint32_t capture_identity_tag(SpeculativeBackend backend, ProposalHead proposal,
+                                   KvCacheStorage storage) noexcept;
+
 void validate_long_anchor_ordinals(std::span<const LongAnchorCheckpoint> anchors,
                                    std::size_t capacity);
 

@@ -243,6 +243,9 @@ public:
 
     struct ActiveCaptureOutcome {
         ContextTransactionStatus status = ContextTransactionStatus::Aborted;
+        // Catalog slot of a published shared prefix that ends at a structural boundary (tool
+        // definitions or leading instructions), the kind that outlives this Engine.
+        std::optional<std::uint32_t> structural_prefix_slot;
     };
 
     using ContextTransactionOutcome =
@@ -1212,6 +1215,60 @@ public:
         migrate_observations(entry, summary, entry.retention);
         advance_revision(entry.revision);
         entry.handle.emplace(std::move(handle));
+    }
+
+    struct SharedPrefixView {
+        PrefixShortlistKey key;
+        const SharedPrefixHandle* handle = nullptr;
+    };
+
+    // The catalogued shared prefix in `slot`; the handle is null when there is none.
+    [[nodiscard]] SharedPrefixView shared_prefix(std::uint32_t slot) const noexcept {
+        if (slot >= shared_catalog_count_) { return {}; }
+        const SharedCatalogEntry& entry = shared_catalog_[slot];
+        if (entry.state != SharedCatalogState::Catalogued || !entry.handle) { return {}; }
+        return {.key = entry.summary.checkpoint.shortlist_key, .handle = &*entry.handle};
+    }
+
+    [[nodiscard]] bool has_vacant_shared_prefix() const noexcept {
+        return std::holds_alternative<std::monostate>(transaction_) &&
+               std::any_of(shared_catalog_.begin(), shared_catalog_.end(), [](const auto& entry) {
+                   return entry.state == SharedCatalogState::Vacant;
+               });
+    }
+
+    // Deepest frontier at which a resident checkpoint is named like this request's prefix.
+    [[nodiscard]] std::uint32_t deepest_resident_prefix(const RequestBasePlan& base) {
+        rebuild_prefix_index();
+        std::uint32_t deepest = 0;
+        for (const PrefixIndexEntry& index : prefix_index_) {
+            if (index.occupied && index.key.frontier > deepest &&
+                base.prefix_shortlist_key(index.key.frontier) == index.key) {
+                deepest = index.key.frontier;
+            }
+        }
+        return deepest;
+    }
+
+    // Adopts a Program-restored shared prefix into a vacant catalog entry, as the publication of
+    // its capture would. Throws only before taking ownership of the handle.
+    void adopt_restored_shared_prefix(SharedPrefixHandle&& handle,
+                                      const SharedPrefixSummary& summary) {
+        const auto entry =
+            std::find_if(shared_catalog_.begin(), shared_catalog_.end(), [](const auto& candidate) {
+                return candidate.state == SharedCatalogState::Vacant;
+            });
+        if (!std::holds_alternative<std::monostate>(transaction_) ||
+            entry == shared_catalog_.end() || !valid_shared_prefix_summary(summary) ||
+            summary.active_references != 0) {
+            throw std::logic_error("restored shared prefix has no vacant catalog entry");
+        }
+        clear_shared_entry(*entry);
+        entry->state = SharedCatalogState::Catalogued;
+        entry->id    = next_shared_prefix_id_++;
+        if (entry->id == 0) { entry->id = next_shared_prefix_id_++; }
+        entry->summary = summary;
+        entry->handle.emplace(std::move(handle));
     }
 
     // Surrenders one idle catalogued continuation: the caller releases the returned handle at
@@ -3370,11 +3427,17 @@ private:
             active.shared_sources.push_back(
                 active_edge(shared_capability(record->publication_slot)));
         }
+        ActiveCaptureOutcome outcome{.status = ContextTransactionStatus::Published};
+        if (record->publishes_shared &&
+            has_shared_candidate_evidence(record->shared_evidence,
+                                          SharedCandidateEvidence::EngineStructural)) {
+            outcome.structural_prefix_slot = record->publication_slot;
+        }
         observe_transfers(result);
         observe_operations(result);
         transaction_.template emplace<std::monostate>();
         program.finalize_context_transaction();
-        return {.status = ContextTransactionStatus::Published};
+        return outcome;
     }
 
     void release_active_references(LaneId lane) {

@@ -2926,6 +2926,75 @@ void test_structural_candidate_is_not_hidden_by_deeper_trailing_candidate() {
     (void)finish_active(manager, program, active);
 }
 
+void test_restored_shared_prefix_is_reused_and_bounded() {
+    const auto restored = [](FakeManager& manager, std::uint32_t id, std::uint32_t frontier) {
+        FakeSharedPrefixHandle handle;
+        handle.id          = id;
+        handle.content_key = 63;
+        manager.adopt_restored_shared_prefix(
+            std::move(handle),
+            FakeSharedPrefixSummary{.checkpoint = shared_checkpoint(63, frontier)});
+    };
+    FakeManager manager = make_manager(1, 2, 1);
+    FakeProgram program;
+    const FakeRequestBasePlan base = make_base(63);
+    require(manager.has_vacant_shared_prefix() && manager.deepest_resident_prefix(base) == 0,
+            "an empty catalog reported a shared prefix");
+    restored(manager, 200, 48);
+    require(!manager.has_vacant_shared_prefix() && manager.deepest_resident_prefix(base) == 48 &&
+                manager.deepest_resident_prefix(make_base(64)) == 0,
+            "a restored shared prefix is not resident for exactly the requests that match it");
+    bool refused = false;
+    try {
+        restored(manager, 201, 32);
+    } catch (const std::logic_error&) { refused = true; }
+    require(refused, "a full catalog took a restored shared prefix");
+
+    const auto inspection = manager.inspect(program, FakePreparedPrompt{63}, base, 1);
+    require(inspection.choice && inspection.choice->summary().reusable_prompt_tokens == 48 &&
+                inspection.choice->summary().prefix_reuse_path ==
+                    PrefixReusePath::SharedStablePrefix,
+            "a request did not reuse the restored shared prefix");
+}
+
+void test_only_structural_shared_prefixes_are_reported_for_saving() {
+    for (const auto evidence : {ninfer::SharedCandidateEvidence::EngineStructural,
+                                ninfer::SharedCandidateEvidence::ExplicitBoundary}) {
+        FakeManager manager = make_manager(1, 2, 1);
+        FakeProgram program;
+        FakeRequestBasePlan base = make_base(63);
+        base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+            .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence = evidence,
+            .frontier = 48,
+        });
+        const ActiveRequest active = start_active(manager, program, 63, base, 1);
+        program.capture_assessment = FakeCaptureAssessment{
+            .shortlist_key          = FakeShortlistKey{.digest = 63, .frontier = 48},
+            .shared_evidence        = evidence,
+            .protected_rebuild_work = PrefillWork{.tokens = 48},
+            .publishes_shared       = true,
+            .physically_feasible    = true,
+        };
+        require(manager.reserve_active_capture(program, active.lane, FakeCaptureOffer{.id = 31}, 0,
+                                               {}) ==
+                    FakeManager::ActiveCaptureReserveResult::Reserved,
+                "a shared prefix capture was not reserved");
+        auto progress      = manager.progress_context_transaction(program, {});
+        const auto outcome = std::get<FakeManager::ActiveCaptureOutcome>(std::move(progress));
+        const bool structural = evidence == ninfer::SharedCandidateEvidence::EngineStructural;
+        require(outcome.status == ContextTransactionStatus::Published &&
+                    outcome.structural_prefix_slot.has_value() == structural,
+                "a published shared prefix was not classified by its structural evidence");
+        if (structural) {
+            const auto prefix = manager.shared_prefix(*outcome.structural_prefix_slot);
+            require(prefix.handle != nullptr && prefix.key.frontier == 48,
+                    "the reported slot does not hold the published prefix");
+        }
+        (void)finish_active(manager, program, active);
+    }
+}
+
 void test_observed_shared_candidate_requires_independent_domains() {
     const auto observed_base = [](std::optional<FakeCacheSessionKey> session) {
         FakeRequestBasePlan base = make_base(71, session);
@@ -3756,6 +3825,9 @@ int main() {
              test_observed_shared_candidate_requires_independent_domains);
     run_test("structural prefix beside trailing candidate",
              test_structural_candidate_is_not_hidden_by_deeper_trailing_candidate);
+    run_test("restored shared prefix", test_restored_shared_prefix_is_reused_and_bounded);
+    run_test("structural shared prefix publication",
+             test_only_structural_shared_prefixes_are_reported_for_saving);
     run_test("zero-prefill private promotion",
              test_repeated_private_reuse_selects_zero_prefill_shared_promotion);
     run_test("shared fanout owner edges",

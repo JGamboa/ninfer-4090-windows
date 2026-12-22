@@ -338,8 +338,40 @@ void PrefixShortlistDigests::assign(const PreparedPromptData& prompt) {
     if (prompt.token_types.size() != tokens || prompt.positions.size() != 3U * tokens) {
         throw std::invalid_argument("prepared prompt shortlist metadata has an invalid shape");
     }
+    assign(
+        prompt.token_ids, prompt.token_types,
+        [&](std::size_t index) {
+            return std::array<std::int32_t, 3>{prompt.positions[index],
+                                               prompt.positions[tokens + index],
+                                               prompt.positions[2U * tokens + index]};
+        },
+        prompt.vision_items, prompt.identity.rewrite_execution_frontiers);
+}
+
+void PrefixShortlistDigests::assign(std::span<const TokenId> tokens,
+                                    const ResidentPrefixIdentity& identity) {
+    if (tokens.size() != identity.size()) {
+        throw std::invalid_argument("resident shortlist metadata has an invalid shape");
+    }
+    assign(
+        tokens, identity.token_types(),
+        [&](std::size_t index) {
+            return std::array<std::int32_t, 3>{identity.position_axis(0)[index],
+                                               identity.position_axis(1)[index],
+                                               identity.position_axis(2)[index]};
+        },
+        identity.vision_items(), identity.rewrite_execution_frontiers());
+}
+
+template <class PositionsAt>
+void PrefixShortlistDigests::assign(std::span<const TokenId> token_ids,
+                                    std::span<const std::uint8_t> token_types,
+                                    const PositionsAt& positions_at,
+                                    std::span<const VisionItem> vision_items,
+                                    std::span<const std::uint32_t> rewrite_frontiers) {
+    const std::size_t tokens       = token_ids.size();
     std::uint32_t previous_rewrite = 0;
-    for (const std::uint32_t frontier : prompt.identity.rewrite_execution_frontiers) {
+    for (const std::uint32_t frontier : rewrite_frontiers) {
         if (frontier == 0 || frontier > tokens || frontier <= previous_rewrite) {
             throw std::invalid_argument(
                 "rewrite execution frontiers must be ordered unique prompt positions");
@@ -352,29 +384,26 @@ void PrefixShortlistDigests::assign(const PreparedPromptData& prompt) {
     std::size_t next_rewrite = 0;
     std::size_t next_vision  = 0;
     std::size_t next_vision_end =
-        prompt.vision_items.empty() ? 0 : checked_vision_end(prompt.vision_items.front(), tokens);
+        vision_items.empty() ? 0 : checked_vision_end(vision_items.front(), tokens);
     for (std::size_t index = 0; index < tokens; ++index) {
-        const std::array<std::int32_t, 3> positions{prompt.positions[index],
-                                                    prompt.positions[tokens + index],
-                                                    prompt.positions[2U * tokens + index]};
-        append_digest(digests_, prompt.token_ids[index], prompt.token_types[index], positions,
-                      prompt.identity.rewrite_execution_frontiers, next_rewrite);
+        append_digest(digests_, token_ids[index], token_types[index], positions_at(index),
+                      rewrite_frontiers, next_rewrite);
         const std::size_t frontier = index + 1U;
-        while (next_vision < prompt.vision_items.size() && next_vision_end == frontier) {
-            mix_vision_item(digests_.back(), prompt.vision_items[next_vision]);
+        while (next_vision < vision_items.size() && next_vision_end == frontier) {
+            mix_vision_item(digests_.back(), vision_items[next_vision]);
             ++next_vision;
-            if (next_vision < prompt.vision_items.size()) {
-                next_vision_end = checked_vision_end(prompt.vision_items[next_vision], tokens);
+            if (next_vision < vision_items.size()) {
+                next_vision_end = checked_vision_end(vision_items[next_vision], tokens);
                 if (next_vision_end < frontier) {
                     throw std::invalid_argument("Vision shortlist items are not prefix ordered");
                 }
             }
         }
     }
-    if (next_rewrite != prompt.identity.rewrite_execution_frontiers.size()) {
+    if (next_rewrite != rewrite_frontiers.size()) {
         throw std::invalid_argument("rewrite execution frontier exceeds the prompt");
     }
-    if (next_vision != prompt.vision_items.size()) {
+    if (next_vision != vision_items.size()) {
         throw std::invalid_argument("Vision shortlist item exceeds the prompt");
     }
 }

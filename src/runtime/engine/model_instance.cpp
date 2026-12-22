@@ -8,8 +8,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace ninfer::runtime {
@@ -57,6 +61,23 @@ void validate_options(const EngineOptions& options) {
     }
     if (options.decode_share_percent > 90) {
         throw std::invalid_argument("Engine decode_share_percent must be in [0,90]");
+    }
+    if (!options.prefix_save_path.empty()) {
+        if (options.purpose != EnginePurpose::Generation || !options.context_cache.enabled ||
+            *options.context_cache.max_shared_prefixes == 0) {
+            throw std::invalid_argument(
+                "Engine prefix_save_path requires a context cache with shared prefixes");
+        }
+        if (options.speculative.backend == SpeculativeBackend::DFlash) {
+            throw std::invalid_argument(
+                "Engine prefix_save_path does not support the DFlash backend");
+        }
+        if (options.prefix_save_bytes == 0) {
+            throw std::invalid_argument("Engine prefix_save_bytes must be nonzero");
+        }
+        if (!std::filesystem::is_directory(options.prefix_save_path)) {
+            throw std::invalid_argument("Engine prefix_save_path is not a directory");
+        }
     }
     if (options.enable_vision && options.media_live_bytes == 0) {
         throw std::invalid_argument(
@@ -170,6 +191,13 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
     const auto start = Clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     artifact::Reader reader(options.artifact_path);
+    std::string artifact_identity;
+    for (const std::byte value : reader.artifact_id()) {
+        constexpr std::string_view kDigits = "0123456789abcdef";
+        artifact_identity += kDigits[std::to_integer<std::size_t>(value) >> 4U];
+        artifact_identity += kDigits[std::to_integer<std::size_t>(value) & 15U];
+    }
+    artifact_identity += ':' + std::to_string(reader.file_bytes());
     inspect.complete();
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
     auto plan = models::qwen3_5::plan_load(reader, models::load_options(options));
@@ -253,7 +281,8 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.context_cost         = std::move(context_cost.summary);
-    return {std::move(instance), std::move(summary), std::move(context_cost.model)};
+    return {std::move(instance), std::move(summary), std::move(context_cost.model),
+            std::move(artifact_identity)};
 }
 
 } // namespace ninfer::runtime

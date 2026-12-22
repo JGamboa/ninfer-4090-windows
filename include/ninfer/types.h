@@ -24,6 +24,7 @@ inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
 // Aggregate encoded image/video payload retained by one prompt, independent of item count.
 inline constexpr std::size_t kMaximumPromptMediaBytes    = 256ULL << 20;
 inline constexpr std::size_t kDefaultMediaCacheBytes     = 1ULL << 30;
+inline constexpr std::uint64_t kDefaultPrefixSaveBytes   = 16ULL << 30;
 inline constexpr std::size_t kDefaultMediaLiveBytes      = 2ULL << 30;
 inline constexpr std::uint32_t kDefaultHostStateSlots    = 8;
 inline constexpr std::size_t kDefaultHostKvCapacityBytes = 8ULL << 30;
@@ -200,6 +201,26 @@ struct SlotAutoSaveEvent {
     std::optional<std::uint32_t> skipped_behind_tokens;
 };
 
+enum class PrefixSaveEventKind : std::uint8_t {
+    Saved,    // a new prefix file was published
+    Restored, // a prefix file became a resident shared prefix
+    Evicted,  // a file was deleted to keep the directory within its limit
+    Rejected, // a file could not be trusted (damaged or from another configuration) and was deleted
+    Failed,   // a save or restore did not happen; no file was lost
+};
+
+// One step in the life of a saved shared prefix (EngineOptions::prefix_save_path). Delivered on
+// Engine threads: the listener must be thread-safe, return quickly and not call the Engine.
+struct PrefixSaveEvent {
+    PrefixSaveEventKind kind = PrefixSaveEventKind::Failed;
+    std::string path;
+    std::uint32_t tokens  = 0;
+    std::uint64_t bytes   = 0;
+    double file_seconds   = 0.0; // Saved and Restored: background file write or read
+    double device_seconds = 0.0; // Saved and Restored: Device copy; the Engine runs nothing else
+    std::string reason;          // Rejected and Failed
+};
+
 struct ContextCacheOptions {
     // Engine resolves every optional once at construction. With C=max_concurrency, the enabled
     // defaults are H=C, R=8, Host KV=8 GiB, P=2C, S=max(C,4) and L=2;
@@ -266,6 +287,16 @@ struct EngineOptions {
     bool auto_save_evicted = false;
     // Optional observer for auto-save outcomes; called on the writer thread.
     std::function<void(const SlotAutoSaveEvent&)> auto_save_listener;
+    // Directory that keeps the shared prefixes of leading instructions and tools across Engine
+    // restarts; empty disables it. Each such prefix is written once, when it is published, and a
+    // later request that matches it exactly restores it instead of prefilling it. Requires the
+    // context cache; the DFlash backend is not supported.
+    std::filesystem::path prefix_save_path;
+    // Limit of the prefix files in that directory, whatever configuration wrote them. The least
+    // recently saved or restored ones are deleted first.
+    std::uint64_t prefix_save_bytes = kDefaultPrefixSaveBytes;
+    // Optional observer for saved prefixes.
+    std::function<void(const PrefixSaveEvent&)> prefix_save_listener;
     KvCacheStorage kv_cache       = KvCacheStorage::BFloat16;
     // Place the Main K/V planes of a query-sparse-attention model (Qwen4) in pinned host memory
     // that the kernels read zero-copy, so max_context is bounded by host RAM instead of Device

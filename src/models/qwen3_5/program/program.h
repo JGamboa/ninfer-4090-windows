@@ -993,6 +993,16 @@ public:
     // adopts a restored continuation; throws for an invalid handle.
     [[nodiscard]] ContinuationSummary
     continuation_summary(const ContinuationHandle& continuation) const;
+    // The same persistence for one catalogued shared prefix. Restore publishes it as a new shared
+    // prefix: nullopt means there is no free slot or KV capacity for it now, and
+    // std::invalid_argument that the bytes do not hold `expected` for this model and
+    // configuration. can_restore_shared_prefix answers the capacity question beforehand.
+    [[nodiscard]] RetainedSessionSnapshot save_shared_prefix(const SharedPrefixHandle& shared,
+                                                             std::string_view model_binding);
+    [[nodiscard]] bool can_restore_shared_prefix(std::uint32_t frontier) const noexcept;
+    [[nodiscard]] std::optional<SharedPrefixPublication>
+    restore_shared_prefix(std::span<const std::uint8_t> snapshot, std::string_view model_binding,
+                          const PrefixShortlistKey& expected);
     // Cumulative host/device traffic moved by save/restore since construction; the Engine folds
     // it into the transfer stats the context-cache transactions cannot observe.
     [[nodiscard]] SessionSnapshotTraffic session_snapshot_traffic() const noexcept;
