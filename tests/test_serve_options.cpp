@@ -272,6 +272,18 @@ int main() {
                               options.speculative.proposal_head == ninfer::ProposalHead::Optimized,
                           "serve options did not preserve DFlash2 configuration");
     }
+    const ServeOptions adaptive = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                         "--draft-tokens", "15", "--draft-tokens-min", "7"});
+    failures += check(adaptive.speculative.draft_tokens == 15 &&
+                          adaptive.speculative.min_draft_tokens == 7,
+                      "serve options did not preserve the DFlash2 draft range");
+    bool empty_draft_range_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
+                     "--draft-tokens-min", "7"});
+    } catch (const std::invalid_argument&) { empty_draft_range_rejected = true; }
+    failures += check(empty_draft_range_rejected,
+                      "--draft-tokens-min was accepted without a range below --draft-tokens");
 
     const ServeOptions dflash_vision = parse(
         {"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "15", "--vision"});

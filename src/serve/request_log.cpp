@@ -509,6 +509,7 @@ std::string format_server_start_json(
              {"speculative_backend",
               product::speculative_backend_name(engine_options.speculative.backend)},
              {"speculative_draft_window", engine_options.speculative.draft_tokens},
+             {"speculative_min_draft_window", engine_options.speculative.min_draft_tokens},
              {"proposal_head", proposal_head_name(engine_options.speculative.proposal_head)},
              {"ngram", ngram_json(engine_options.speculative.ngram)},
              {"context_cost", Json{{"transfer_source", ninfer::context_cost_preset_source_name(

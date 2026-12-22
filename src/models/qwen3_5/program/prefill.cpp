@@ -777,11 +777,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     // The fold reads the records through the view of the round's width.
     // (Muse Glimmer has no recurrent state, hence no records and no fold.)
     const ops::GdnReplayFoldPlan* fold =
-        parameters.model.config().text.muse
-            ? nullptr
-            : &round_replay_fold(speculative_backend == SpeculativeBackend::Mtp
-                                     ? mtp_round_width
-                                     : draft_window + 1U);
+        parameters.model.config().text.muse ? nullptr : &round_replay_fold(round_width);
 
     std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> fold_rows{};
     std::array<std::int32_t, kMaximumConcurrency> hidden_selectors{};
@@ -833,16 +829,14 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         }
         if (qwen4_runtime && !qwen4_runtime->ple.records.empty()) {
             // Qwen4: the PLE convolution windows commit the same accepted prefix as the GDN state.
-            const auto& text         = parameters.model.config().text;
-            const auto round_width   = static_cast<std::int32_t>(
-                speculative_backend == SpeculativeBackend::Mtp ? mtp_round_width
-                                                               : draft_window + 1U);
-            const auto round_lanes   = static_cast<std::int32_t>(lanes.size());
-            const auto channels      = dimension(text.residual_width());
+            const auto& text       = parameters.model.config().text;
+            const auto columns     = static_cast<std::int32_t>(round_width);
+            const auto round_lanes = static_cast<std::int32_t>(lanes.size());
+            const auto channels    = dimension(text.residual_width());
             for (std::size_t layer = 0; layer < qwen4_runtime->ple.records.size(); ++layer) {
                 Tensor states = qwen4_runtime->ple.conv_states[layer];
                 const Tensor record(qwen4_runtime->ple.records[layer].data, DType::BF16,
-                                    {channels, round_width, round_lanes});
+                                    {channels, columns, round_lanes});
                 ops::ple_conv_replay_fold(
                     states, record,
                     std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
@@ -852,15 +846,15 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
 
         // Sparse acceptance reads counts. Publish only the prefix licensed by the Frontend.
         if (speculative_backend == SpeculativeBackend::DFlash2) {
+            const Tensor licensed = io.dflash_decode->at_width(round_width - 1U).licensed_tokens;
             for (std::size_t row = 0; row < lanes.size(); ++row) {
                 if (cancelled[row] || !requests[lanes[row]].sampling_host.token_counts) {
                     continue;
                 }
                 const auto count = static_cast<std::int32_t>(accepted_tokens[row]);
-                Tensor ids =
-                    io.dflash_decode->licensed_tokens.slice(1, static_cast<std::int32_t>(row), 1)
-                        .slice(0, 0, count)
-                        .view({count});
+                Tensor ids       = licensed.slice(1, static_cast<std::int32_t>(row), 1)
+                                 .slice(0, 0, count)
+                                 .view({count});
                 Tensor counts =
                     token_counts.slice(1, static_cast<std::int32_t>(lanes[row]), 1)
                         .view({dimension(parameters.model.resources().public_token_count)});
@@ -881,11 +875,12 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                 selected     = frame.target_continuation_hidden.slice(1, 0, batch);
                 destinations = frame.state_destination_slots.slice(0, 0, batch);
             } else if (is_masked_draft_backend(speculative_backend) && io.dflash_decode) {
-                qwen3_5::DFlashDecodeState& frame = *io.dflash_decode;
-                selector_tensor                   = frame.proposal_extents.slice(0, 0, batch);
-                hidden                            = frame.target_hidden.slice(2, 0, batch);
-                selected     = frame.target_continuation_hidden.slice(1, 0, batch);
-                destinations = frame.state_destination_slots.slice(0, 0, batch);
+                const qwen3_5::DFlashDecodeState frame =
+                    io.dflash_decode->at_width(round_width - 1U);
+                selector_tensor = frame.proposal_extents.slice(0, 0, batch);
+                hidden          = frame.target_hidden.slice(2, 0, batch);
+                selected        = frame.target_continuation_hidden.slice(1, 0, batch);
+                destinations    = frame.state_destination_slots.slice(0, 0, batch);
             } else {
                 throw std::logic_error("partial speculative commit has no target frame");
             }
@@ -944,9 +939,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     }
 
     const double tail_seconds = std::chrono::duration<double>(Clock::now() - tail_started).count();
-    // MTP rounds choose their width per round; DFlash rounds always verify K+1 columns.
-    const std::uint32_t width =
-        speculative_backend == SpeculativeBackend::Mtp ? mtp_round_width : draft_window + 1U;
+    const std::uint32_t width = round_width;
     try {
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence = active_sequence(lanes[row]);

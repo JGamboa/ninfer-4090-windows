@@ -109,7 +109,11 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15 (query width K+1).
     std::uint32_t draft_tokens = 0;
-    ProposalHead proposal_head = ProposalHead::Full;
+    // DFlash2 on a target without recurrent layers: when nonzero, in [1, draft_tokens), a round
+    // drafts and verifies either this many tokens or draft_tokens, chosen from the acceptance the
+    // batched requests showed in their recent rounds. 0 always uses draft_tokens.
+    std::uint32_t min_draft_tokens = 0;
+    ProposalHead proposal_head     = ProposalHead::Full;
     // Requires the MTP backend.
     NgramOptions ngram;
 };
@@ -837,7 +841,8 @@ struct SpeculativeStats {
     // N-gram pool share of drafted_tokens/accepted_tokens; the rest came from the MTP head.
     std::uint64_t ngram_drafted_tokens  = 0;
     std::uint64_t ngram_accepted_tokens = 0;
-    // Rounds verified at the n-gram window V instead of the MTP width.
+    // Rounds at the wider of two widths: the n-gram window V instead of the MTP width, or
+    // draft_tokens instead of min_draft_tokens.
     std::uint64_t wide_rounds = 0;
 };
 

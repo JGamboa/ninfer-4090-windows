@@ -13,7 +13,9 @@
 // docs/maintainer/muse-glimmer-model.md "Speculative equivalence").
 //
 // Method: a reference run decodes N tokens one column at a time. The speculative engine then
-// re-prefills prompt + reference[0..s) and decodes on with K=15; at its first token that differs from
+// re-prefills prompt + reference[0..s) and decodes on, once with K=15 fixed and once with rounds of
+// 7 or 15 drafts (min_draft_tokens = 7), where every change of width moves the exact-shape frame
+// views, the ragged context append and the Graph family; at its first token that differs from
 // the reference (position d) the comparison is recorded and the next segment restarts from the
 // REFERENCE token at d, so every compared position has the identical token context in both runs and
 // the whole reference stream is covered however often near ties split the decoders. Over every
@@ -26,6 +28,7 @@
 //   3. The relative error of the 32 best reference candidates (verify vs decode) stays below the
 //      noise floor: mean <= its per-text limit (kMeanRelProse / kMeanRelCopy) and worst position <= kWorstRelNoise. A wrong ring slot,
 //      mask, RoPE position or KV address produces O(1) errors on most positions at once.
+//   4. The run with two widths used both of them.
 // Probes need synchronous stream access, so CUDA Graphs are disabled in this test.
 #include "ninfer/engine.h"
 #include "models/qwen3_5/execution/muse_probe.h"
@@ -116,7 +119,7 @@ struct Capture {
 struct Run {
     std::vector<ninfer::TokenId> tokens;
     Capture capture;
-    std::uint64_t rounds = 0, accepted = 0;
+    std::uint64_t rounds = 0, accepted = 0, wide_rounds = 0;
 };
 
 Run generate(ninfer::Engine& engine, const std::vector<ninfer::TokenId>& prompt, std::uint32_t count,
@@ -140,6 +143,7 @@ Run generate(ninfer::Engine& engine, const std::vector<ninfer::TokenId>& prompt,
     run.tokens   = result.generated_token_ids;
     run.rounds   = result.speculative.rounds;
     run.accepted = result.speculative.accepted_tokens;
+    run.wide_rounds = result.speculative.wide_rounds;
     return run;
 }
 
@@ -182,7 +186,12 @@ std::vector<Prompt> build_prompts(const ninfer::Engine& engine, const std::strin
     return out;
 }
 
-ninfer::EngineOptions make_options(const std::string& artifact, bool speculative, bool graphs) {
+struct Drafting {
+    std::uint32_t draft_tokens     = 0; // 0: no speculation
+    std::uint32_t min_draft_tokens = 0;
+};
+
+ninfer::EngineOptions make_options(const std::string& artifact, Drafting drafting, bool graphs) {
     ninfer::EngineOptions options;
     options.artifact_path = artifact;
     options.max_context   = 8192;
@@ -192,9 +201,10 @@ ninfer::EngineOptions make_options(const std::string& artifact, bool speculative
     // wrap away from the "ring-wrap-in-verify" prompt.
     options.prefill_chunk  = 1024;
     options.use_cuda_graph = graphs;
-    if (speculative) {
-        options.speculative.backend      = ninfer::SpeculativeBackend::DFlash2;
-        options.speculative.draft_tokens = 15;
+    if (drafting.draft_tokens != 0) {
+        options.speculative.backend          = ninfer::SpeculativeBackend::DFlash2;
+        options.speculative.draft_tokens     = drafting.draft_tokens;
+        options.speculative.min_draft_tokens = drafting.min_draft_tokens;
     }
     return options;
 }
@@ -214,7 +224,7 @@ struct Divergence {
 struct Trial {
     std::vector<Point> points;
     std::vector<Divergence> divergences;
-    std::uint64_t rounds = 0, accepted = 0, segments = 0;
+    std::uint64_t rounds = 0, accepted = 0, wide_rounds = 0, segments = 0;
 };
 
 Point compare_rows(const std::vector<std::uint16_t>& x, const std::vector<std::uint16_t>& y) {
@@ -256,6 +266,7 @@ Trial run_segments(ninfer::Engine& engine, std::size_t prompt_index, const Promp
         ++trial.segments;
         trial.rounds += run.rounds;
         trial.accepted += run.accepted;
+        trial.wide_rounds += run.wide_rounds;
         const std::size_t n = std::min(run.tokens.size(), total - start);
         std::size_t d = n;
         for (std::size_t k = 0; k < n; ++k) {
@@ -315,21 +326,24 @@ int main(int argc, char** argv) {
     }
     std::vector<Prompt> prompts;
     std::vector<Run> reference;
-    std::vector<Trial> trials;
+    // The fixed width last: its rows are the ones NINFER_SPEC_TEST_DUMP keeps.
+    constexpr Drafting kDraftings[] = {{15, 7}, {15, 0}};
+    std::vector<std::vector<Trial>> trials;
     int graph_allowance_failures = 0;
     try {
         const std::string doc = read_text(std::string(NINFER_SOURCE_DIR) +
                                           "/docs/maintainer/muse-glimmer-model.md");
         {
-            ninfer::Engine engine(make_options(artifact, false, false));
+            ninfer::Engine engine(make_options(artifact, {}, false));
             prompts = build_prompts(engine, doc);
             for (const auto& p : prompts) {
                 std::printf("prompt %-22s %zu tokens, %u new\n", p.name.c_str(), p.ids.size(), p.count);
                 reference.push_back(generate(engine, p.ids, p.count, true));
             }
         }
-        {
-            ninfer::Engine engine(make_options(artifact, true, false));
+        for (const Drafting drafting : kDraftings) {
+            trials.emplace_back();
+            ninfer::Engine engine(make_options(artifact, drafting, false));
             for (std::size_t k = 0; k < prompts.size(); ++k) {
                 std::FILE* dump = nullptr;
                 if (const char* dir = std::getenv("NINFER_SPEC_TEST_DUMP")) {
@@ -353,7 +367,7 @@ int main(int argc, char** argv) {
                     }
                     dump = std::fopen((base + "_spec.bin").c_str(), "wb");
                 }
-                trials.push_back(run_segments(engine, k, prompts[k], reference[k], dump));
+                trials.back().push_back(run_segments(engine, k, prompts[k], reference[k], dump));
                 if (dump != nullptr) { std::fclose(dump); }
             }
         }
@@ -366,23 +380,24 @@ int main(int argc, char** argv) {
         // and memory a destroyed Engine of this process released is partly reused by the next
         // one, so the shapes run in increasing graph size: a second one-lane Engine after the
         // first would measure nothing.
-        struct Shape { std::uint32_t lanes, prefill_chunk; };
-        for (const Shape shape : {Shape{1U, 0U}, Shape{4U, 1024U}}) {
+        // The second shape has one Graph family per round width.
+        struct Shape { std::uint32_t lanes, prefill_chunk; Drafting drafting; };
+        for (const Shape shape : {Shape{1U, 0U, {7, 0}}, Shape{4U, 1024U, {15, 7}}}) {
             const std::uint32_t lanes = shape.lanes;
             ninfer::MemorySummary memory;
             {
-                ninfer::EngineOptions options = make_options(artifact, true, true);
+                ninfer::EngineOptions options = make_options(artifact, shape.drafting, true);
                 options.prefill_chunk         = shape.prefill_chunk;
                 options.max_context           = 131072;
                 options.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(131072);
                 options.max_concurrency       = lanes;
-                options.speculative.draft_tokens = 7;
                 ninfer::Engine engine(std::move(options));
                 memory = engine.memory_summary();
             }
-            std::printf("graph allowance lanes=%u prefill_chunk=%u (resolved %u) reserved=%zu "
-                        "measured=%zu\n",
-                        lanes, shape.prefill_chunk, memory.prefill_chunk,
+            std::printf("graph allowance lanes=%u K=%u min=%u prefill_chunk=%u (resolved %u) "
+                        "reserved=%zu measured=%zu\n",
+                        lanes, shape.drafting.draft_tokens, shape.drafting.min_draft_tokens,
+                        shape.prefill_chunk, memory.prefill_chunk,
                         memory.cuda_graph_allowance_bytes, memory.cuda_graph_measured_bytes);
             if (memory.cuda_graph_measured_bytes == 0 ||
                 memory.cuda_graph_measured_bytes > memory.cuda_graph_allowance_bytes) {
@@ -411,55 +426,83 @@ int main(int argc, char** argv) {
     // Per-column relative error statistics across all prompts.
     struct Bucket { double sum = 0, worst = 0; std::size_t n = 0; };
     std::map<int, Bucket> by_column;
-    for (std::size_t k = 0; k < prompts.size(); ++k) {
-        const Trial& t = trials[k];
-        double rel_sum = 0, rel_worst = 0, diff_worst = 0;
-        for (const Point& p : t.points) {
-            rel_sum += p.rel;
-            rel_worst = std::max(rel_worst, p.rel);
-            diff_worst = std::max(diff_worst, p.max_diff);
-            auto& b = by_column[p.column];
-            b.sum += p.rel; b.worst = std::max(b.worst, p.rel); ++b.n;
-            if (verbose) {
-                std::printf("     %s i=%3zu col=%2d rel %.3f rms %.3f max %.3f top1-2 %.3f top %.2f\n",
-                            prompts[k].name.c_str(), p.index, p.column, p.rel, p.rms, p.max_diff,
-                            p.top_gap, p.top_value);
+    for (std::size_t config = 0; config < trials.size(); ++config) {
+        const Drafting drafting = kDraftings[config];
+        std::printf("#### K=%u min=%u\n", drafting.draft_tokens, drafting.min_draft_tokens);
+        std::uint64_t rounds = 0, wide_rounds = 0;
+        for (const Trial& t : trials[config]) {
+            rounds += t.rounds;
+            wide_rounds += t.wide_rounds;
+        }
+        if (drafting.min_draft_tokens != 0) {
+            std::printf("%llu of %llu rounds were wide\n",
+                        static_cast<unsigned long long>(wide_rounds),
+                        static_cast<unsigned long long>(rounds));
+            if (wide_rounds == 0 || wide_rounds == rounds) {
+                std::printf("  FAIL: the run did not use both round widths\n");
+                ++failures;
             }
         }
-        std::printf("== %s: %zu reference tokens, %llu segments (speculative restarts), %.2f tokens per "
-                    "round\n", prompts[k].name.c_str(), reference[k].tokens.size(),
-                    static_cast<unsigned long long>(t.segments),
-                    t.rounds ? 1.0 + double(t.accepted) / double(t.rounds) : 0.0);
-        std::printf("   %zu compared positions: mean relative candidate error %.4f, worst %.4f, largest "
-                    "single logit difference %.3f, %zu divergences\n", t.points.size(),
-                    t.points.empty() ? 0.0 : rel_sum / double(t.points.size()), rel_worst, diff_worst,
-                    t.divergences.size());
-        for (const Divergence& v : t.divergences) {
-            // A divergence must be explained by the noise of the two paths: the logit distance between
-            // the competing tokens is bounded by a multiple of the relative noise times the logit scale.
-            const double band = kNearTieRelative * std::max(1.0, std::abs(v.top_value));
-            const bool ok     = v.ref_gap_to_spec_token <= band && v.spec_gap_to_ref_token <= band;
-            std::printf("   divergence at index %zu: reference prefers its token by %.3f, speculative row "
-                        "prefers its own by %.3f (band %.3f, top logit %.2f) %s\n", v.index,
-                        v.ref_gap_to_spec_token, v.spec_gap_to_ref_token, band, v.top_value,
-                        ok ? "ok" : "NOT A NEAR TIE");
-            if (!ok) { ++failures; }
-        }
-        if (!t.points.empty() &&
-            double(t.divergences.size()) / double(t.points.size()) > kMaxDivergenceRate) {
-            std::printf("  FAIL %s: %zu divergences in %zu positions exceed the rate %.2f\n",
-                        prompts[k].name.c_str(), t.divergences.size(), t.points.size(), kMaxDivergenceRate);
-            ++failures;
-        }
-        if (reference[k].tokens.size() < prompts[k].count / 2 || t.rounds == 0) {
-            std::printf("  FAIL %s: stream too short or speculation did not run\n", prompts[k].name.c_str());
-            ++failures;
-        }
-        if (rel_sum / double(std::max<std::size_t>(1, t.points.size())) > prompts[k].mean_rel_limit ||
-            rel_worst > kWorstRelNoise) {
-            std::printf("  FAIL %s: verify-vs-decode logits exceed the noise floor (mean %.3f, worst %.3f)\n",
-                        prompts[k].name.c_str(), prompts[k].mean_rel_limit, kWorstRelNoise);
-            ++failures;
+        for (std::size_t k = 0; k < prompts.size(); ++k) {
+            const Trial& t = trials[config][k];
+            double rel_sum = 0, rel_worst = 0, diff_worst = 0;
+            for (const Point& p : t.points) {
+                rel_sum += p.rel;
+                rel_worst = std::max(rel_worst, p.rel);
+                diff_worst = std::max(diff_worst, p.max_diff);
+                auto& b = by_column[p.column];
+                b.sum += p.rel; b.worst = std::max(b.worst, p.rel); ++b.n;
+                if (verbose) {
+                    std::printf("     %s i=%3zu col=%2d rel %.3f rms %.3f max %.3f top1-2 %.3f "
+                                "top %.2f\n",
+                                prompts[k].name.c_str(), p.index, p.column, p.rel, p.rms, p.max_diff,
+                                p.top_gap, p.top_value);
+                }
+            }
+            std::printf("== %s: %zu reference tokens, %llu segments (speculative restarts), "
+                        "%.2f tokens per round\n",
+                        prompts[k].name.c_str(), reference[k].tokens.size(),
+                        static_cast<unsigned long long>(t.segments),
+                        t.rounds ? 1.0 + double(t.accepted) / double(t.rounds) : 0.0);
+            std::printf("   %zu compared positions: mean relative candidate error %.4f, "
+                        "worst %.4f, largest single logit difference %.3f, %zu divergences\n",
+                        t.points.size(),
+                        t.points.empty() ? 0.0 : rel_sum / double(t.points.size()), rel_worst,
+                        diff_worst, t.divergences.size());
+            for (const Divergence& v : t.divergences) {
+                // A divergence must be explained by the noise of the two paths: the logit distance
+                // between the competing tokens is bounded by a multiple of the relative noise times
+                // the logit scale.
+                const double band = kNearTieRelative * std::max(1.0, std::abs(v.top_value));
+                const bool ok =
+                    v.ref_gap_to_spec_token <= band && v.spec_gap_to_ref_token <= band;
+                std::printf("   divergence at index %zu: reference prefers its token by %.3f, "
+                            "speculative row prefers its own by %.3f (band %.3f, top logit %.2f) "
+                            "%s\n",
+                            v.index, v.ref_gap_to_spec_token, v.spec_gap_to_ref_token, band,
+                            v.top_value, ok ? "ok" : "NOT A NEAR TIE");
+                if (!ok) { ++failures; }
+            }
+            if (!t.points.empty() &&
+                double(t.divergences.size()) / double(t.points.size()) > kMaxDivergenceRate) {
+                std::printf("  FAIL %s: %zu divergences in %zu positions exceed the rate %.2f\n",
+                            prompts[k].name.c_str(), t.divergences.size(), t.points.size(),
+                            kMaxDivergenceRate);
+                ++failures;
+            }
+            if (reference[k].tokens.size() < prompts[k].count / 2 || t.rounds == 0) {
+                std::printf("  FAIL %s: stream too short or speculation did not run\n",
+                            prompts[k].name.c_str());
+                ++failures;
+            }
+            if (rel_sum / double(std::max<std::size_t>(1, t.points.size())) >
+                    prompts[k].mean_rel_limit ||
+                rel_worst > kWorstRelNoise) {
+                std::printf("  FAIL %s: verify-vs-decode logits exceed the noise floor "
+                            "(mean %.3f, worst %.3f)\n",
+                            prompts[k].name.c_str(), prompts[k].mean_rel_limit, kWorstRelNoise);
+                ++failures;
+            }
         }
     }
     std::printf("relative candidate error by verify column (-1: prefill column):\n");

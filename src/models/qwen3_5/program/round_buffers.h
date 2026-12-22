@@ -346,6 +346,11 @@ struct DFlashDecodeState {
     DFlashDecodeState() = default;
     DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
                       std::uint32_t batch_capacity, std::uint32_t draft_window);
+
+    // The same buffers as a round of `drafts` proposals binds them: every [K,C] and [W,C] tensor
+    // becomes the exact-shape contiguous prefix of its storage. The host packs the ingress arrays
+    // and reads the egress arrays with the same strides.
+    [[nodiscard]] DFlashDecodeState at_width(std::uint32_t drafts) const;
 };
 
 struct RoundState {

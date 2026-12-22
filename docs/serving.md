@@ -875,6 +875,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--sparse-attention SPEC` | same as the CLI option in [cli.md](cli.md); with `--global-attention sparse`: `top=N,sink=N,local=N,tile=1\|2\|4\|8,summary=16\|32\|64,shortlist=N` (64-token blocks: highest-scoring earlier blocks, leading blocks, most recent blocks; query columns sharing one selection; tokens per key summary; earlier blocks a prefill chunk keeps before per-tile scoring, `0` off, otherwise larger than `top`). Contexts up to `(sink+top+local)*64` tokens stay exact | `top=128,sink=1,local=32,tile=8,summary=64,shortlist=1024` (10304 tokens) |
 | `--spec mtp\|dflash\|dflash2` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` | unset |
+| `--draft-tokens-min M` | Muse Glimmer with `--spec dflash2`: each decode round drafts either M or `--draft-tokens` tokens, whichever the recent acceptance of its requests makes faster (see [cli.md](cli.md#speculative-decoding)) | off (always `--draft-tokens`) |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--ngram chain` | extend MTP proposals with host n-gram drafts; requires `--spec mtp` (see [cli.md](cli.md#speculative-decoding)) | off |
 | `--ngram-max V` | n-gram verify window, `draft-tokens + 3 .. 15` | `15` |
@@ -975,7 +976,10 @@ preserved for consumer validation, and a stable text-fallback reason. Fallback r
 as full-precision JSON numbers. Its `speculative` object contains `backend`, `draft_window`, `rounds`,
 `drafted_tokens`, `accepted_tokens`, `fallback_steps`, `accepted_per_position`, `verify_window`,
 `wide_rounds`, `ngram_drafted_tokens`, and `ngram_accepted_tokens` (the n-gram pool's share of the
-drafted and accepted counts). `server_start.engine.ngram` records the n-gram mode and, when it is
+drafted and accepted counts). `wide_rounds` counts the rounds at the wider of two widths: the n-gram
+window, or `--draft-tokens` when `--draft-tokens-min` is set (`server_start.engine` reports the pair
+as `speculative_draft_window` and `speculative_min_draft_window`, `0` when the width is fixed).
+`server_start.engine.ngram` records the n-gram mode and, when it is
 enabled, `max_drafts`, `match_tokens`, `min_drafts`, and `pool_bytes`. Rates can be
 derived downstream from raw token counts and seconds instead of rounded stderr strings.
 

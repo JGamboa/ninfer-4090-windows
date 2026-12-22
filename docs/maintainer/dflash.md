@@ -263,6 +263,33 @@ proposal-valid tensor and target-valid tensor have different meanings. Columns o
 target live extent have no logical state effect. P=0 verifies only the anchor and selects a target
 output.
 
+### Two round widths
+
+`min_draft_tokens` (`--draft-tokens-min`) gives DFlash2 a second, narrower block: every round then
+proposes and verifies either `min_draft_tokens` or `draft_tokens` drafts. The rows of a batch share
+the physical width, so shortening the live extent of one row saves nothing; the choice is made for
+the whole batch, before each round, by `select_round_drafts`
+([`draft_width_policy.h`](../../src/models/qwen3_5/program/speculative/draft_width_policy.h)):
+
+```text
+p      = decayed accepted drafts / decayed tried drafts of the request's recent rounds
+T(P)   = 1 + p + p^2 + ... + p^P                       expected tokens of a row verifying P drafts
+rate(K)= sum over rows T(min(K, usable drafts)) / cost(B * (K + 1))
+```
+
+`cost` is the measured round time by verify columns (19.1 ms + 0.06 ms per column, 1.2 ms more past
+32 columns on an RTX 4090 with Muse Glimmer INT4). A round accepted to its end counts as
+censored, not as a failure, so requests running narrow rounds still show when wide ones would pay.
+The choice reads only acceptance results, never a clock, so a fixed request sequence repeats the
+same widths. It cannot change the target distribution: it only selects how many proposals the exact
+verification checks.
+
+A round appends the pending target features of the previous one through its own width, so it stays
+wide while a row has more than `min_draft_tokens + 1` pending columns. Each width binds the exact-shape
+prefix of the same frame buffers (`DFlashDecodeState::at_width`) and owns a CUDA Graph family, which
+adds its own graph allowance. ReplaySSM records are laid out for one width, so targets with recurrent
+layers reject the option.
+
 ### Publication and state alignment
 
 If A proposals are accepted, target verification licenses

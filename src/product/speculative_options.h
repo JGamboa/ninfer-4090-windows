@@ -111,6 +111,11 @@ inline void validate_ngram_cli_options(const SpeculativeOptions& options) {
 
 inline void validate_speculative_cli_options(const SpeculativeOptions& options) {
     validate_ngram_cli_options(options);
+    if (options.min_draft_tokens != 0 && (options.backend != SpeculativeBackend::DFlash2 ||
+                                          options.min_draft_tokens >= options.draft_tokens)) {
+        throw std::invalid_argument(
+            "--draft-tokens-min requires --spec dflash2 and must be below --draft-tokens");
+    }
     switch (options.backend) {
     case SpeculativeBackend::None:
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {

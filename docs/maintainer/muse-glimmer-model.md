@@ -808,6 +808,42 @@ DFlash2 round at K=7 is now 15.0 ms of target fq4 weight stream (at 915 GB/s), 2
 weight stream (its second `lm_head` pass is 0.73 ms of it), about 1.1 ms of fused norm / quantize
 / SwiGLU kernels, 0.9 ms of attention and 0.3 ms of everything else.
 
+Draft width by recent acceptance (`--draft-tokens 15 --draft-tokens-min 7`; policy in
+[dflash.md](dflash.md#two-round-widths)). A round is mostly one pass over the weights, so its time
+hardly depends on K: 19.5 / 20.0 ms at K=7 / 15 with one lane, 20.1 / 21.0 ms with two, 21.0 / 23.9 ms
+with four. K=3 saves 0.9 % of a K=7 round with one lane and 2.4 % with four, but loses 3-7 % of the
+tokens per round on seven of the eight prose prompts below and 31 % on the other, so a shorter draft
+does not pay even on prose; what pays is a longer one where drafts are accepted. Measured 2026-12-22 (RTX 4090, `ninfer-serve`,
+`--max-context 32768 --max-concurrency 4`, INT4 KV, greedy, 768 new tokens per request, 8 code,
+8 prose and 8 reasoning prompts; "mixed" interleaves the 24), aggregate decode tok/s of the rounds
+with every lane busy:
+
+| lanes, text | K=7 | K=15 | 7 or 15 by acceptance | rounds at 15 |
+|---|---|---|---|---|
+| 1, code | 264 | 326 | 333 (+26 %) | 84 % |
+| 1, prose | 101 | 100 | 102 (+0.5 %) | 10 % |
+| 1, reasoning | 201 | 225 | 222 (+10 %) | 76 % |
+| 2, mixed | 305 | 322 | 328 (+7 %) | 55 % |
+| 2, code | 486 | 589 | 576 (+19 %) | 88 % |
+| 2, prose | 196 | 185 | 195 (0 %) | 10 % |
+| 2, reasoning | 398 | 420 | 413 (+4 %) | 82 % |
+| 4, mixed | 587 (583-589) | 562 (555-574) | 584 (570-594) (0 %) | 37 % |
+| 4, code | 756 (699-803) | 741 (685-832) | 831 (736-1074) (+10 %) | 71 % |
+| 4, prose | 398 (390-408) | 354 (342-378) | 399 (392-403) (0 %) | 8 % |
+| 4, reasoning | 747 (696-788) | 745 (706-821) | 799 (742-940) (+7 %) | 56 % |
+
+One run at one lane (greedy trajectories repeat), two at two lanes, three or four at four, where the
+code and reasoning rows are within their run-to-run spread. K=15 alone is the better fixed width with
+one or two lanes and the worse one with four; the pair follows the better of the two in every row
+(within about 2 %) because the choice weighs the lanes that are active. With four mixed lanes it
+gains nothing: every row pays the wide columns that one row uses, and a replay of the recorded
+acceptance that knows the outcome of each round in advance gains only 3 %. On the long-context agent
+workload of [serving.md](../serving.md) (two or three lanes on a 191,000-token prefix, one run each)
+the three settings do not differ beyond the spread between runs. The second graph family reserves 12 MiB more per topology
+class and lane count: 288 MiB with four lanes of 262144 tokens, which took no KV capacity there
+(1,048,576 tokens, 1.3 GB of planned slack left). Greedy text can differ between widths only at near
+ties, as it already does between K=7 and K=15.
+
 Decisions: `embedding_norm=false` (raw gathered embedding) is the default and was confirmed by an
 A/B on the three prompts at K=7 (raw vs normed acceptance length 2.95 vs 2.78 chat, 7.98 vs 7.82
 code edit, 3.35 vs 2.93 long), in line with the reference model's comment that the DFlash path
@@ -839,10 +875,11 @@ only) shifts the mean error from 0.055 to 0.064, so the regression test below ca
 (wrong ring slot, mask, position, KV address) but not few-percent systematic biases.
 
 Regression test: `ninfer_muse_spec_equivalence_test` (NINFER_MUSE_DFLASH2_ARTIFACT or first
-argument; skips without the artifact or GPU memory; about 80 s) decodes three prompts of this
+argument; skips without the artifact or GPU memory; about 140 s) decodes three prompts of this
 document's text (a 6500-token prefix, a prompt that makes the verify rounds cross the 3072-slot ring
-wrap, and a copy-heavy prompt) once without and once with K=15, re-prefilling after every divergence
-from the reference token so every position is compared on identical context. It asserts that each
+wrap, and a copy-heavy prompt) once without speculation, once with K=15 and once with rounds of 7 or
+15 drafts (both widths must occur), re-prefilling after every divergence from the reference token so
+every position is compared on identical context. It asserts that each
 divergence is a near tie (both rows within 0.35 x the top-1 logit), that at most 12 % of the
 positions diverge, and that the relative candidate error of verify versus decode stays at most 0.15
 (prose) / 0.5 (copy-heavy) in the mean and 2.0 at any position. Observed: mean 0.055 / 0.078 / 0.259,
@@ -862,7 +899,8 @@ before, lowest reading after each family; reported next to `cuda_graph_allowance
 startup log, `server_start` and the CLI summary). With DFlash-2 every execution profile is its own
 topology class per batch size, and Muse measured 6.2-6.4 MiB per class regardless of context
 capacity (32K to 1M) and draft window (7, 15): 38 / 76 / 152 / 188 / 300 MiB at 1 / 2 / 4 / 5 / 8
-lanes with six classes. The Qwen-sized 64/96 MiB per class reserved 480 MiB per lane (3.84 GiB at
+lanes with six classes. `--draft-tokens-min` doubles the classes (262 MiB measured, 576 MiB reserved
+at four lanes of 128K). The Qwen-sized 64/96 MiB per class reserved 480 MiB per lane (3.84 GiB at
 eight lanes); Muse with DFlash-2 now reserves 12 MiB per class (72 MiB per lane, 1.9x the
 measurement). `ninfer_muse_spec_equivalence_test` fails if the measurement exceeds the allowance at
 one or four lanes with every class of a 128K context, and startup warns on any overrun.

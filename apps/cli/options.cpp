@@ -92,7 +92,7 @@ std::string usage_text(const char* argv0) {
            "       [--device N]\n"
            "       [--kv-dtype bf16|int8|int4|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N] [--kv-host-stage-blocks N]]\n"
            "       [--global-attention exact|sparse [--sparse-attention top=N,sink=N,local=N,...]]\n"
-           "       [--spec mtp|dflash|dflash2 --draft-tokens N]\n"
+           "       [--spec mtp|dflash|dflash2 --draft-tokens N [--draft-tokens-min N]]\n"
            "       [--lm-head-draft]\n"
            "       [--ngram chain [--ngram-max V] [--ngram-n N] [--ngram-min N]\n"
            "        [--ngram-pool-mib M]]\n"
@@ -176,6 +176,8 @@ Options parse_options(int argc, char** argv) {
             options.speculative.backend = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
+        } else if (arg == "--draft-tokens-min") {
+            options.speculative.min_draft_tokens = parse_u32(value(arg), "draft-tokens-min");
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (product::is_ngram_cli_flag(arg)) {
