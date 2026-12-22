@@ -2,6 +2,7 @@
 #include "model_context_fixture.h"
 
 #include "core/device.h"
+#include "product/global_attention_options.h"
 #include "runtime/engine/context_cache/context_cost.h"
 
 #include <nlohmann/json.hpp>
@@ -88,6 +89,18 @@ std::uint32_t parse_u32(std::string_view value, const char* option) {
     return static_cast<std::uint32_t>(parsed);
 }
 
+// BF16 is the canonical storage of the Qwen measurements; Muse Glimmer was trained with and is
+// served with INT4 global KV, and its attention kernel depends on it.
+ninfer::KvCacheStorage parse_kv_cache(std::string_view value) {
+    if (value == "bf16") { return ninfer::KvCacheStorage::BFloat16; }
+    if (value == "int4") { return ninfer::KvCacheStorage::Int4Group32; }
+    throw std::invalid_argument("--kv-dtype must be bf16 or int4");
+}
+
+const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
+    return storage == ninfer::KvCacheStorage::Int4Group32 ? "int4" : "bf16";
+}
+
 std::string usage(const char* executable) {
     std::ostringstream out;
     out << "usage: " << executable << " [options]\n\n"
@@ -97,8 +110,13 @@ std::string usage(const char* executable) {
         << "  --corpus <path>            prefill token corpus (default: "
            "bench/fixtures/bench_corpus.ids)\n"
         << "  --device <id>              CUDA device (default: 0)\n"
-        << "  --max-context <tokens>     prefill measurement context (default: 8192)\n"
+        << "  --max-context <tokens>     prefill measurement context; above 16384 it adds whole\n"
+        << "                             root prefills up to it (default: 8192)\n"
         << "  --prefill-chunk <tokens>   prefill measurement chunk (default: 1024)\n"
+        << "  --kv-dtype <bf16|int4>     prefill KV storage; int4 is Muse Glimmer only "
+           "(default: bf16)\n"
+        << "  --global-attention <exact|sparse>, --sparse-attention <spec>\n"
+        << "                             Muse Glimmer global attention (default: exact)\n"
         << "  --transfer-warmup <n>      warmups per transfer point (default: 2)\n"
         << "  --transfer-reps <n>        samples per transfer point (default: 9)\n"
         << "  --prefill-reps <n>         samples per prefill point (default: 5)\n"
@@ -141,6 +159,14 @@ Options parse_options(int argc, char** argv) {
         } else if (argument == "--prefill-chunk") {
             options.measurement.prefill_chunk =
                 parse_u32(value("--prefill-chunk"), "--prefill-chunk");
+        } else if (argument == "--kv-dtype") {
+            options.measurement.kv_cache = parse_kv_cache(value("--kv-dtype"));
+        } else if (argument == "--global-attention") {
+            options.measurement.global_attention.mode =
+                ninfer::product::parse_global_attention_mode(value("--global-attention"));
+        } else if (argument == "--sparse-attention") {
+            ninfer::product::parse_sparse_attention_spec(value("--sparse-attention"),
+                                                         options.measurement.global_attention);
         } else if (argument == "--transfer-warmup") {
             options.measurement.transfer_warmup =
                 parse_nonnegative_int(value("--transfer-warmup"), "--transfer-warmup");
@@ -275,7 +301,8 @@ std::array<cost::FitResult, 3> fit_transfers(const cost::TransferSuiteResult& sa
     return result;
 }
 
-cost::FitResult fit_prefill(const cost::PrefillSuiteResult& samples) {
+// A text-only artifact exposes no Vision work, so only the three Text coefficients are observable.
+cost::FitResult fit_prefill(const cost::PrefillSuiteResult& samples, bool has_vision) {
     std::vector<cost::RegressionPoint> points;
     points.reserve(samples.measurements.size());
     for (const cost::PrefillMeasurement& sample : samples.measurements) {
@@ -290,14 +317,17 @@ cost::FitResult fit_prefill(const cost::PrefillSuiteResult& samples) {
             .validation = sample.validation,
         });
     }
-    return cost::fit_nonnegative_model(
-        points,
-        {"chunk_ns", "token_ns_q32", "attention_pair_ns_q32", "vision_item_ns",
-         "vision_patch_ns_q32"},
-        {cost::CoefficientEncoding::IntegerNanoseconds, cost::CoefficientEncoding::Q32Nanoseconds,
-         cost::CoefficientEncoding::Q32Nanoseconds, cost::CoefficientEncoding::IntegerNanoseconds,
-         cost::CoefficientEncoding::Q32Nanoseconds},
-        kMaximumPrefillP95, kOrderingSignificance);
+    std::vector<std::string> names{"chunk_ns", "token_ns_q32", "attention_pair_ns_q32"};
+    std::vector<cost::CoefficientEncoding> encodings{cost::CoefficientEncoding::IntegerNanoseconds,
+                                                     cost::CoefficientEncoding::Q32Nanoseconds,
+                                                     cost::CoefficientEncoding::Q32Nanoseconds};
+    if (has_vision) {
+        names.insert(names.end(), {"vision_item_ns", "vision_patch_ns_q32"});
+        encodings.insert(encodings.end(), {cost::CoefficientEncoding::IntegerNanoseconds,
+                                           cost::CoefficientEncoding::Q32Nanoseconds});
+    }
+    return cost::fit_nonnegative_model(points, std::move(names), std::move(encodings),
+                                       kMaximumPrefillP95, kOrderingSignificance);
 }
 
 std::array<ninfer::runtime::ContextTransferCost, 3>
@@ -314,14 +344,20 @@ runtime_transfer_cost(const std::array<cost::FitResult, 3>& fits) {
 
 ninfer::runtime::ContextPrefillCost runtime_prefill_cost(const cost::FitResult& fit) {
     const auto& values = fit.quantized_coefficients;
-    if (values.size() != 5) { throw std::logic_error("incomplete prefill fit"); }
-    return ninfer::runtime::ContextPrefillCost{
-        .chunk_ns              = values[0],
-        .token_ns_q32          = values[1],
-        .attention_pair_ns_q32 = values[2],
-        .vision_item_ns        = values[3],
-        .vision_patch_ns_q32   = values[4],
-    };
+    if (values.size() != 3 && values.size() != 5) {
+        throw std::logic_error("incomplete prefill fit");
+    }
+    // A preset must price every component; unmeasured Vision keeps the generic estimate.
+    ninfer::runtime::ContextPrefillCost result =
+        ninfer::runtime::generic_context_machine_cost_model().prefill;
+    result.chunk_ns              = values[0];
+    result.token_ns_q32          = values[1];
+    result.attention_pair_ns_q32 = values[2];
+    if (values.size() == 5) {
+        result.vision_item_ns      = values[3];
+        result.vision_patch_ns_q32 = values[4];
+    }
+    return result;
 }
 
 void write_report(const std::filesystem::path& path, const std::string& text) {
@@ -371,7 +407,7 @@ int main(int argc, char** argv) {
         }
         if (options.suite != Suite::Transfer) {
             prefill_samples = cost::measure_prefill(*artifact, options.measurement);
-            prefill_fit     = fit_prefill(*prefill_samples);
+            prefill_fit     = fit_prefill(*prefill_samples, artifact->has_vision);
         }
 
         bool accepted = !transfer_fits || std::all_of(transfer_fits->begin(), transfer_fits->end(),
@@ -379,7 +415,7 @@ int main(int argc, char** argv) {
         accepted      = accepted && (!prefill_fit || prefill_fit->accepted);
 
         Json report{
-            {"schema_version", 3},
+            {"schema_version", 4},
             {"artifact_type", "ninfer_context_cost_calibration"},
             {"accepted", accepted},
             {"hardware", Json{{"gpu", hardware.gpu},
@@ -400,10 +436,14 @@ int main(int argc, char** argv) {
                                 {"ordering_significance", kOrderingSignificance}}},
         };
         if (artifact) {
-            report["artifact"] = Json{{"path", artifact->path.string()},
-                                      {"canonical_kv_cache", "bf16"},
-                                      {"canonical_speculative_backend", "none"},
-                                      {"corpus", options.measurement.corpus.string()}};
+            report["artifact"] = Json{
+                {"path", artifact->path.string()},
+                {"kv_cache", kv_cache_name(options.measurement.kv_cache)},
+                {"global_attention", ninfer::product::global_attention_description(
+                                         options.measurement.global_attention)},
+                {"speculative_backend", "none"},
+                {"vision_measured", artifact->has_vision},
+                {"corpus", options.measurement.corpus.string()}};
         }
         if (transfer_samples && transfer_fits) {
             Json measurements = Json::array();
@@ -481,6 +521,9 @@ int main(int argc, char** argv) {
                 provenance["artifact_path"]       = artifact->path.string();
                 provenance["architecture"]        = prefill_samples->load.architecture;
                 provenance["corpus"]              = options.measurement.corpus.string();
+                provenance["kv_cache"]            = kv_cache_name(options.measurement.kv_cache);
+                provenance["global_attention"]    = ninfer::product::global_attention_description(
+                    options.measurement.global_attention);
                 provenance["prefill_chunk"]       = options.measurement.prefill_chunk;
                 provenance["max_context"]         = options.measurement.max_context;
                 provenance["prefill_repetitions"] = options.measurement.prefill_repetitions;

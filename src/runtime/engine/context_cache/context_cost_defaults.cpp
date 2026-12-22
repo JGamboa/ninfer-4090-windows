@@ -20,17 +20,24 @@ constexpr ContextPrefillCost kNvfp4Fp8Prefill{
     .vision_item_ns        = 5'860'255,
     .vision_patch_ns_q32   = 23'832'529'381'413,
 };
-// Muse Glimmer 1.5 30B on the RTX 4090, fitted to whole root prefills through the server on
-// 2026-12-21 (chunk 1024, INT4 global KV): 20,765 tokens in 3.56 s, 188,918 in 60.13 s and 213,600
-// in 72.13 s. The per-chunk term is the measured cost of a short suffix step at a 213K frontier;
-// token and pair terms solve the two long points exactly and predict the short one 9% high. The
-// generic estimate priced the same prompts 3x too high (221 s for the 72 s one), which made every
-// reuse look worth more than it was. Refit after a change to the prefill kernels. The Engine runs
-// no Vision for this model; a preset must still price it, so the generic Vision terms stand in.
-constexpr ContextPrefillCost kMuseGlimmer4090Prefill{
-    .chunk_ns              = 40'000'000,
-    .token_ns_q32          = 559'952'864'843'473,
-    .attention_pair_ns_q32 = 6'763'114'323,
+// Muse Glimmer 1.5 30B on the RTX 4090 with INT4 global KV, one ninfer_context_cost_bench fit per
+// global-attention mode on 2026-12-22 (commands in bench/README.md): chunk 2048, whole roots up to
+// 196,608 tokens, held-out p95 error 4.2% (exact) and 7.9% (sparse). Separate ninfer_bench roots of
+// 256 to 196,608 tokens stay within 13% at chunk 2048 and 1024 and with DFlash-2. Exact attention
+// is quadratic in the context (50.8 s at 196,608 tokens) and sparse is almost linear (28.7 s), so
+// one entry cannot price both. Refit after a change to the prefill kernels. The Engine runs no
+// Vision for this model; a preset must still price it, so the generic Vision terms stand in.
+constexpr ContextPrefillCost kMuseGlimmer4090ExactPrefill{
+    .chunk_ns              = 8'316'912,
+    .token_ns_q32          = 542'944'638'488'074,
+    .attention_pair_ns_q32 = 5'635'493'013,
+    .vision_item_ns        = kGroupwise27bPrefill.vision_item_ns,
+    .vision_patch_ns_q32   = kGroupwise27bPrefill.vision_patch_ns_q32,
+};
+constexpr ContextPrefillCost kMuseGlimmer4090SparsePrefill{
+    .chunk_ns              = 8'521'163,
+    .token_ns_q32          = 560'550'070'966'816,
+    .attention_pair_ns_q32 = 962'916'276,
     .vision_item_ns        = kGroupwise27bPrefill.vision_item_ns,
     .vision_patch_ns_q32   = kGroupwise27bPrefill.vision_patch_ns_q32,
 };
@@ -93,11 +100,13 @@ const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults() {
             .hardware_class = "nvidia-geforce-rtx-4090-sm89",
             // No transfer corpus was measured on this card; transfers keep the generic estimate.
             .transfer = std::nullopt,
-            // One signature covers the text-only and the DFlash-2 Muse Glimmer artifacts.
+            // Each signature covers the text-only and the DFlash-2 Muse Glimmer artifacts.
             .prefill =
                 {
                     {"cd5eb984d7551c4f342ba3fa03bbf69384b63633e15e5d75259d83468b644cf2",
-                     kMuseGlimmer4090Prefill},
+                     kMuseGlimmer4090ExactPrefill},
+                    {"1f9e9877ce9eec62aca03c161cb4a255422326a897376045754d1e8c78c88197",
+                     kMuseGlimmer4090SparsePrefill},
                 },
         },
     };

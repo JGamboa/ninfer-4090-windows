@@ -181,7 +181,8 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
     auto instance = std::make_unique<ModelInstance>(std::move(model), options);
     frontend.complete();
     StartupPhaseScope planning(options.startup_observer, StartupPhase::TargetFinalize);
-    const auto signature = models::qwen3_5::prefill_signature(*instance->model);
+    const auto signature =
+        models::qwen3_5::prefill_signature(*instance->model, options.global_attention);
     auto context_cost    = resolve_context_machine_cost(
         {.hardware_class =
                 context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),

@@ -10,7 +10,7 @@
 
 namespace ninfer::models::qwen3_5 {
 
-std::string prefill_signature(const Model& model) {
+std::string prefill_signature(const Model& model, const GlobalAttentionOptions& global_attention) {
     using Json         = nlohmann::json;
     const auto& config = model.config();
     const auto& t      = config.text;
@@ -26,6 +26,7 @@ std::string prefill_signature(const Model& model) {
         const auto& a      = *t.attention;
         facts["attention"] = {a.num_attention_heads, a.num_key_value_heads, a.head_dim};
     }
+    if (global_attention.sparse()) { facts["global_attention"] = "sparse"; }
     if (t.rope_parameters) {
         const auto& r = *t.rope_parameters;
         facts["rope"] = {r.rope_theta, r.rotary_dim, r.pair_axes};
