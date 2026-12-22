@@ -343,6 +343,7 @@ struct Case {
     int envelope_extra = 0; // envelope.max_keys beyond the last position + 1
     bool zero_q        = false; // exact score ties; V marks the blocks
     bool sample        = false; // check a sample of columns/heads only
+    bool expect_shortlist = false; // the case must exercise the call shortlist
     // Data seed. A selection whose K-th and (K+1)-th oracle scores are closer than the FP16
     // summary / FP32 score resolution has no defined answer, so the driver moves to the next seed.
     std::uint32_t seed = 0;
@@ -427,8 +428,59 @@ int run_sparse_seed(const std::string& label, const Case& c) {
     const int S  = static_cast<int>(c.sel.sink_blocks);
     const int Wb = static_cast<int>(c.sel.local_blocks);
     const int K  = static_cast<int>(c.sel.top_blocks);
+    const int M  = static_cast<int>(c.sel.shortlist_blocks);
+    int short_lists = 0;
     std::vector<double> sum(128), Kv(128), Vv(128);
+    // score[i] = sum_r sum_s exp(u[r, cand[i], s]) / Z[r] over the rows (16 query heads of kv
+    // head kvh) of the given columns; Z[r] over every candidate and sub-block.
+    const auto block_scores = [&](const std::vector<int>& cand, const std::vector<int>& cols, int b,
+                                  int kvh) {
+        const int rows  = static_cast<int>(cols.size()) * 16;
+        const int nkeys = static_cast<int>(cand.size()) * c.sub;
+        std::vector<double> u(static_cast<std::size_t>(rows) * nkeys);
+        for (std::size_t ci = 0; ci < cand.size(); ++ci)
+            for (int s = 0; s < c.sub; ++s) {
+                fx.decode_summary(host, b, kvh, cand[ci], s, sum.data());
+                for (int r = 0; r < rows; ++r) {
+                    const int head       = kvh * 16 + r % 16;
+                    const std::size_t qb = ((static_cast<std::size_t>(b) * T + cols[r / 16]) * 32 + head) * 128;
+                    double acc = 0;
+                    for (int d = 0; d < 128; ++d) acc += qd[qb + d] * sum[d];
+                    u[static_cast<std::size_t>(r) * nkeys + ci * c.sub + s] = acc * kAttnScale;
+                }
+            }
+        std::vector<double> score(cand.size(), 0.0);
+        for (int r = 0; r < rows; ++r) {
+            const double* ur = u.data() + static_cast<std::size_t>(r) * nkeys;
+            const double mx  = *std::max_element(ur, ur + nkeys);
+            double z         = 0;
+            for (int i = 0; i < nkeys; ++i) z += std::exp(ur[i] - mx);
+            for (int i = 0; i < nkeys; ++i) score[i / c.sub] += std::exp(ur[i] - mx) / z;
+        }
+        return score;
+    };
+    // The k candidates of largest score in ascending block order (equal scores: lower block).
+    // False when the k-th and (k+1)-th scores are too close to define the answer.
+    const auto pick_top = [&](const std::vector<double>& score, const std::vector<int>& cand, int k,
+                              std::vector<int>& out) {
+        std::vector<int> order(cand.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return score[x] > score[y]; });
+        if (!c.zero_q) {
+            const double gap = (score[order[k - 1]] - score[order[k]]) / score[order[k - 1]];
+            if (gap < 1.0e-3) { return false; }
+        } else if (score[order[0]] != score[order.back()]) {
+            std::cerr << label << ": tie case does not tie in the oracle\n";
+            ++failures;
+        }
+        std::vector<int> chosen(order.begin(), order.begin() + k);
+        std::sort(chosen.begin(), chosen.end());
+        out.clear();
+        for (int i : chosen) out.push_back(cand[i]);
+        return true;
+    };
     for (int b = 0; b < B; ++b) {
+        std::vector<int> shortlist[2];
         std::vector<int> tiles;
         for (int t0 = 0; t0 < T; t0 += W) tiles.push_back(t0);
         if (c.sample && tiles.size() > 10) {
@@ -443,52 +495,36 @@ int run_sparse_seed(const std::string& label, const Case& c) {
             const int pfirst = c.ctx[b] + t0;
             const int plast  = pfirst + ncols - 1;
             const int lb     = std::max(0, pfirst / 64 - Wb + 1);
-            const int ncand  = std::max(0, lb - S);
             for (int kvh = 0; kvh < 2; ++kvh) {
                 std::vector<int> blocks;
                 for (int i = 0; i < std::min(S, lb); ++i) blocks.push_back(i);
-                if (ncand <= K) {
-                    for (int i = S; i < lb; ++i) blocks.push_back(i);
+                // Candidates: [S, lb), or the call shortlist plus the blocks that left the local
+                // window since the call's first position.
+                std::vector<int> cand;
+                const int l0 = std::max(0, c.ctx[b] / 64 - Wb + 1);
+                if (M > 0 && T > kMuseSparseFixedSequenceTokens && l0 - S > M) {
+                    if (shortlist[kvh].empty()) {
+                        std::vector<int> c0, cols;
+                        for (int i = S; i < l0; ++i) c0.push_back(i);
+                        for (int i = 0; i < 16; ++i) cols.push_back(i * (T / 16));
+                        const std::vector<double> score = block_scores(c0, cols, b, kvh);
+                        if (!pick_top(score, c0, M, shortlist[kvh])) { return kAmbiguous; }
+                        ++short_lists;
+                    }
+                    cand = shortlist[kvh];
+                    for (int i = std::max(l0, S); i < lb; ++i) cand.push_back(i);
+                } else {
+                    for (int i = S; i < lb; ++i) cand.push_back(i);
+                }
+                if (static_cast<int>(cand.size()) <= K) {
+                    blocks.insert(blocks.end(), cand.begin(), cand.end());
                 } else {
                     ++sparse_tiles;
-                    // u[r][key], then score[c] = sum_r sum_s exp(u) / Z[r].
-                    const int rows  = ncols * 16;
-                    const int nkeys = ncand * c.sub;
-                    std::vector<double> u(static_cast<std::size_t>(rows) * nkeys);
-                    for (int cb = 0; cb < ncand; ++cb)
-                        for (int s = 0; s < c.sub; ++s) {
-                            fx.decode_summary(host, b, kvh, S + cb, s, sum.data());
-                            for (int r = 0; r < rows; ++r) {
-                                const int col  = t0 + r / 16;
-                                const int head = kvh * 16 + r % 16;
-                                const std::size_t qb = ((static_cast<std::size_t>(b) * T + col) * 32 + head) * 128;
-                                double acc = 0;
-                                for (int d = 0; d < 128; ++d) acc += qd[qb + d] * sum[d];
-                                u[static_cast<std::size_t>(r) * nkeys + cb * c.sub + s] = acc * kAttnScale;
-                            }
-                        }
-                    std::vector<double> score(ncand, 0.0);
-                    for (int r = 0; r < rows; ++r) {
-                        const double* ur = u.data() + static_cast<std::size_t>(r) * nkeys;
-                        const double mx  = *std::max_element(ur, ur + nkeys);
-                        double z         = 0;
-                        for (int i = 0; i < nkeys; ++i) z += std::exp(ur[i] - mx);
-                        for (int i = 0; i < nkeys; ++i) score[i / c.sub] += std::exp(ur[i] - mx) / z;
-                    }
-                    std::vector<int> order(ncand);
-                    std::iota(order.begin(), order.end(), 0);
-                    std::stable_sort(order.begin(), order.end(),
-                                     [&](int x, int y) { return score[x] > score[y]; });
-                    if (!c.zero_q) {
-                        const double gap = (score[order[K - 1]] - score[order[K]]) / score[order[K - 1]];
-                        if (gap < 1.0e-3) { return kAmbiguous; }
-                    } else if (score[order[0]] != score[order[ncand - 1]]) {
-                        std::cerr << label << ": tie case does not tie in the oracle\n";
-                        ++failures;
-                    }
-                    std::vector<int> chosen(order.begin(), order.begin() + K);
-                    std::sort(chosen.begin(), chosen.end());
-                    for (int cb : chosen) blocks.push_back(S + cb);
+                    std::vector<int> cols, chosen;
+                    for (int col = t0; col < t0 + ncols; ++col) cols.push_back(col);
+                    const std::vector<double> score = block_scores(cand, cols, b, kvh);
+                    if (!pick_top(score, cand, K, chosen)) { return kAmbiguous; }
+                    blocks.insert(blocks.end(), chosen.begin(), chosen.end());
                 }
                 for (int i = lb; i <= plast / 64; ++i) blocks.push_back(i);
 
@@ -547,8 +583,13 @@ int run_sparse_seed(const std::string& label, const Case& c) {
     }
     const ReductionCriterion crit{8.0e-3, 0.02, 0.03};
     failures += verify_reduction(label, g_sel, r_sel, crit);
-    std::printf("  %-66s %s (%zu values, %d sparse tile-heads, seed %u)\n", label.c_str(),
-                failures == 0 ? "ok" : "FAIL", g_sel.size(), sparse_tiles, c.seed);
+    if (c.expect_shortlist && short_lists == 0) {
+        std::cerr << label << ": the case does not reach the shortlist rule\n";
+        ++failures;
+    }
+    std::printf("  %-66s %s (%zu values, %d sparse tile-heads, %d shortlists, seed %u)\n",
+                label.c_str(), failures == 0 ? "ok" : "FAIL", g_sel.size(), sparse_tiles, short_lists,
+                c.seed);
     return failures;
 }
 
@@ -634,6 +675,40 @@ int main(int argc, char** argv) {
                     c.sample  = T > 16;
                     failures += run_sparse_case(tag + " in-budget envelope ctx=300 T=" + std::to_string(T), c);
                 }
+            }
+            // Call shortlist (M = 12 of the call's candidates, then K = 4 per tile): chunks whose
+            // tiles gain candidates that leave the local window during the call, a batch whose
+            // second row is inside the shortlist (|C0| <= M), equal scores, and decode shapes,
+            // which do not use the shortlist.
+            {
+                Case c;
+                c.storage = st;
+                c.sub     = sub;
+                c.sel     = {4, 1, 2, 8, 12};
+                c.sample  = true;
+                c.expect_shortlist = true;
+                c.ctx = {3001};
+                c.T   = 333;
+                failures += run_sparse_case(tag + " shortlist M12 K4 prefill T=333 ctx=3001", c);
+                c.ctx = {2990, 700};
+                c.T   = 40;
+                failures += run_sparse_case(tag + " shortlist M12 K4 T=40 ctx={2990,700}", c);
+                c.ctx = {1990};
+                c.T   = 17;
+                c.sel = {4, 0, 1, 8, 6};
+                failures += run_sparse_case(tag + " shortlist M6 K4 S0 W1 T=17 ctx=1990", c);
+                c.ctx    = {2500};
+                c.T      = 200;
+                c.sel    = {5, 1, 2, 8, 9};
+                c.zero_q = true;
+                failures += run_sparse_case(tag + " shortlist equal scores resolve to the lowest blocks", c);
+                c.zero_q = false;
+                c.expect_shortlist = false;
+                c.sample = false;
+                c.ctx    = {3000};
+                c.T      = 16;
+                c.sel    = {4, 1, 2, 8, 12};
+                failures += run_sparse_case(tag + " shortlist set, decode shape T=16 ctx=3000", c);
             }
             {
                 Case c;

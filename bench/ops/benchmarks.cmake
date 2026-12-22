@@ -64,3 +64,5 @@ ninfer_add_op_bench(ninfer_proposal_remap_bench SOURCES "${CMAKE_CURRENT_LIST_DI
 ninfer_add_op_bench(ninfer_t5_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/t5_bench.cu")
 ninfer_add_op_bench(ninfer_linear_fq4_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear_fq4_bench.cu")
 ninfer_add_op_bench(ninfer_muse_attention_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/muse_attention_bench.cu")
+ninfer_add_op_bench(ninfer_muse_sparse_attention_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/muse_sparse_attention_bench.cu")

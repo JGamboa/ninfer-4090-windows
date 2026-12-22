@@ -335,8 +335,9 @@ The idea is the block selection of NSA, MoBA, Quest and InfLLM (references only;
 from them): score blocks of keys from a small summary, attend only the best ones plus fixed anchors.
 
 Contracts: [`include/ninfer/ops/muse_sparse_attention.h`](../../include/ninfer/ops/muse_sparse_attention.h).
-Implementation: `src/ops/muse_attention/sparse_kernels.cuh`, `sparse_attention.cu`,
-`muse_sparse_attention.cpp`. Qualification: `tests/ops/test_muse_sparse_attention.cpp`.
+Implementation: `src/ops/muse_attention/sparse_kernels.cuh`, `sparse_int4_kernel.cuh`,
+`sparse_attention.cu`, `muse_sparse_attention.cpp`. Qualification:
+`tests/ops/test_muse_sparse_attention.cpp`; Op timing: `bench/ops/muse_sparse_attention_bench.cu`.
 
 ### 9.1 Selection rule
 
@@ -377,46 +378,72 @@ up to the documented divergences), and the scoring route is not bit-comparable t
 
 ### 9.2 Kernels
 
-`sp_score_kernel<QT, Pass>` (tensor cores, 16 summaries per step, candidates split over CTAs) runs
-twice: pass 1 leaves per-row `(max, sum)` partials for `Z`, pass 2 recomputes `u` and writes the
-block scores. `sp_select_kernel` finds the K-th score by bisection on the float bits and compacts
-the winners in ascending block order (ties to the lower index, deterministically).
-`sp_attend_kernel<QT, Storage, Direct>` is the exact kernel reading keys through the block list,
-split over CTAs with `sp_reduce_kernel` merging partials. Grids depend only on the envelope, so the
-sequence is CUDA Graph capturable. Calls with `T <= 16` (decode, verify) always launch this
-sequence, also when the envelope is inside the budget (the list is then every block), because the
-decode graph profiles of one shape must share a topology; wider calls inside the budget run
-`muse_attention`.
+`sp_score_kernel<NW, Pass>` (one CTA per tile and KV head, one warp per query column, the query
+A fragments held in registers, FP16 MMA over 16 summaries per step, candidates split over CTAs
+only when there are few tiles) runs twice: pass 1 leaves per-row `(max, sum)` partials for `Z`,
+pass 2 recomputes `u` and writes the block scores. `sp_select_kernel` finds the K-th score by
+bisection on the float bits (up to 2048 candidates held in registers) and compacts the winners in
+ascending block order with block-wide prefix sums (ties to the lower index, deterministically).
+The attend kernel depends on the storage: INT4 pages with an 8-column tile use
+`sp_attend_int4_kernel` (`sparse_int4_kernel.cuh`), the integer-code kernel of section 5.1 with
+one 64-token listed block per stage (its stage body is a copy, because the exact header is not
+parametrized on key addressing); every other case uses `sp_attend_kernel<QT, Storage, Direct>`,
+the generic exact kernel reading keys through the block list. Split partials are merged by the
+exact `muse_attention_reduce_kernel`. Grids depend only on the envelope, so the sequence is CUDA
+Graph capturable. Calls with `T <= 16` (decode, verify) always launch this sequence, also when
+the envelope is inside the budget (the list is then every block), because the decode graph
+profiles of one shape must share a topology; wider calls inside the budget run `muse_attention`.
 
-Scoring is the part that still grows with the context: each of the two passes reads `R * L`
-mean keys per tile, `R / 64` of the keys the exact kernel reads and none of the values, so the
-pair costs roughly `R / 64` of the exact quadratic work (1/64 for `summary_tokens = 64`, 1/16 for
-16). A two-level selection (score 1024-token super-blocks first) would remove it and is not
-implemented.
+**Call shortlist** (`shortlist=M`, the contract's "Call shortlist"). Without it scoring is the
+part that grows with the context: each tile's two passes read `R * L` mean keys, so the pair costs
+roughly `R / 64` of the exact quadratic work, and at 256K it cost as much as attending 8K keys.
+With it, a call wider than 16 columns first scores the candidates of its first position with 16
+evenly spaced columns of the call (the same kernels, launched with one "tile" spanning the call)
+and keeps the best `M` blocks; each tile then scores only those `M` plus the blocks that left the
+local window since the call's first position (at most 17 for a 1024-token chunk). Per-tile
+scoring becomes independent of the context; the one call-level pass reads `L` summaries per KV
+head. Decode and verify calls never use it.
 
 ### 9.3 Memory
 
 One FP16 plane of `128 * R` values per page and KV head and layer: `summary_tokens` 64 / 32 / 16
 adds 104 / 208 / 416 bytes per token over the 13 global layers (INT4 KV is 4160), and it is part of
 `bytes_per_token_layer`, the capacity curve and replicas like the Qwen4 index planes. The scoring
-workspace is `max_context / 64` floats per tile and KV head.
+workspace is `max_context / 64` floats per tile and KV head, or with a shortlist
+`shortlist + chunk / 64 + 1` per tile and KV head plus `max_context / 64` per call and KV head.
 
 ### 9.4 Quality (measured, RTX 4090, INT4 global KV, prefill chunk 1024)
 
 Harness: `ninfer_muse_sparse_eval` (public Engine) driven by `tools/muse_sparse_eval/`
 (`gen_data.py`, `run_eval.py`, `cmp_score.py`, `summarize.py`; their docstrings are the usage).
 Artifacts: `muse_glimmer_1_5_int4_text.ninfer`, and the `_dflash2` one for speculative runs.
-Budget names: `8K` = `top=96`, `16K` = `top=223`, `32K` = `top=479` (all `sink=1,local=32`, i.e.
-the attended tokens), `g64/g32/g16` = `summary_tokens`.
+Budget names (tables up to the shortlist paragraph): `8K` = `top=96`, `16K` = `top=223`,
+`32K` = `top=479` (all `sink=1,local=32`, i.e. the attended tokens), `g64/g32/g16` =
+`summary_tokens`.
 
 **Perplexity of real text** (CausalScoring of one 262144-token stream of this repository's docs
 and sources; `d NLL` is nats per token against exact, speed is the scoring route):
 
-| context | exact NLL, tok/s | 8K g64 | 8K g16 | 16K g64 (default) | 16K g16 | 32K g16 |
+| context | exact NLL, tok/s | 8K g64 | 8K g16 | 16K g64 (old default) | 16K g16 | 32K g16 |
 |---:|---|---|---|---|---|---|
 | 65536 | 1.4171, 4392 | +0.0113, 5393 | +0.0069, 5285 | +0.0042, 5031 | +0.0021, 4870 | - |
 | 131072 | 1.4776, 3540 | +0.0185, 5499 | +0.0130, 5271 | +0.0081, 5144 | +0.0050, 4937 | +0.0024, 4440 |
 | 262144 | 1.5370, 2517 | +0.0258, 5471 | +0.0188, 5028 | +0.0145, 5094 | +0.0065, 4705 | +0.0029, 4203 |
+
+That table predates the integer-code INT4 attend and the call shortlist (its 16K g64 column was
+the default then). With both (`g64`, `sl` = `shortlist`; `top=128` is a 10304-token budget):
+
+| context | top=223 | top=96 | top=96 sl=1024 | top=128 sl=1024 (default) | top=160 sl=1024 | top=223 sl=512 |
+|---:|---|---|---|---|---|---|
+| 65536 | - | - | +0.0111 | +0.0062 | - | - |
+| 131072 | - | - | +0.0194 | +0.0123 | - | - |
+| 262144 | +0.0127 | +0.0243 | +0.0278 | +0.0211 | +0.0211 | +0.0227 |
+
+At 262144 the shortlist size matters more than the budget below it: `top=96` with `sl` = 256 /
+512 / 1024 / 2048 / off gives +0.0617 / +0.0324 / +0.0278 / +0.0252 / +0.0243 (`sl=512` scored
+with 8 instead of 16 call columns: +0.0357; at `sl=1024` 8 or 16 columns are equal), `top=112
+sl=1024` +0.0244, `top=128 sl=512` +0.0309 (8 call columns). The argmax agrees with exact on
+89.3 / 89.7 / 90.6 % of positions (`top=96 sl=1024` / default / `top=223`).
 
 Other points: 4K g64 +0.030 (64K) and +0.043 (128K); at 262144, 8K g32 +0.0220 (5317 tok/s),
 16K g32 +0.0117 (4949), 32K g64 +0.0041 (4497). The loss grows with the context at a fixed budget
@@ -453,7 +480,7 @@ Greedy continuations are not token-identical to exact: after a 65536-token prefi
 256 generated tokens; needle at depth 10 / 50 / 90 %; `kv` asks for a field of an ordinary-looking
 record, `hop` needs two records, `multi` has two distractor codes; those three at depth 30 %):
 
-| prompt tokens | exact | 8K g64 | 8K g16 | 16K g64 (default) | 16K g16 |
+| prompt tokens | exact | 8K g64 | 8K g16 | 16K g64 (old default) | 16K g16 |
 |---:|---|---|---|---|---|
 | 31.8K needle | 3/3 | 3/3 (4K g64 also 3/3) | 3/3 | - | - |
 | 127K needle | 1/1 (d50) | 3/3 | 3/3 | - | - |
@@ -478,9 +505,48 @@ diverge, so differences of a few points are noise):
 | 262144 | exact | 44.5 % | 4.13 | 23.29 |
 | 262144 | 8K g64 / 8K g16 / 16K g16 / 32K g16 | 42.1 / 46.2 / 39.0 / 41.3 % | 3.94 / 4.27 / 3.71 / 3.88 | 20.50 / 20.86 / 20.94 / 21.17 |
 
-### 9.5 Speed (generation route, one lane, INT4, chunk 1024; GPU shared with other work)
+**Shortlist configurations** (same harness, INT4 attend; `run_eval.py` batches `sl_retr`, `sl_kl`,
+`sl_dec`): the default `top=128 sl=1024` found the answer in all 9 runs at 253K (needle d10 / d50
+/ d90, `multi`, `kv`, `hop`) and both 1.02M needles (d10, d50); `top=96 sl=1024` missed the 253K
+needle at d50 by one digit (`7399-QX-4408`) and hit the other 5. KL to exact (same samples as
+above): default 0.021 (se 0.007, 91.9 % top-1) at 65536 and 0.035 (se 0.016, 93.0 %) at 262144;
+`top=96 sl=1024` 0.024 and 0.051. DFlash2 at 262144 (one sample): default 39.0 % acceptance,
+3.71 tokens and 20.42 ms per round; `top=96 sl=1024` 45.6 %, 4.20, 20.41 ms.
 
-| prompt tokens | exact prefill tok/s | 8K g64 | 16K g64 (default) | 8K g16 | 16K g16 |
+### 9.5 Speed (generation route, one lane, INT4, chunk 1024)
+
+`ninfer_bench --kv-dtype int4 --prefill-chunk 1024 -r 1 --warmup 1 --global-attention sparse`
+on the 1.1M-token corpus, RTX 4090 headless, prefill tok/s; "before" is the previous default
+(`top=223`, generic attend kernel, no shortlist) built from the same base. Repeated runs of one
+binary differ by up to 1.7 %.
+
+| prompt tokens | before | `top=223` | `top=96` | default `top=128 sl=1024` | `top=96 sl=1024` |
+|---:|---:|---:|---:|---:|---:|
+| 65536 | 5864 | 6115 | 6432 | 6365-6477 | 6448 |
+| 262144 | 5586 | 5906 | 6265 | 6265-6372 | 6351 |
+| 655360 | 5343 | - | - | 6305 | - |
+| 1040384 | 5121 | - | - | 6267 | - |
+
+With the shortlist the curve is flat from 64K to 1M: the default loses 2 % between 64K and 1.04M,
+the previous default 13 %. Op cost (`ninfer_muse_sparse_attention_bench --tokens 1024`, us per
+1024-token chunk and global layer, cold L2; x13/1024 gives us per token):
+
+| config | 65536 | 262144 | 1048576 |
+|---|---:|---:|---:|
+| `top=223`, INT4 attend, no shortlist | 1615 | 2148 | 4324 |
+| `top=96`, no shortlist | 922 | 1456 | 3604 |
+| `top=96 sl=1024` | 923 | 991 | 1062 |
+| `top=128 sl=1024` (default) | 1095 | 1163 | 1234 |
+
+The INT4 attend runs at about 0.084 us per attended key and chunk-layer (about 190 TFLOP/s of
+QK+PV work) plus about 66 us; at the default, sparse attention is about 15 us of the about
+158 us per token at 256K-1M. The rest (the other 39 layers, projections, MLPs, about 143 us)
+alone allows at most about 7.0k tok/s, so 7k needs a faster base, not sparser attention.
+
+Earlier measurements (generic attend kernel, no shortlist, GPU shared with other work), kept for
+the exact and `g16` columns:
+
+| prompt tokens | exact prefill tok/s | 8K g64 | 16K g64 (old default) | 8K g16 | 16K g16 |
 |---:|---:|---:|---:|---:|---:|
 | 31.8K | 5700 | 6210 | - | 6080 | - |
 | 65.5K | 4780 | 6070 | 5690 | 5920 | 5550 |
@@ -489,11 +555,9 @@ diverge, so differences of a few points are noise):
 | 641K | 1130 (earlier session) | - | 5190 | 4570 | 4300 |
 | 1.02M | 921 (planning baseline, not re-measured) | 5360 | 4990 | 3990 | 3780 |
 
-With the default, prefill is 1.2x exact at 64K, 2.1x at 256K, 4.6x at 641K and 5.4x at 1.02M
-(204 s instead of about 18 min). What is left is the linear cost of the other 39 layers, the
-projections and the MLPs (about 6.2-6.5k tok/s at this chunk size with no global attention at
-all), so sparse attention alone does not reach 7k tok/s; the scoring pass is what bends the curve
-down again towards 1M, four times more with `g16`.
+With the old default, prefill was 1.2x exact at 64K, 2.1x at 256K, 4.6x at 641K and 5.4x at
+1.02M; per-tile scoring bent the curve down towards 1M (four times more with `g16`), which the
+shortlist removes.
 
 Plain decode barely changes: 16.5 / 16.7 / 17.0 / 17.7 ms per round at 32K / 64K / 127K / 256K
 exact against 17.0 / 16.9 / 17.1 / 17.1 with `g64` (0.2-0.4 ms more with `g16`): the scoring
@@ -502,11 +566,17 @@ launches cost about what the shorter key read saves. At 1.02M a sparse round is 
 
 ### 9.6 Configurations
 
-- Default `top=223,sink=1,local=32,tile=8,summary=64` (16384 attended tokens, +2.5 % KV memory):
-  +0.015 nats per token at 262144, 2.1x prefill there, 4.6x at 641K, 5.4x at 1.02M.
-- Fastest `top=96`: +0.026 at 262144, 2.26x there, 5.8x at 1.02M.
-- Closest to exact that is still worth it: `top=223,summary=16` (+0.0065, 1.9x, +10 % KV memory)
-  or `top=479,summary=16` (+0.003, 1.7x).
+- Default `top=128,sink=1,local=32,tile=8,summary=64,shortlist=1024` (10304 attended tokens,
+  +2.5 % KV memory): +0.006 / +0.012 / +0.021 nats per token at 64K / 128K / 256K, about 6.3k
+  tok/s prefill from 256K to 1.04M (1.2x the previous default at 1.04M, 2.4x exact at 256K).
+- Fastest within +0.03 at 256K: `top=96,shortlist=1024` (+0.028, 1-1.5 % faster than the
+  default), with almost no margin and one wrong digit in a 253K needle run, so not the default.
+- More accurate: `top=223` without shortlist (+0.013 at 256K, 6 % slower there, and its scoring
+  grows with the context again) or the `g16` / `top=479` points of the older table.
+- `shortlist` must be 0 or larger than `top`; with the default shortlist, `top` stays below 1024.
+- Tried and dropped: scoring each tile with a subset of its columns (2 of 8: +0.033 at `top=96`,
+  1 of 8: +0.052 at 256K, for at most 6 % of Op time); the shortlist gives the same saving at a
+  smaller quality cost.
 - Below `(sink + top + local) * 64` tokens the mode is exact attention and costs only the summary
   update (and 0.5 ms per decode round); it pays from about 64K tokens up.
 
@@ -518,7 +588,9 @@ launches cost about what the shorter key read saves. At 1.02M a sparse round is 
 - Exact prefill at 1.02M was not re-run (18 min of a shared GPU); exact retrieval at 641K-1M comes
   from the earlier dense run of the same needle prompt.
 - `ninfer_muse_spec_equivalence_test` runs in exact mode only (sparse mode is not expected to pass
-  it, section 9.1); the serving paths of sparse mode are qualified in section 9.8.
+  it, section 9.1); the serving paths of sparse mode are qualified in section 9.8. The Op itself
+  costs the same per token with two lanes (`--batch 2` at 262144 is 2262 us for the default against
+  1163 us with one).
 - Vision inputs were not tried.
 
 ### 9.8 Serving qualification

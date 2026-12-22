@@ -47,6 +47,9 @@ struct MuseSparseSelection {
     std::uint32_t sink_blocks  = 1;  // S: blocks 0..S-1 are always attended
     std::uint32_t local_blocks = 32; // W >= 1: the query's block and the W-1 blocks before it
     std::uint32_t tile_columns = 8;  // 1, 2, 4 or 8: most query columns that share one selection
+    // M: 0, or > top_blocks. Calls wider than kMuseSparseFixedSequenceTokens columns first reduce
+    // the candidates of the whole call to its M best blocks (see "Call shortlist").
+    std::uint32_t shortlist_blocks = 0;
 };
 
 /**
@@ -67,13 +70,24 @@ struct MuseSparseSelection {
  *     score[c]  = sum_r sum_s exp(u[r,c,s]) / Z[r]
  *   selected   = the min(K, |candidates|) candidates of largest score; equal scores resolve to the
  *                lower block index.
+ * Call shortlist (M = selection.shortlist_blocks > 0 and T > kMuseSparseFixedSequenceTokens):
+ *   with p0 the first position of row b, L0 = max(0, block(p0) - W + 1) and C0 = blocks [S, L0),
+ *   when |C0| > M the candidates of every tile of the row are replaced, per kv head h, by
+ *     shortlist  = the M blocks of C0 of largest score0, equal scores to the lower block, where
+ *                  score0 is the score above over the rows of the columns at offsets
+ *                  0, T/16, 2T/16, ..., 15T/16 (integer division) of the call, with Z over C0;
+ *     candidates = shortlist + blocks [max(L0, S), L)   (blocks that left the local window
+ *                  since p0), and Z of the tile's score is over these candidates.
+ *   When |C0| <= M the candidates are unchanged.
  * Every query of the tile then attends, causally (key position <= query position), the keys of
  * sink, selected and local blocks, exactly as muse_attention does over that key set. When
  * |candidates| <= K the key set is every key <= the query position (exact attention).
  *
- * Numeric: scores use FP16 operands with FP32 accumulation; attention as muse_attention. The
- *   selection is a discrete function of FP32 scores: candidates whose scores differ by less than
- *   FP32 rounding may resolve either way, and results depend on the tiling (call shape).
+ * Numeric: scores use FP16 operands with FP32 accumulation and a 2-ulp exp2; attention as
+ *   muse_attention over the selected keys (INT4 storage with an 8-column tile: its integer-code
+ *   route, otherwise its generic route). The selection is a discrete function of FP32 scores:
+ *   candidates whose scores differ by less than FP32 rounding may resolve either way, and
+ *   results depend on the tiling (call shape).
  * Supported domain: PagedBF16 or PagedInt4G32 storage, T >= 1, B >= 1.
  * Effects: out completely overwritten; everything else unchanged.
  * Workspace: see muse_sparse_attention_workspace_capacity_bytes.

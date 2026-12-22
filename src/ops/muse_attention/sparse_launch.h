@@ -11,6 +11,11 @@ struct MuseSparsePlan {
     std::int32_t score_splits; // candidate splits per tile of the score passes
     std::int32_t max_cand;     // candidate blocks any position of the envelope can have
     std::int32_t list_stride;  // blocks one tile can attend
+    // Call shortlist (short_blocks == 0: none; max_cand is then the envelope's candidate count).
+    std::int32_t short_blocks;
+    std::int32_t short_splits;   // candidate splits of the shortlist score passes
+    std::int32_t short_max_cand; // candidate blocks the first position of a call can have
+    std::int32_t short_stride;   // entries of one shortlist block list
 };
 
 [[nodiscard]] MuseSparsePlan muse_sparse_plan(const MuseSparseSelection& selection,
@@ -25,6 +30,10 @@ struct MuseSparseWorkspace {
     std::size_t count_bytes;
     std::size_t acc_bytes;   // attend split partials (0 when nsplit == 1)
     std::size_t m_bytes;     // ws_m and ws_l each
+    std::size_t short_row_bytes; // shortlist row_m and row_l each (0 without a shortlist)
+    std::size_t short_score_bytes;
+    std::size_t short_list_bytes;
+    std::size_t short_count_bytes;
 };
 [[nodiscard]] MuseSparseWorkspace muse_sparse_workspace(const MuseSparsePlan& plan,
                                                         std::int32_t batch);
@@ -47,6 +56,11 @@ struct MuseSparseLaunch {
     float* ws_acc;
     float* ws_m;
     float* ws_l;
+    float* short_row_m;
+    float* short_row_l;
+    float* short_scores;
+    std::int32_t* short_lists;
+    std::int32_t* short_counts;
     Tensor* out;
 };
 

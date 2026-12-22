@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "ops/muse_attention/sparse_int4_kernel.cuh"
 #include "ops/muse_attention/sparse_kernels.cuh"
 #include "ops/muse_attention/sparse_launch.h"
 
@@ -14,26 +15,36 @@ using namespace sparse;
 constexpr int kMaxSplits           = 512;
 constexpr int kMinKeysPerSplit     = 32;
 constexpr int kTargetCtas          = 512;
-constexpr int kWideDecodeColumns   = 8;
-constexpr int kWideDecodeMaxTokens = 64;
-constexpr int kWideDecodeCtas      = 128;
+// The 8-column tile runs 8 warps: one CTA per SM (the integer-code INT4 kernel uses 240
+// registers per thread). More key splits only add partial-result traffic for the reduce kernel,
+// and a prefill chunk of 512 columns or more needs none (it writes the result directly).
+constexpr int kWideColumns = 8;
+constexpr int kWideCtas    = 128;
 // Score passes: one CTA per SM, at least 64 summary keys per CTA, at most 64 splits (pass 2 folds
 // every split's row partials in its prologue).
 constexpr int kScoreCtas         = 128;
 constexpr int kScoreMinKeys      = 64;
 constexpr int kScoreMaxSplits    = 64;
+// The shortlist pass scores the candidates of the whole call with 16 of its columns.
+constexpr int kShortlistColumns  = 16;
 
-template <int QT, int Pass>
+template <int NW, int Pass>
 void launch_score(const SparseArgs& args, dim3 grid, cudaStream_t stream) {
-    using Shape = SpShape<QT>;
+    using Shape = SpScoreShape<NW>;
     static std::once_flag once;
     std::call_once(once, [] {
-        CUDA_CHECK(cudaFuncSetAttribute(sp_score_kernel<QT, Pass>,
+        CUDA_CHECK(cudaFuncSetAttribute(sp_score_kernel<NW, Pass>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(Shape::kScoreSmem)));
+                                        static_cast<int>(Shape::kSmem)));
     });
-    sp_score_kernel<QT, Pass><<<grid, Shape::kThreads, Shape::kScoreSmem, stream>>>(args);
+    sp_score_kernel<NW, Pass><<<grid, Shape::kThreads, Shape::kSmem, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int NW>
+void launch_scores(const SparseArgs& args, dim3 grid, cudaStream_t stream) {
+    launch_score<NW, 1>(args, grid, stream);
+    launch_score<NW, 2>(args, grid, stream);
 }
 
 template <int QT, MuseKvStorage Storage, bool Direct>
@@ -50,25 +61,47 @@ void launch_attend(const SparseArgs& args, dim3 grid, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <bool Direct>
+void launch_attend_int4(const SparseArgs& args, dim3 grid, cudaStream_t stream) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        CUDA_CHECK(cudaFuncSetAttribute(sp_attend_int4_kernel<Direct>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(SpInt4Shape::kSmemBytes)));
+    });
+    sp_attend_int4_kernel<Direct>
+        <<<grid, SpInt4Shape::kThreads, SpInt4Shape::kSmemBytes, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int QT, MuseKvStorage Storage, bool Direct>
+void launch_partial(const SparseArgs& args, dim3 grid, cudaStream_t stream) {
+    if constexpr (Storage == MuseKvStorage::PagedInt4G32 && QT == kSpInt4Columns) {
+        launch_attend_int4<Direct>(args, grid, stream);
+    } else {
+        launch_attend<QT, Storage, Direct>(args, grid, stream);
+    }
+}
+
 template <int QT, MuseKvStorage Storage>
 void launch_storage(const SparseArgs& args, const MuseSparsePlan& plan, std::int32_t batch,
                     cudaStream_t stream) {
     const dim3 grid(plan.tiles, plan.nsplit, batch * 2);
     if (plan.nsplit == 1) {
-        launch_attend<QT, Storage, true>(args, grid, stream);
+        launch_partial<QT, Storage, true>(args, grid, stream);
         return;
     }
-    launch_attend<QT, Storage, false>(args, grid, stream);
-    sp_reduce_kernel<QT><<<dim3(16 * QT, plan.tiles * 2, batch), 256, 0, stream>>>(args);
+    launch_partial<QT, Storage, false>(args, grid, stream);
+    // The partial layout is the exact kernel's, and so is the merge.
+    muse_attention_reduce_kernel<QT>
+        <<<dim3(16 * QT, plan.tiles * 2, batch), 256, 0, stream>>>(sp_exact_args(args));
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <int QT>
 void launch_tile(const SparseArgs& args, const MuseSparsePlan& plan, MuseKvStorage storage,
                  std::int32_t batch, cudaStream_t stream) {
-    const dim3 score_grid(plan.tiles, plan.score_splits, batch * 2);
-    launch_score<QT, 1>(args, score_grid, stream);
-    launch_score<QT, 2>(args, score_grid, stream);
+    launch_scores<QT>(args, dim3(plan.tiles, plan.score_splits, batch * 2), stream);
     sp_select_kernel<<<dim3(plan.tiles, 2, batch), 256, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
     if (storage == MuseKvStorage::PagedBF16) {
@@ -104,10 +137,26 @@ MuseSparsePlan muse_sparse_plan(const MuseSparseSelection& sel, std::int32_t tok
     plan.max_cand    = static_cast<std::int32_t>(std::max<std::int64_t>(1, max_lb - sel.sink_blocks));
     plan.list_stride = static_cast<std::int32_t>(sel.sink_blocks + sel.top_blocks + sel.local_blocks + 1);
 
+    // Call shortlist: only wide calls, and only when the envelope can exceed it.
+    const std::int32_t call_blocks = (tokens + 63) / 64 + 1; // blocks a call can span
+    if (sel.shortlist_blocks > 0 && tokens > kMuseSparseFixedSequenceTokens &&
+        plan.max_cand > static_cast<std::int32_t>(sel.shortlist_blocks)) {
+        plan.short_blocks   = static_cast<std::int32_t>(sel.shortlist_blocks);
+        plan.short_max_cand = plan.max_cand;
+        plan.short_stride   = static_cast<std::int32_t>(sel.sink_blocks + sel.shortlist_blocks +
+                                                        sel.local_blocks) + call_blocks;
+        const std::int64_t ctas = 2LL * batch;
+        plan.short_splits = static_cast<std::int32_t>(std::clamp<std::int64_t>(
+            std::min<std::int64_t>((kScoreCtas + ctas - 1) / ctas,
+                                   std::max<std::int64_t>(1, plan.short_max_cand / kScoreMinKeys)),
+            1, kScoreMaxSplits));
+        // A tile's candidates: the shortlist and the blocks that left the local window since the
+        // call's first position.
+        plan.max_cand = plan.short_blocks + call_blocks;
+    }
+
     const std::int64_t base_ctas = static_cast<std::int64_t>(plan.tiles) * 2 * batch;
-    const bool wide_decode =
-        plan.tile_columns == kWideDecodeColumns && tokens <= kWideDecodeMaxTokens;
-    const std::int64_t target     = wide_decode ? kWideDecodeCtas : kTargetCtas;
+    const std::int64_t target     = plan.tile_columns == kWideColumns ? kWideCtas : kTargetCtas;
     const std::int64_t want_split = (target + base_ctas - 1) / base_ctas;
     const std::int64_t by_keys =
         std::max<std::int64_t>(1, static_cast<std::int64_t>(plan.list_stride) * 64 / kMinKeysPerSplit);
@@ -133,6 +182,13 @@ MuseSparseWorkspace muse_sparse_workspace(const MuseSparsePlan& plan, std::int32
     if (plan.nsplit > 1) {
         ws.acc_bytes = parts * plan.nsplit * rows * 128 * sizeof(float);
         ws.m_bytes   = parts * plan.nsplit * rows * sizeof(float);
+    }
+    if (plan.short_blocks > 0) {
+        const std::size_t calls = static_cast<std::size_t>(batch) * 2;
+        ws.short_row_bytes   = calls * plan.short_splits * (kShortlistColumns * 16) * sizeof(float);
+        ws.short_score_bytes = calls * static_cast<std::size_t>(plan.short_max_cand) * sizeof(float);
+        ws.short_list_bytes  = calls * static_cast<std::size_t>(plan.short_stride) * sizeof(std::int32_t);
+        ws.short_count_bytes = calls * sizeof(std::int32_t);
     }
     return ws;
 }
@@ -166,6 +222,27 @@ void muse_sparse_attention_launch(const MuseSparseLaunch& l, cudaStream_t stream
     args.ws_l         = l.ws_l;
     args.out          = static_cast<__nv_bfloat16*>(l.out->data);
     const std::int32_t batch = l.q->ne[3];
+    if (l.plan.short_blocks > 0) {
+        // The shortlist is the top-`short_blocks` selection of one tile that spans the call,
+        // scored by kShortlistColumns evenly spaced columns: the same kernels with other extents.
+        SparseArgs call   = args;
+        call.tile_columns = args.tokens;
+        call.top_blocks   = l.plan.short_blocks;
+        call.score_splits = l.plan.short_splits;
+        call.max_cand     = l.plan.short_max_cand;
+        call.list_stride  = l.plan.short_stride;
+        call.row_m        = l.short_row_m;
+        call.row_l        = l.short_row_l;
+        call.scores       = l.short_scores;
+        call.lists        = l.short_lists;
+        call.counts       = l.short_counts;
+        launch_scores<kShortlistColumns>(call, dim3(1, l.plan.short_splits, batch * 2), stream);
+        sp_select_kernel<<<dim3(1, 2, batch), 256, 0, stream>>>(call);
+        CUDA_CHECK(cudaGetLastError());
+        args.short_list   = l.short_lists;
+        args.short_blocks = l.plan.short_blocks;
+        args.short_stride = l.plan.short_stride;
+    }
     switch (l.plan.tile_columns) {
     case 1: launch_tile<1>(args, l.plan, l.cache->storage, batch, stream); break;
     case 2: launch_tile<2>(args, l.plan, l.cache->storage, batch, stream); break;

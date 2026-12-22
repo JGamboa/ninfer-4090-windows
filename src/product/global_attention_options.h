@@ -22,10 +22,11 @@ inline constexpr const char* kSparseAttentionUsage =
     "training-free block selection (an approximation; exact is the default): each query tile "
     "attends the first `sink` 64-token blocks, the `local` most recent blocks and the `top` "
     "highest-scoring earlier blocks. --sparse-attention top=N,sink=N,local=N,tile=1|2|4|8,"
-    "summary=16|32|64 tunes it (defaults top=223,sink=1,local=32,tile=8,summary=64); contexts up "
-    "to (sink+top+local)*64 tokens stay exact.\n";
+    "summary=16|32|64,shortlist=N tunes it (defaults top=128,sink=1,local=32,tile=8,summary=64,"
+    "shortlist=1024; shortlist=0 or > top: prefill chunks first keep their best N earlier "
+    "blocks); contexts up to (sink+top+local)*64 tokens stay exact.\n";
 
-// `--sparse-attention key=value[,key=value...]`; keys: top, sink, local, tile, summary.
+// `--sparse-attention key=value[,key=value...]`; keys: top, sink, local, tile, summary, shortlist.
 // Range checks belong to the Engine; this only parses.
 inline void parse_sparse_attention_spec(std::string_view spec, GlobalAttentionOptions& out) {
     const auto fail = [&](std::string_view item) {
@@ -52,6 +53,8 @@ inline void parse_sparse_attention_spec(std::string_view spec, GlobalAttentionOp
             out.tile_columns = number;
         } else if (key == "summary") {
             out.summary_tokens = number;
+        } else if (key == "shortlist") {
+            out.shortlist_blocks = number;
         } else {
             fail(item);
         }
@@ -62,7 +65,8 @@ inline void parse_sparse_attention_spec(std::string_view spec, GlobalAttentionOp
     if (!g.sparse()) { return "exact"; }
     return "sparse top=" + std::to_string(g.top_blocks) + ",sink=" + std::to_string(g.sink_blocks) +
            ",local=" + std::to_string(g.local_blocks) + ",tile=" + std::to_string(g.tile_columns) +
-           ",summary=" + std::to_string(g.summary_tokens);
+           ",summary=" + std::to_string(g.summary_tokens) + ",shortlist=" +
+           std::to_string(g.shortlist_blocks);
 }
 
 } // namespace ninfer::product
