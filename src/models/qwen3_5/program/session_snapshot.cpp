@@ -27,21 +27,15 @@
 // snapshot binds to the exact weights identity and KV configuration, so cross-endian
 // portability is intentionally out of scope.
 //
-// Versions 1 and 2 described the pre-reconciliation lane-retained format (v2 appended the
-// turn-checkpoint ring). Both are rejected by this build: the physical KV layout and the
-// state model changed with the upstream reconciliation, so old files cannot be re-landed.
-// Version 3 is the continuation-catalog format. Beside the endpoint it persists the rewrite
-// checkpoint and long anchors (each an extra StateImage; the KV payload already covers every
-// checkpoint frontier) - a multi-turn continuation diverges from the resident ledger just
-// before the endpoint (the assistant header renders differently once the reply is input), so
-// reuse of a restored session rides those turn-boundary checkpoints exactly as it does for a
-// warm one. Restore degrades gracefully: checkpoints whose StateImage does not fit the state
-// pools, or whose anchor ordinal exceeds the server's configured capacity, are dropped while
-// the endpoint remains mandatory.
-// Version 4 appends the masked-draft context frontier to the session record. The DFlash local
-// state inside every saved StateImage is valid up to that frontier; without it a restored
-// DFlash-2 session could not prove that its checkpoints are materializable. Version 3 files are
-// still read when no masked-draft backend is configured, where the field is unused.
+// Beside the endpoint the file persists the rewrite checkpoint and long anchors (each an extra
+// StateImage; the KV payload already covers every checkpoint frontier) - a multi-turn continuation
+// diverges from the resident ledger just before the endpoint (the assistant header renders
+// differently once the reply is input), so reuse of a restored session rides those turn-boundary
+// checkpoints exactly as it does for a warm one. Restore degrades gracefully: checkpoints whose
+// StateImage does not fit the state pools, or whose anchor ordinal exceeds the server's configured
+// capacity, are dropped while the endpoint remains mandatory. The session record holds the
+// masked-draft context frontier: the DFlash local state inside every saved StateImage is valid up
+// to it.
 //
 // A shared stable prefix uses the same format: a session whose endpoint is the prefix frontier,
 // with no reply and no other checkpoint. Its digest image is recomputed from the stored identity on
@@ -52,7 +46,6 @@ namespace {
 
 constexpr char kSessionSnapshotMagic[8]         = {'N', 'I', 'N', 'F', 'S', 'E', 'S', '1'};
 constexpr std::uint32_t kSessionSnapshotVersion        = 4;
-constexpr std::uint32_t kSessionSnapshotLegacyVersion  = 3;
 
 constexpr std::uint32_t kKvFlagPackedV   = 1U << 0;
 constexpr std::uint32_t kKvFlagRotateK   = 1U << 1;
@@ -256,7 +249,7 @@ struct SnapshotSession {
     std::uint32_t backend_pages              = 0;
     runtime::PrefillWork rebuild_work;
     std::uint32_t rebuild_tail_begin      = 0;
-    std::uint32_t dflash_context_frontier = 0; // version 4
+    std::uint32_t dflash_context_frontier = 0;
 };
 
 void write_config(SnapshotWriter& writer, const SnapshotConfig& config) {
@@ -306,7 +299,7 @@ void write_session(SnapshotWriter& writer, const SnapshotSession& session) {
     writer.pod(session.dflash_context_frontier);
 }
 
-SnapshotSession read_session(SnapshotReader& reader, std::uint32_t version) {
+SnapshotSession read_session(SnapshotReader& reader) {
     SnapshotSession session;
     session.tokens                     = reader.pod<std::uint32_t>();
     session.execution_frontier         = reader.pod<std::uint32_t>();
@@ -321,7 +314,7 @@ SnapshotSession read_session(SnapshotReader& reader, std::uint32_t version) {
     session.backend_pages              = reader.pod<std::uint32_t>();
     session.rebuild_work               = reader.pod<runtime::PrefillWork>();
     session.rebuild_tail_begin         = reader.pod<std::uint32_t>();
-    if (version >= 4) { session.dflash_context_frontier = reader.pod<std::uint32_t>(); }
+    session.dflash_context_frontier    = reader.pod<std::uint32_t>();
     return session;
 }
 
@@ -758,17 +751,8 @@ ParsedSnapshot ProgramImpl::parse_snapshot(std::span<const std::uint8_t> snapsho
         throw std::invalid_argument("file is not a session snapshot");
     }
     const std::uint32_t version = reader.pod<std::uint32_t>();
-    if (version < kSessionSnapshotLegacyVersion) {
-        throw std::invalid_argument(
-            "session snapshot predates the context-cache reconciliation and cannot be restored");
-    }
-    if (version > kSessionSnapshotVersion) {
+    if (version != kSessionSnapshotVersion) {
         throw std::invalid_argument("session snapshot version is unsupported");
-    }
-    if (version < kSessionSnapshotVersion && is_masked_draft_backend(speculative_backend)) {
-        throw std::invalid_argument(
-            "session snapshot predates masked-draft context persistence and cannot be restored "
-            "with this speculative backend");
     }
     const std::uint32_t binding_bytes = reader.pod<std::uint32_t>();
     if (binding_bytes > 4096) {
@@ -777,7 +761,7 @@ ParsedSnapshot ProgramImpl::parse_snapshot(std::span<const std::uint8_t> snapsho
     std::string binding(binding_bytes, '\0');
     reader.bytes(binding.data(), binding_bytes);
     if (binding != model_binding) {
-        throw std::invalid_argument("session snapshot was saved for a different model");
+        throw std::invalid_argument("session snapshot was saved for a different model or configuration");
     }
 
     const StateImageHostLayout& state_layout = state_images->host_layout();
@@ -816,7 +800,7 @@ ParsedSnapshot ProgramImpl::parse_snapshot(std::span<const std::uint8_t> snapsho
         throw std::invalid_argument("session snapshot state geometry does not match the server");
     }
 
-    const SnapshotSession session = read_session(reader, version);
+    const SnapshotSession session = read_session(reader);
     if (session.tokens == 0 || session.tokens > capacity) {
         throw std::invalid_argument("session snapshot depth exceeds the server context");
     }

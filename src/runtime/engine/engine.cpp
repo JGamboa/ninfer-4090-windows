@@ -5,6 +5,7 @@
 #include "core/startup.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
+#include "runtime/engine/snapshot_checksum.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/model_instance.h"
@@ -170,25 +171,15 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 
 namespace {
 
-// Identifies the loaded model for slot-file compatibility checks. v3 artifacts carry no
-// target/model_id/weights_id triple, so the architecture, model name and the weight formats
-// actually bound stand in for it.
-std::string slot_model_binding(const LoadSummary& load) {
-    std::string binding = load.architecture + '\n' + load.model_name + '\n';
-    for (const auto& format : load.weight_formats) { binding += format + ','; }
-    return binding;
-}
-
-// Identifies everything outside the snapshot's own configuration block (KV dtype and geometry,
-// draft backend, StateImage layout) that the stored K/V and states depend on. Saved prefixes are
-// reused without anyone asking for it, so unlike slot files they are bound to the exact artifact
-// and to the approximations and chunking that produced them.
-std::string saved_prefix_binding(const LoadSummary& load, const std::string& artifact_identity,
-                                 std::uint32_t prefill_chunk,
-                                 const GlobalAttentionOptions& attention) {
+// Identifies, for slot files, what the stored K/V and states depend on outside the snapshot's own
+// configuration block (KV dtype and geometry, draft backend, StateImage layout): the exact
+// artifact, the bound weight formats and the global-attention approximation.
+std::string slot_model_binding(const LoadSummary& load, const std::string& artifact_identity,
+                               const GlobalAttentionOptions& attention) {
     std::ostringstream binding;
-    binding << slot_model_binding(load) << "\nartifact=" << artifact_identity
-            << "\nprefill_chunk=" << prefill_chunk << "\nglobal_attention=";
+    binding << load.architecture << '\n' << load.model_name << '\n';
+    for (const auto& format : load.weight_formats) { binding << format << ','; }
+    binding << "\nartifact=" << artifact_identity << "\nglobal_attention=";
     if (attention.sparse()) {
         binding << "sparse,top=" << attention.top_blocks << ",sink=" << attention.sink_blocks
                 << ",local=" << attention.local_blocks << ",tile=" << attention.tile_columns
@@ -218,14 +209,17 @@ public:
         load              = std::move(constructed.load);
         sampling_defaults = active->frontend.sampling_defaults();
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+        slot_binding = slot_model_binding(load, constructed.artifact_identity,
+                                          options.global_attention);
         if (options.purpose == EnginePurpose::CausalScoring) {
             core = std::make_unique<ScoringCore>(*active, device);
         } else {
             if (!options.prefix_save_path.empty()) {
                 saved_prefixes = std::make_unique<runtime::SavedPrefixStore>(
                     options.prefix_save_path,
-                    saved_prefix_binding(load, constructed.artifact_identity,
-                                         active->prefill_chunk, options.global_attention),
+                    // Saved prefixes are reused without anyone asking for it, so they are also
+                    // bound to the chunking that produced them.
+                    slot_binding + "\nprefill_chunk=" + std::to_string(active->prefill_chunk),
                     options.prefix_save_bytes, options.prefix_save_listener);
             }
             core = std::make_unique<GenerationCore>(*active, device, options,
@@ -243,7 +237,7 @@ public:
                                               models::qwen3_5::RetainedSessionSnapshot&&)>());
                                   }) {
                         constructed_core->set_eviction_sink(
-                            slot_model_binding(load),
+                            slot_binding,
                             [this](std::string path,
                                    models::qwen3_5::RetainedSessionSnapshot&& snapshot) {
                                 enqueue_write(std::move(path), std::move(snapshot));
@@ -304,6 +298,7 @@ public:
     DeviceContext device;
     std::unique_ptr<runtime::ModelInstance> active;
     LoadSummary load;
+    std::string slot_binding;
     ModelSamplingDefaults sampling_defaults;
     // Outlives the core, whose worker uses it; its destructor finishes the queued writes.
     std::unique_ptr<runtime::SavedPrefixStore> saved_prefixes;
@@ -620,9 +615,12 @@ void Engine::Impl::write_snapshot_file(const std::string& path,
     staging_name << path << ".tmp." << std::this_thread::get_id();
     const std::string staging = staging_name.str();
     {
+        const runtime::SlotFileFooter footer{.checksum = runtime::checksum_of(bytes)};
         std::ofstream file(staging, std::ios::binary | std::ios::trunc);
         file.write(reinterpret_cast<const char*>(bytes.data()),
                    static_cast<std::streamsize>(bytes.size()));
+        file.write(reinterpret_cast<const char*>(&footer), sizeof(footer));
+        file.close();
         if (!file.good()) {
             file.close();
             (void)std::remove(staging.c_str());
@@ -644,7 +642,7 @@ SlotSaveResult Engine::save_slot(std::uint32_t lane, const std::string& path,
     const auto started = std::chrono::steady_clock::now();
     // A pending auto-save of the same path must not land after this explicit save.
     impl_->drain_writes();
-    const std::string binding = slot_model_binding(impl_->load);
+    const std::string& binding = impl_->slot_binding;
     models::qwen3_5::RetainedSessionSnapshot snapshot = std::visit(
         [&](auto& core) -> models::qwen3_5::RetainedSessionSnapshot {
             if constexpr (requires { core->save_retained_lane(lane, binding, expected_digest,
@@ -685,7 +683,11 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t lane, const std::string& pa
     if (!file.good()) { throw std::invalid_argument("failed to read session snapshot file"); }
     file.close();
 
-    const std::string binding = slot_model_binding(impl_->load);
+    if (!runtime::strip_slot_file_footer(snapshot)) {
+        throw std::invalid_argument(
+            "session snapshot file is damaged or was written by an older build");
+    }
+    const std::string& binding = impl_->slot_binding;
     auto restored = std::visit(
         [&](auto& core) -> std::pair<std::uint32_t, std::string> {
             const std::span<const std::uint8_t> bytes(snapshot.data(), snapshot.size());
@@ -701,7 +703,7 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t lane, const std::string& pa
 
     SlotRestoreResult result;
     result.tokens         = restored.first;
-    result.bytes          = snapshot.size();
+    result.bytes          = static_cast<std::uint64_t>(size);
     result.session_digest = std::move(restored.second);
     result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return result;

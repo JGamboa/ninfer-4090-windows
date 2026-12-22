@@ -1,4 +1,5 @@
 #include "runtime/engine/saved_prefix_store.h"
+#include "runtime/engine/snapshot_checksum.h"
 
 #include "artifact/file_io.h"
 
@@ -30,37 +31,6 @@ static_assert(sizeof(Footer) == 16);
 
 double seconds_since(Clock::time_point started) {
     return std::chrono::duration<double>(Clock::now() - started).count();
-}
-
-// Damage detection only: every step is a bijection of the lane, so one changed word always changes
-// the result. Eight lanes keep it at memory speed.
-std::uint64_t checksum_of(std::span<const std::uint8_t> bytes) {
-    constexpr std::uint64_t kMultiplier = 0x9e3779b97f4a7c15ULL;
-    std::array<std::uint64_t, 8> lanes{};
-    for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
-        lanes[lane] = kMultiplier * (lane + 1U);
-    }
-    std::array<std::uint64_t, 8> words{};
-    const auto mix = [&] {
-        for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
-            lanes[lane] = std::rotl((lanes[lane] ^ words[lane]) * kMultiplier, 29);
-        }
-    };
-    std::size_t offset = 0;
-    for (; bytes.size() - offset >= sizeof(words); offset += sizeof(words)) {
-        std::memcpy(words.data(), bytes.data() + offset, sizeof(words));
-        mix();
-    }
-    words.fill(0);
-    if (offset != bytes.size()) {
-        std::memcpy(words.data(), bytes.data() + offset, bytes.size() - offset);
-    }
-    mix();
-    std::uint64_t result = bytes.size() * kMultiplier;
-    for (const std::uint64_t lane : lanes) {
-        result = std::rotl((result ^ lane) * kMultiplier, 31);
-    }
-    return result;
 }
 
 std::string hexadecimal(std::uint64_t value, int digits) {

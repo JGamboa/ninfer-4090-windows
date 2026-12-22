@@ -95,14 +95,15 @@ included); `GET /slots` reports each idle retained lane's digest; save and resto
 echo the digest of the session they moved. `save` and `erase` accept an optional
 `{"if_digest": DIGEST}` precondition, checked atomically with the operation, so a client
 always persists or evicts exactly the session it means - a mismatch (including a since-evicted
-session) answers 409 `slot_session_mismatch`. Snapshots bind to the exact weights identity, KV
-dtype/geometry, and speculative configuration, and restore refuses anything mismatched.
+session) answers 409 `slot_session_mismatch`. A file binds to the exact artifact (its container id
+and size), the bound weight formats, `--global-attention` with every `--sparse-attention` value, KV
+dtype/geometry and the speculative configuration, and ends in a checksum; restore refuses a
+mismatched or damaged file, including files written before this binding and checksum existed.
 Sizing: roughly the configured KV bytes per token times session depth, plus a fixed GDN
 state block (about 300 MiB with a held turn checkpoint on Qwen3.8-27B); a 6.9k-token
 session measures 416 MiB, saving in ~0.24 s and restoring in ~0.12 s on NVMe. The DFlash
-backend is not supported. DFlash-2 is: the snapshot (format version 4) records how far the
-drafter context inside the saved state is valid, and a version 3 file is refused under a
-masked-draft backend. A 213,689-token Muse Glimmer session with INT4 KV and DFlash-2 measures
+backend is not supported. DFlash-2 is: the snapshot records how far the drafter context inside
+the saved state is valid. A 213,689-token Muse Glimmer session with INT4 KV and DFlash-2 measures
 1,326 MiB, saves in 1.2 s and restores in 1.0 s after a server restart; its next turn then
 reuses 213,639 tokens and answers in 0.55 s where the prefill takes 73 s. At 981,428 tokens the
 file is 4,396 MiB, saves in 3.8 s and restores in 3.5 s, and the next turn answers in 1.5 s
