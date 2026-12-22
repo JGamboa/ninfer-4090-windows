@@ -37,7 +37,9 @@ CONFIGS = {
     "exact": [],
     "s4k": sp(top=31, local=32),
     "s8k": sp(top=96, local=32),
-    "s16k": sp(top=223, local=32),          # default
+    "s16k": sp(top=223, local=32),
+    "s10k_sl": sp(top=128, local=32, shortlist=1024),  # default
+    "s8k_sl": sp(top=96, local=32, shortlist=1024),
     "s32k": sp(top=479, local=32),
     "s8k_g32": sp(top=96, local=32, summary=32),
     "s8k_g16": sp(top=96, local=32, summary=16),
@@ -130,6 +132,14 @@ BATCHES = {
     "kl256": kl(262144, ("s8k_g16", "s16k_g16"), (1, 2)),
     "dec64": decode(65536, ("exact", "s8k", "s16k", "s16k_g16")),
     "dec256": decode(262144, ("exact", "s8k", "s16k", "s8k_g16", "s16k_g16", "s32k_g16")),
+    # call shortlist (exact KL samples of kl64/kl256 are reused when present)
+    "sl_retr": needles(8700, ("s10k_sl", "s8k_sl")) +
+               [chat(f"{k}_n8700_d30.txt", c) for k in ("multi", "kv", "hop") for c in ("s10k_sl", "s8k_sl")] +
+               needles(35000, ("s10k_sl",), (10, 50), LONG),
+    "sl_kl": [score(f"klsample_{n}_{sd}.ids", n + 256, c, first=n)
+              for n, seeds in ((65536, (1, 2, 3, 4)), (262144, (1, 2))) for sd in seeds
+              for c in ("s10k_sl", "s8k_sl")],
+    "sl_dec": [gen("corpus_real.ids", 262144, c, "df2", art=DF2, extra=DRAFT) for c in ("s10k_sl", "s8k_sl")],
 }
 
 if __name__ == "__main__":

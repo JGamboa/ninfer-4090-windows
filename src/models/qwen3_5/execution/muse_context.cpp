@@ -112,7 +112,8 @@ void TextContext::muse_run_layers(Tensor& x, std::int32_t tokens, std::int32_t b
             sparse.selection      = ops::MuseSparseSelection{.top_blocks   = g.top_blocks,
                                                              .sink_blocks  = g.sink_blocks,
                                                              .local_blocks = g.local_blocks,
-                                                             .tile_columns = g.tile_columns};
+                                                             .tile_columns = g.tile_columns,
+                                                             .shortlist_blocks = g.shortlist_blocks};
         }
         try {
             muse_layer(geometry, parameters_.text.muse_layers[layer], tokens, batch, positions,
@@ -307,7 +308,8 @@ std::size_t muse_text_workspace_bytes(const TextConfig& config, std::int32_t tok
     const ops::MuseSparseSelection selection{.top_blocks   = global_attention.top_blocks,
                                              .sink_blocks  = global_attention.sink_blocks,
                                              .local_blocks = global_attention.local_blocks,
-                                             .tile_columns = global_attention.tile_columns};
+                                             .tile_columns = global_attention.tile_columns,
+                                             .shortlist_blocks = global_attention.shortlist_blocks};
     return std::max(muse_layer_workspace_bytes(sliding, tokens, batch, max_keys),
                     muse_layer_workspace_bytes(global, tokens, batch, max_keys,
                                                global_attention.sparse() ? &selection : nullptr));

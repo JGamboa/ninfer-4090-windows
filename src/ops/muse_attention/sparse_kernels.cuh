@@ -1,12 +1,15 @@
 #pragma once
 
-// Block-sparse global attention kernels (muse_sparse_attention.h). The attend and reduce kernels
-// follow the exact kernel of attention_kernel.cuh (query tile of QT columns x 16 heads of one KV
-// head, double-buffered key stage, INT4 dequant in registers, FP32 online softmax) with one more
-// indirection: keys are streamed from a per-tile list of 64-token blocks instead of a contiguous
-// range. This file is self-contained so the exact kernel can change independently.
+// Block-sparse global attention kernels (muse_sparse_attention.h): key summaries, block scores,
+// top-k selection, and the generic attend kernel (BF16 caches; INT4 with 1-4 query columns per
+// CTA). The attend kernel follows the exact kernel of attention_kernel.cuh (query tile of QT
+// columns x 16 heads of one KV head, double-buffered key stage, INT4 dequant in registers, FP32
+// online softmax) with one more indirection: keys are streamed from a per-tile list of 64-token
+// blocks instead of a contiguous range. Tensor-core wrappers, the split epilogue and the reduce
+// kernel are the exact kernel's own (attention_kernel.cuh). The 8-column INT4 tile runs the
+// integer-code kernel of sparse_int4_kernel.cuh.
 
-#include "ops/muse_attention/kv_addressing.cuh"
+#include "ops/muse_attention/attention_kernel.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -40,13 +43,19 @@ struct SparseArgs {
     float* scores;        // [parts * max_cand]
     std::int32_t* lists;  // [parts * list_stride]
     std::int32_t* counts; // [parts]
+    // Call shortlist (nullptr: every block of [sink, L) is a candidate): per (batch, kv head) a
+    // block list of short_stride entries whose entries [sink_blocks, sink_blocks + m) are the
+    // shortlisted blocks in ascending order.
+    const std::int32_t* short_list;
+    int short_blocks;
+    int short_stride;
     float* ws_acc;
     float* ws_m;
     float* ws_l;
     __nv_bfloat16* out;
 };
 
-constexpr int kLd    = 136; // attend: 16-bit elements per shared row (128 + 8 pad)
+constexpr int kLd    = kMuseLd; // attend: 16-bit elements per shared row (128 + 8 pad)
 constexpr int kSumLd = kLd; // score: one mean key per shared row
 
 template <int QT>
@@ -59,11 +68,34 @@ struct SpShape {
     static constexpr std::size_t kQBytes     = static_cast<std::size_t>(kRows) * kLd * 2;
     static constexpr std::size_t kStageBytes = 2u * kKeyTile * kLd * 2; // K + V
     static constexpr std::size_t kAttendSmem = kQBytes + 2 * kStageBytes;
-    static constexpr std::size_t kScoreQBytes     = static_cast<std::size_t>(kRows) * kSumLd * 2;
-    static constexpr std::size_t kScoreStageBytes = 16u * kSumLd * 2;
-    static constexpr std::size_t kScoreSmem =
-        kScoreQBytes + 2 * kScoreStageBytes + (kRows + 8 * 16) * sizeof(float);
 };
+
+// Candidate blocks of the tiles of one (batch row, kv head): ordinal j is block sink_blocks + j
+// without a shortlist; with one, the first m ordinals are the shortlisted blocks and the rest
+// are the blocks [base, L) that left the local window after the call's first position.
+struct SpCandMap {
+    const std::int32_t* sl; // shortlist entries (nullptr: none)
+    int m;
+    int base;
+    int sink;
+};
+
+__device__ __forceinline__ SpCandMap sp_cand_map(const SparseArgs& a, const std::int32_t* pos, int b,
+                                                 int h) {
+    SpCandMap c{nullptr, 0, 0, a.sink_blocks};
+    if (a.short_list != nullptr) {
+        const int l0 = max(0, (pos[0] >> 6) - a.local_blocks + 1);
+        c.sl   = a.short_list + (static_cast<std::int64_t>(b) * 2 + h) * a.short_stride + a.sink_blocks;
+        c.m    = min(a.short_blocks, max(0, l0 - a.sink_blocks));
+        c.base = max(l0, a.sink_blocks);
+    }
+    return c;
+}
+
+__device__ __forceinline__ int sp_cand_block(const SpCandMap& c, int j) {
+    if (c.sl == nullptr) return c.sink + j;
+    return j < c.m ? c.sl[j] : c.base + (j - c.m);
+}
 
 // Block ranges of one query tile (muse_sparse_attention.h, "Tiling").
 struct SpTile {
@@ -71,69 +103,39 @@ struct SpTile {
     int plast;
     int lb;    // first local block
     int sink;  // sink blocks [0, sink)
-    int ncand; // candidate blocks [sink_blocks, lb)
+    int ncand; // candidate blocks
     int k;     // selected candidates
 };
 
-__device__ __forceinline__ SpTile sp_tile(const SparseArgs& a, const std::int32_t* pos, int c0,
-                                          int ncols) {
+__device__ __forceinline__ SpTile sp_tile(const SparseArgs& a, const SpCandMap& map,
+                                          const std::int32_t* pos, int c0, int ncols) {
     SpTile t;
     t.pfirst = pos[c0];
     t.plast  = pos[c0 + ncols - 1];
     t.lb     = max(0, (t.pfirst >> 6) - a.local_blocks + 1);
     t.sink   = min(a.sink_blocks, t.lb);
-    t.ncand  = max(0, t.lb - a.sink_blocks);
+    t.ncand  = map.sl != nullptr ? map.m + max(0, t.lb - map.base) : max(0, t.lb - a.sink_blocks);
     t.k      = min(a.top_blocks, t.ncand);
     return t;
 }
 
-template <bool Fp16>
-__device__ __forceinline__ void mma_16816(float (&c)[4], const std::uint32_t (&a)[4],
-                                          std::uint32_t b0, std::uint32_t b1) {
-    if constexpr (Fp16) {
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-    } else {
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-    }
-}
-
-__device__ __forceinline__ void ldmatrix_x4_trans(std::uint32_t (&r)[4], const void* smem) {
-    const auto addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(addr));
-}
-
-__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, int src_bytes) {
-    const auto addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 :
-                 : "r"(addr), "l"(gmem), "r"(src_bytes));
-}
-
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n"); }
-
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n"); }
-
-__device__ __forceinline__ std::uint32_t pack_bf16(float lo, float hi) {
-    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-    return *reinterpret_cast<const std::uint32_t*>(&v);
-}
-
-__device__ __forceinline__ std::uint32_t pack_f16(float lo, float hi) {
-    const __half2 v = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<const std::uint32_t*>(&v);
-}
-
-template <bool Fp16>
-__device__ __forceinline__ std::uint32_t pack_operand(float lo, float hi) {
-    return Fp16 ? pack_f16(lo, hi) : pack_bf16(lo, hi);
+// The exact kernel's argument block for its epilogue and reduce kernel (same partial layout).
+__host__ __device__ inline MuseAttnArgs sp_exact_args(const SparseArgs& a) {
+    MuseAttnArgs e{};
+    e.q          = a.q;
+    e.gate       = a.gate;
+    e.positions  = a.positions;
+    e.rows       = a.rows;
+    e.kv         = a.kv;
+    e.tokens     = a.tokens;
+    e.window     = 0;
+    e.nsplit     = a.nsplit;
+    e.scale_log2 = a.scale_log2;
+    e.ws_acc     = a.ws_acc;
+    e.ws_m       = a.ws_m;
+    e.ws_l       = a.ws_l;
+    e.out        = a.out;
+    return e;
 }
 
 // ================================ key summary update ==========================================
@@ -192,9 +194,30 @@ __launch_bounds__(128) __global__ void sp_summary_kernel(SummaryArgs a) {
 }
 
 // ==================================== block scores ============================================
+// One CTA scores the rows of one query tile: NW m-tiles (one per warp, 16 rows each), the
+// 16 query heads of NW evenly spaced columns of the tile (every column of an attend tile; 16
+// columns of the whole call for the shortlist pass, whose "tile" is the call).
+template <int NW>
+struct SpScoreShape {
+    static constexpr int kRows    = 16 * NW;
+    static constexpr int kThreads = 32 * NW;
+    static constexpr std::size_t kQBytes     = static_cast<std::size_t>(kRows) * kSumLd * 2;
+    static constexpr std::size_t kStageBytes = 16u * kSumLd * 2;
+    static constexpr std::size_t kSmem =
+        kQBytes + 2 * kStageBytes + 2 * kRows * sizeof(float); // lse + per-warp column sums
+};
+
+// Query column of m-tile `m` of a score tile (-1: the call has no such column).
+template <int NW>
+__device__ __forceinline__ int sp_score_column(const SparseArgs& a, int tile, int m) {
+    const int col = tile * a.tile_columns + m * (a.tile_columns / NW);
+    return col < a.tokens ? col : -1;
+}
+
 template <int Threads>
-__device__ __forceinline__ void sp_issue_summary(const SparseArgs& a, int row, int head, int key0,
-                                                 int key_end, __half* __restrict__ dst, int tid) {
+__device__ __forceinline__ void sp_issue_summary(const SparseArgs& a, const SpCandMap& map, int row,
+                                                 int head, int key0, int key_end,
+                                                 __half* __restrict__ dst, int tid) {
 #pragma unroll 4
     for (int task = tid; task < 16 * 16; task += Threads) {
         const int key    = task >> 4;
@@ -203,7 +226,7 @@ __device__ __forceinline__ void sp_issue_summary(const SparseArgs& a, int row, i
         const bool valid = s < key_end;
         const __half* src = a.summary;
         if (valid) {
-            const int blk  = a.sink_blocks + (s >> a.sub_shift);
+            const int blk  = sp_cand_block(map, s >> a.sub_shift);
             const int sub  = s & ((1 << a.sub_shift) - 1);
             const int page = a.kv.block_tables[blk + static_cast<std::int64_t>(a.kv.table_stride) * row];
             src = a.summary +
@@ -216,20 +239,18 @@ __device__ __forceinline__ void sp_issue_summary(const SparseArgs& a, int row, i
 }
 
 // Pass 1 writes per-row (max, sum) partials of exp2(u) over this CTA's candidate range; pass 2
-// recomputes u and writes score[block] = sum_rows exp2(u - lse_row).
+// recomputes u and writes score[candidate] = sum_rows exp2(u - lse_row).
 // grid: x = query tile, y = candidate split, z = batch*2 + kv head.
-template <int QT, int Pass>
-__launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_score_kernel(SparseArgs a) {
-    using Shape           = SpShape<QT>;
+template <int NW, int Pass>
+__launch_bounds__(SpScoreShape<NW>::kThreads) __global__ void sp_score_kernel(SparseArgs a) {
+    using Shape           = SpScoreShape<NW>;
     constexpr int Rows    = Shape::kRows;
     constexpr int Threads = Shape::kThreads;
-    constexpr int MT      = Shape::kMTiles;
-    constexpr int Warps   = Shape::kWarps;
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto* Qs     = reinterpret_cast<__half*>(smem_raw);
-    auto* stage  = reinterpret_cast<__half*>(smem_raw + Shape::kScoreQBytes);
-    auto* lse    = reinterpret_cast<float*>(smem_raw + Shape::kScoreQBytes + 2 * Shape::kScoreStageBytes);
+    auto* stage  = reinterpret_cast<__half*>(smem_raw + Shape::kQBytes);
+    auto* lse    = reinterpret_cast<float*>(smem_raw + Shape::kQBytes + 2 * Shape::kStageBytes);
     auto* colbuf = lse + Rows;
     (void)lse;
     (void)colbuf;
@@ -244,10 +265,10 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_score_kernel(SparseA
     const int b     = blockIdx.z >> 1;
     const int h     = blockIdx.z & 1;
     const int T     = a.tokens;
-    const int c0    = tile * QT;
-    const int ncols = min(QT, T - c0);
+    const int c0    = tile * a.tile_columns;
     const std::int32_t* pos = a.positions + static_cast<std::int64_t>(T) * b;
-    const SpTile tr         = sp_tile(a, pos, c0, ncols);
+    const SpCandMap map     = sp_cand_map(a, pos, b, h);
+    const SpTile tr         = sp_tile(a, map, pos, c0, min(a.tile_columns, T - c0));
     if (tr.ncand <= a.top_blocks) return; // every candidate is selected: no scores needed
     const int lane_row      = a.rows[b];
     const std::int64_t part = (static_cast<std::int64_t>(b) * gridDim.x + tile) * 2 + h;
@@ -257,6 +278,8 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_score_kernel(SparseA
     const int range_begin   = split * chunk;
     const int range_end     = min(range_begin + chunk, nkeys);
     const int n_iter        = range_end > range_begin ? (range_end - range_begin + 15) / 16 : 0;
+    const bool row_ok       = sp_score_column<NW>(a, tile, warp) >= 0;
+    const int my_end        = row_ok ? range_end : 0;
 
     if constexpr (Pass == 2) {
         if (n_iter == 0) return;
@@ -266,19 +289,19 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_score_kernel(SparseA
             float l = 0.0F;
             for (int s = 0; s < S; ++s) {
                 const float ms = a.row_m[(part * S + s) * Rows + tid];
-                if (ms != -CUDART_INF_F) l += a.row_l[(part * S + s) * Rows + tid] * exp2f(ms - m);
+                if (ms != -CUDART_INF_F) l += a.row_l[(part * S + s) * Rows + tid] * muse_ex2(ms - m);
             }
             lse[tid] = (m == -CUDART_INF_F || !(l > 0.0F)) ? CUDART_INF_F : m + log2f(l);
         }
     }
 
-    // Query tile -> FP16 rows.
+    // Query rows -> FP16.
     for (int task = tid; task < Rows * 16; task += Threads) {
         const int r   = task >> 4;
         const int cc  = task & 15;
-        const int col = c0 + (r >> 4);
+        const int col = sp_score_column<NW>(a, tile, r >> 4);
         uint4 value   = make_uint4(0, 0, 0, 0);
-        if (col < T) {
+        if (col >= 0) {
             const int head         = h * 16 + (r & 15);
             const std::int64_t idx = (static_cast<std::int64_t>(b) * T + col) * 32 + head;
             const uint4 raw = *reinterpret_cast<const uint4*>(a.q + idx * 128 + cc * 8);
@@ -294,124 +317,98 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_score_kernel(SparseA
         *reinterpret_cast<uint4*>(Qs + r * kSumLd + cc * 8) = value;
     }
 
-    bool row_ok[MT];
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) row_ok[mt] = c0 + warp * MT + mt < T;
-
-    float m_run[MT][2];
-    float l_run[MT][2];
-    float lse_r[MT][2];
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-        m_run[mt][0] = m_run[mt][1] = -CUDART_INF_F;
-        l_run[mt][0] = l_run[mt][1] = 0.0F;
-        lse_r[mt][0] = lse_r[mt][1] = CUDART_INF_F;
-    }
+    float m_run[2] = {-CUDART_INF_F, -CUDART_INF_F};
+    float l_run[2] = {0.0F, 0.0F};
+    float lse_r[2] = {CUDART_INF_F, CUDART_INF_F};
 
     if (n_iter > 0) {
-        sp_issue_summary<Threads>(a, lane_row, h, range_begin, range_end, stage, tid);
+        sp_issue_summary<Threads>(a, map, lane_row, h, range_begin, range_end, stage, tid);
         cp_async_commit();
     }
 
+    // The query A fragments are loop invariant: keep them in registers.
+    __syncthreads();
+    std::uint32_t af[8][4];
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const __half* qrow = Qs + (warp * 16 + g) * kSumLd + ks * 16 + 2 * tig;
+        af[ks][0] = *reinterpret_cast<const std::uint32_t*>(qrow);
+        af[ks][1] = *reinterpret_cast<const std::uint32_t*>(qrow + 8 * kSumLd);
+        af[ks][2] = *reinterpret_cast<const std::uint32_t*>(qrow + 8);
+        af[ks][3] = *reinterpret_cast<const std::uint32_t*>(qrow + 8 * kSumLd + 8);
+    }
+    if constexpr (Pass == 2) {
+        lse_r[0] = lse[warp * 16 + g];
+        lse_r[1] = lse[warp * 16 + g + 8];
+    }
+
     for (int it = 0; it < n_iter; ++it) {
-        const int kb       = range_begin + it * 16;
-        const __half* Ks   = stage + (it & 1) * 16 * kSumLd;
+        const int kb     = range_begin + it * 16;
+        const __half* Ks = stage + (it & 1) * 16 * kSumLd;
         cp_async_wait_all();
         __syncthreads();
         if (it + 1 < n_iter) {
-            sp_issue_summary<Threads>(a, lane_row, h, kb + 16, range_end,
+            sp_issue_summary<Threads>(a, map, lane_row, h, kb + 16, range_end,
                                       stage + ((it + 1) & 1) * 16 * kSumLd, tid);
             cp_async_commit();
         }
-        if constexpr (Pass == 2) {
-            if (it == 0) {
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-                    for (int half = 0; half < 2; ++half)
-                        lse_r[mt][half] = lse[(warp * MT + mt) * 16 + g + 8 * half];
-            }
-        }
 
-        float s[MT][2][4];
+        float s[2][4];
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt)
+        for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
-            for (int nt = 0; nt < 2; ++nt)
+            for (int e = 0; e < 4; ++e) s[nt][e] = 0.0F;
+        if (kb < my_end) {
 #pragma unroll
-                for (int e = 0; e < 4; ++e) s[mt][nt][e] = 0.0F;
+            for (int ks = 0; ks < 8; ++ks) {
 #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            std::uint32_t af[MT][4];
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                const __half* qrow = Qs + ((warp * MT + mt) * 16 + g) * kSumLd + ks * 16 + 2 * tig;
-                af[mt][0] = *reinterpret_cast<const std::uint32_t*>(qrow);
-                af[mt][1] = *reinterpret_cast<const std::uint32_t*>(qrow + 8 * kSumLd);
-                af[mt][2] = *reinterpret_cast<const std::uint32_t*>(qrow + 8);
-                af[mt][3] = *reinterpret_cast<const std::uint32_t*>(qrow + 8 * kSumLd + 8);
-            }
-#pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-                const __half* krow = Ks + (nt * 8 + g) * kSumLd + ks * 16 + 2 * tig;
-                const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(krow);
-                const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(krow + 8);
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt) mma_16816<true>(s[mt][nt], af[mt], b0, b1);
-            }
-        }
-
-        float colsum[2][2] = {{0.0F, 0.0F}, {0.0F, 0.0F}};
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            float mx[2] = {-CUDART_INF_F, -CUDART_INF_F};
-#pragma unroll
-            for (int nt = 0; nt < 2; ++nt)
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const bool ok = kb + nt * 8 + 2 * tig + j < range_end && row_ok[mt];
-#pragma unroll
-                    for (int half = 0; half < 2; ++half) {
-                        const float v = ok ? s[mt][nt][half * 2 + j] * a.scale_log2 : -CUDART_INF_F;
-                        s[mt][nt][half * 2 + j] = v;
-                        mx[half]                = fmaxf(mx[half], v);
-                    }
+                for (int nt = 0; nt < 2; ++nt) {
+                    const __half* krow = Ks + (nt * 8 + g) * kSumLd + ks * 16 + 2 * tig;
+                    const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(krow);
+                    const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(krow + 8);
+                    mma_16816<true>(s[nt], af[ks], b0, b1);
                 }
-            if constexpr (Pass == 1) {
+            }
+        }
+
+        float mx[2] = {-CUDART_INF_F, -CUDART_INF_F};
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const bool ok = kb + nt * 8 + 2 * tig + j < my_end;
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
-                    mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 1));
-                    mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 2));
-                    const float m_new = fmaxf(m_run[mt][half], mx[half]);
-                    const float alpha =
-                        m_new == -CUDART_INF_F ? 1.0F : exp2f(m_run[mt][half] - m_new);
-                    m_run[mt][half] = m_new;
-                    float lsum      = 0.0F;
-#pragma unroll
-                    for (int nt = 0; nt < 2; ++nt)
-#pragma unroll
-                        for (int j = 0; j < 2; ++j) {
-                            const float v = s[mt][nt][half * 2 + j];
-                            lsum += m_new == -CUDART_INF_F ? 0.0F : exp2f(v - m_new);
-                        }
-                    l_run[mt][half] = l_run[mt][half] * alpha + lsum;
+                    const float v       = ok ? s[nt][half * 2 + j] * a.scale_log2 : -CUDART_INF_F;
+                    s[nt][half * 2 + j] = v;
+                    mx[half]            = fmaxf(mx[half], v);
                 }
-            } else {
+            }
+        if constexpr (Pass == 1) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 1));
+                mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 2));
+                const float m_old = m_run[half];
+                const float m_new = fmaxf(m_old, mx[half]);
+                const float alpha = m_new > m_old ? muse_ex2(m_old - m_new) : 1.0F;
+                m_run[half]       = m_new;
+                float lsum        = 0.0F;
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
-                    for (int j = 0; j < 2; ++j)
-#pragma unroll
-                        for (int half = 0; half < 2; ++half)
-                            colsum[nt][j] += exp2f(s[mt][nt][half * 2 + j] - lse_r[mt][half]);
+                    for (int j = 0; j < 2; ++j) {
+                        const float v = s[nt][half * 2 + j];
+                        lsum += m_new == -CUDART_INF_F ? 0.0F : muse_ex2(v - m_new);
+                    }
+                l_run[half] = l_run[half] * alpha + lsum;
             }
-        }
-        if constexpr (Pass == 2) {
+        } else {
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    float v = colsum[nt][j];
+                    float v = muse_ex2(s[nt][j] - lse_r[0]) + muse_ex2(s[nt][2 + j] - lse_r[1]);
                     v += __shfl_xor_sync(0xffffffffu, v, 4);
                     v += __shfl_xor_sync(0xffffffffu, v, 8);
                     v += __shfl_xor_sync(0xffffffffu, v, 16);
@@ -423,8 +420,8 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_score_kernel(SparseA
                 const int key = kb + tid * sub;
                 if (key < range_end) {
                     float total = 0.0F;
-                    for (int w = 0; w < Warps; ++w)
-                        for (int i = 0; i < sub; ++i) total += colbuf[w * 16 + tid * sub + i];
+                    for (int w = 0; w < NW; ++w)
+                        for (int k = 0; k < sub; ++k) total += colbuf[w * 16 + tid * sub + k];
                     a.scores[part * a.max_cand + (key >> a.sub_shift)] = total;
                 }
             }
@@ -433,29 +430,51 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_score_kernel(SparseA
 
     if constexpr (Pass == 1) {
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                float l = l_run[mt][half];
-                l += __shfl_xor_sync(0xffffffffu, l, 1);
-                l += __shfl_xor_sync(0xffffffffu, l, 2);
-                if (tig == 0) {
-                    const int rl = (warp * MT + mt) * 16 + g + 8 * half;
-                    a.row_m[(part * S + split) * Rows + rl] = m_run[mt][half];
-                    a.row_l[(part * S + split) * Rows + rl] = l;
-                }
+        for (int half = 0; half < 2; ++half) {
+            float l = l_run[half];
+            l += __shfl_xor_sync(0xffffffffu, l, 1);
+            l += __shfl_xor_sync(0xffffffffu, l, 2);
+            if (tig == 0) {
+                const std::int64_t rl = (part * S + split) * Rows + warp * 16 + g + 8 * half;
+                a.row_m[rl] = m_run[half];
+                a.row_l[rl] = l;
             }
+        }
     }
 }
 
 // ================================ top-k and block list ========================================
+constexpr int kSelCache = 8; // candidates per thread kept in registers (n <= 2048)
+
+// Exclusive prefix sum of v over a 256-thread block; `total` receives the sum over the block.
+// warp_sums: 8 shared ints owned by this call.
+__device__ __forceinline__ int sp_block_exclusive_scan(int v, int* warp_sums, int& total) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    int x          = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, off);
+        if (lane >= off) x += y;
+    }
+    if (lane == 31) warp_sums[warp] = x;
+    __syncthreads();
+    int base = 0;
+    total    = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int s = warp_sums[i];
+        base += i < warp ? s : 0;
+        total += s;
+    }
+    return base + x - v;
+}
+
 // grid: x = query tile, y = kv head, z = batch; block: 256 threads.
 __launch_bounds__(256) __global__ void sp_select_kernel(SparseArgs a) {
-    __shared__ int red[8];
-    __shared__ int seg_gt[256];
-    __shared__ int seg_eq[256];
-    __shared__ int seg_off[256];
-    __shared__ int seg_take[256];
+    __shared__ int red[16];
+    __shared__ int scan_gt[8];
+    __shared__ int scan_eq[8];
     const int tid   = threadIdx.x;
     const int tile  = blockIdx.x;
     const int h     = blockIdx.y;
@@ -465,13 +484,15 @@ __launch_bounds__(256) __global__ void sp_select_kernel(SparseArgs a) {
     const int c0    = tile * QT;
     const int ncols = min(QT, T - c0);
     const std::int32_t* pos = a.positions + static_cast<std::int64_t>(T) * b;
-    const SpTile tr         = sp_tile(a, pos, c0, ncols);
+    const SpCandMap map     = sp_cand_map(a, pos, b, h);
+    const SpTile tr         = sp_tile(a, map, pos, c0, ncols);
     const std::int64_t part = (static_cast<std::int64_t>(b) * gridDim.x + tile) * 2 + h;
     std::int32_t* list      = a.lists + part * a.list_stride;
     const int last_block    = tr.plast >> 6;
 
     if (tr.ncand <= a.top_blocks) {
-        // Exact: every block up to the query's.
+        // Every candidate is selected. A shortlist is longer than top_blocks, so here it holds
+        // every block of [sink, L): the tile attends every block up to the query's.
         for (int i = tid; i <= last_block; i += 256) list[i] = i;
         if (tid == 0) a.counts[part] = last_block + 1;
         return;
@@ -481,24 +502,44 @@ __launch_bounds__(256) __global__ void sp_select_kernel(SparseArgs a) {
     const int k = tr.k;
     const std::uint32_t* key = reinterpret_cast<const std::uint32_t*>(a.scores + part * a.max_cand);
 
-    // Largest threshold t with count(key >= t) >= k (scores are non-negative: bit order = value order).
+    // Up to kSelCache * 256 candidates (every shortlisted tile) stay in registers, strided
+    // (coalesced), for the threshold search.
+    const bool cached = n <= kSelCache * 256;
+    std::uint32_t reg[kSelCache];
+#pragma unroll
+    for (int j = 0; j < kSelCache; ++j) {
+        const int i = tid + 256 * j;
+        reg[j]      = cached && i < n ? key[i] & 0x7fffffffu : 0u;
+    }
+
+    // Largest threshold t with count(key >= t) >= k (scores are non-negative: bit order = value
+    // order). Padding keys are 0 and never reach a threshold >= 1. The warp totals alternate
+    // between two buffers, so one barrier per bit suffices.
     std::uint32_t t = 0;
     for (int bit = 30; bit >= 0; --bit) {
         const std::uint32_t cand = t | (1u << bit);
         int cnt = 0;
-        for (int i = tid; i < n; i += 256) cnt += (key[i] & 0x7fffffffu) >= cand ? 1 : 0;
+        if (cached) {
+#pragma unroll
+            for (int j = 0; j < kSelCache; ++j) cnt += reg[j] >= cand ? 1 : 0;
+        } else {
+            for (int i = tid; i < n; i += 256) cnt += (key[i] & 0x7fffffffu) >= cand ? 1 : 0;
+        }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, off);
-        if ((tid & 31) == 0) red[tid >> 5] = cnt;
+        int* buf = red + 8 * (bit & 1);
+        if ((tid & 31) == 0) buf[tid >> 5] = cnt;
         __syncthreads();
         int total = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) total += red[i];
-        __syncthreads();
+        for (int i = 0; i < 8; ++i) total += buf[i];
         if (total >= k) t = cand;
     }
 
-    // Ascending compaction: all keys > t, then the lowest-index keys == t.
+    // Ascending compaction: all keys > t, then the lowest-index keys == t. With exclusive
+    // prefixes P_gt, P_eq over the segments, a segment takes its first
+    // clamp(need - P_eq, 0, eq) equal keys (need = k - total_gt) and writes from
+    // P_gt + min(P_eq, need). Thread tid owns the contiguous segment [begin, end).
     const int seg   = (n + 255) / 256;
     const int begin = min(n, tid * seg);
     const int end   = min(n, begin + seg);
@@ -509,27 +550,15 @@ __launch_bounds__(256) __global__ void sp_select_kernel(SparseArgs a) {
         gt += v > t ? 1 : 0;
         eq += v == t ? 1 : 0;
     }
-    seg_gt[tid] = gt;
-    seg_eq[tid] = eq;
-    __syncthreads();
-    if (tid == 0) {
-        int total_gt = 0;
-        for (int i = 0; i < 256; ++i) total_gt += seg_gt[i];
-        int need = k - total_gt;
-        int off  = 0;
-        for (int i = 0; i < 256; ++i) {
-            const int take = min(seg_eq[i], max(need, 0));
-            seg_off[i]     = off;
-            seg_take[i]    = take;
-            need -= take;
-            off += seg_gt[i] + take;
-        }
-    }
-    __syncthreads();
+    int total_gt = 0;
+    int total_eq = 0;
+    const int pgt  = sp_block_exclusive_scan(gt, scan_gt, total_gt);
+    const int peq  = sp_block_exclusive_scan(eq, scan_eq, total_eq);
+    const int need = max(0, k - total_gt);
+    const int take = min(eq, max(0, need - peq));
     {
-        int out   = tr.sink + seg_off[tid];
+        int out   = tr.sink + pgt + min(peq, need);
         int taken = 0;
-        const int take = seg_take[tid];
         for (int i = begin; i < end; ++i) {
             const std::uint32_t v = key[i] & 0x7fffffffu;
             bool pick             = v > t;
@@ -537,7 +566,7 @@ __launch_bounds__(256) __global__ void sp_select_kernel(SparseArgs a) {
                 pick = true;
                 ++taken;
             }
-            if (pick) list[out++] = a.sink_blocks + i;
+            if (pick) list[out++] = sp_cand_block(map, i);
         }
     }
     for (int i = tid; i < tr.sink; i += 256) list[i] = i;
@@ -834,7 +863,7 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_attend_kernel(Sparse
                 mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 1));
                 mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], 2));
                 const float m_new = fmaxf(m_run[mt][half], mx[half]);
-                alpha[half]       = m_new == -CUDART_INF_F ? 1.0F : exp2f(m_run[mt][half] - m_new);
+                alpha[half]       = m_new == -CUDART_INF_F ? 1.0F : muse_ex2(m_run[mt][half] - m_new);
                 m_run[mt][half]   = m_new;
                 float lsum        = 0.0F;
 #pragma unroll
@@ -842,7 +871,7 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_attend_kernel(Sparse
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         float& v = s[mt][nt][half * 2 + j];
-                        v        = m_new == -CUDART_INF_F ? 0.0F : exp2f(v - m_new);
+                        v        = m_new == -CUDART_INF_F ? 0.0F : muse_ex2(v - m_new);
                         lsum += v;
                     }
                 l_run[mt][half] = l_run[mt][half] * alpha[half] + lsum;
@@ -884,145 +913,9 @@ __launch_bounds__(SpShape<QT>::kThreads) __global__ void sp_attend_kernel(Sparse
         cur = nxt;
     }
 
-    // ---- epilogue ----
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            float l = l_run[mt][half];
-            l += __shfl_xor_sync(0xffffffffu, l, 1);
-            l += __shfl_xor_sync(0xffffffffu, l, 2);
-            l_run[mt][half] = l;
-        }
-
-    if constexpr (Direct) {
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int col = c0 + warp * MT + mt;
-            if (col >= T) continue;
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int head  = h * 16 + g + 8 * half;
-                const float l   = l_run[mt][half];
-                const float inv = l > 0.0F ? 1.0F / l : 0.0F;
-                const std::int64_t base =
-                    ((static_cast<std::int64_t>(b) * T + col) * 32 + head) * 128;
-#pragma unroll
-                for (int nd = 0; nd < 16; ++nd) {
-                    const int d = nd * 8 + 2 * tig;
-                    const float2 gt = __bfloat1622float2(
-                        *reinterpret_cast<const __nv_bfloat162*>(a.gate + base + d));
-                    const float s0 = 1.0F / (1.0F + expf(-gt.x));
-                    const float s1 = 1.0F / (1.0F + expf(-gt.y));
-                    *reinterpret_cast<std::uint32_t*>(a.out + base + d) =
-                        pack_bf16(acc[mt][nd][half * 2] * inv * s0,
-                                  acc[mt][nd][half * 2 + 1] * inv * s1);
-                }
-            }
-        }
-    } else {
-        const std::int64_t wpart = part * a.nsplit + split;
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                const int rl = (warp * MT + mt) * 16 + g + 8 * half;
-                if (tig == 0) {
-                    a.ws_m[wpart * Rows + rl] = m_run[mt][half];
-                    a.ws_l[wpart * Rows + rl] = l_run[mt][half];
-                }
-                float* dst = a.ws_acc + (wpart * Rows + rl) * 128;
-#pragma unroll
-                for (int nd = 0; nd < 16; ++nd)
-                    *reinterpret_cast<float2*>(dst + nd * 8 + 2 * tig) =
-                        make_float2(acc[mt][nd][half * 2], acc[mt][nd][half * 2 + 1]);
-            }
-    }
-}
-
-// Merges the split partials of one (tile, kv head, batch, row) and applies the sigmoid gate.
-// grid: x = row within the tile, y = tile*2 + kv head, z = batch; block: 256 threads.
-template <int QT>
-__launch_bounds__(256) __global__ void sp_reduce_kernel(SparseArgs a) {
-    constexpr int Rows = 16 * QT;
-    __shared__ float weights[512];
-    __shared__ float red[8];
-    __shared__ float4 buf[8][32];
-    const int tid  = threadIdx.x;
-    const int r    = blockIdx.x;
-    const int tile = blockIdx.y >> 1;
-    const int h    = blockIdx.y & 1;
-    const int b    = blockIdx.z;
-    const int T    = a.tokens;
-    const int col  = tile * QT + (r >> 4);
-    if (col >= T) return;
-    const int ntiles = (T + QT - 1) / QT;
-    const std::int64_t part0 = ((static_cast<std::int64_t>(b) * ntiles + tile) * 2 + h) * a.nsplit;
-
-    float mloc = -CUDART_INF_F;
-    for (int s = tid; s < a.nsplit; s += 256) mloc = fmaxf(mloc, a.ws_m[(part0 + s) * Rows + r]);
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) mloc = fmaxf(mloc, __shfl_xor_sync(0xffffffffu, mloc, off));
-    if ((tid & 31) == 0) red[tid >> 5] = mloc;
-    __syncthreads();
-    float gm = red[0];
-#pragma unroll
-    for (int i = 1; i < 8; ++i) gm = fmaxf(gm, red[i]);
-    __syncthreads();
-
-    float lloc = 0.0F;
-    for (int s = tid; s < a.nsplit; s += 256) {
-        const float ms = a.ws_m[(part0 + s) * Rows + r];
-        const float w  = ms == -CUDART_INF_F ? 0.0F : exp2f(ms - gm);
-        weights[s]     = w;
-        lloc += a.ws_l[(part0 + s) * Rows + r] * w;
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) lloc += __shfl_xor_sync(0xffffffffu, lloc, off);
-    if ((tid & 31) == 0) red[tid >> 5] = lloc;
-    __syncthreads();
-    float den = 0.0F;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) den += red[i];
-
-    const int sub = tid >> 5;
-    const int dl  = tid & 31;
-    float4 v4     = make_float4(0.F, 0.F, 0.F, 0.F);
-    if (gm != -CUDART_INF_F) {
-        for (int s = sub; s < a.nsplit; s += 8) {
-            const float w  = weights[s];
-            const float4 x = *reinterpret_cast<const float4*>(
-                a.ws_acc + ((part0 + s) * Rows + r) * 128 + dl * 4);
-            v4.x += x.x * w;
-            v4.y += x.y * w;
-            v4.z += x.z * w;
-            v4.w += x.w * w;
-        }
-    }
-    buf[sub][dl] = v4;
-    __syncthreads();
-    if (sub == 0) {
-        float4 t = buf[0][dl];
-#pragma unroll
-        for (int i = 1; i < 8; ++i) {
-            t.x += buf[i][dl].x;
-            t.y += buf[i][dl].y;
-            t.z += buf[i][dl].z;
-            t.w += buf[i][dl].w;
-        }
-        const float inv = den > 0.0F ? 1.0F / den : 0.0F;
-        const int head  = h * 16 + (r & 15);
-        const std::int64_t idx = (((static_cast<std::int64_t>(b) * T + col) * 32 + head) * 128) + dl * 4;
-        const uint2 graw = *reinterpret_cast<const uint2*>(a.gate + idx);
-        const float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&graw.x));
-        const float2 g23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&graw.y));
-        const float s0 = 1.0F / (1.0F + expf(-g01.x)), s1 = 1.0F / (1.0F + expf(-g01.y));
-        const float s2 = 1.0F / (1.0F + expf(-g23.x)), s3 = 1.0F / (1.0F + expf(-g23.y));
-        uint2 o;
-        o.x = pack_bf16(t.x * inv * s0, t.y * inv * s1);
-        o.y = pack_bf16(t.z * inv * s2, t.w * inv * s3);
-        *reinterpret_cast<uint2*>(a.out + idx) = o;
-    }
+    const MuseAttnArgs ea = sp_exact_args(a);
+    muse_attention_epilogue<QT, MT, Direct>(ea, acc, m_run, l_run, b, h, tile, split, c0, warp, g,
+                                            tig);
 }
 
 } // namespace ninfer::ops::detail::sparse

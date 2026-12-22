@@ -52,6 +52,8 @@ void require_paged(const char* op, const MuseKvCacheView& c, const Tensor& summa
 void require_selection(const char* op, const MuseSparseSelection& s) {
     const auto tc = s.tile_columns;
     if (s.top_blocks < 1 || s.local_blocks < 1 || (tc != 1 && tc != 2 && tc != 4 && tc != 8) ||
+        s.shortlist_blocks > (1U << 18) ||
+        (s.shortlist_blocks != 0 && s.shortlist_blocks <= s.top_blocks) ||
         s.top_blocks > (1U << 18) || s.sink_blocks > (1U << 18) || s.local_blocks > (1U << 18)) {
         fail(op, "invalid selection");
     }
@@ -61,7 +63,8 @@ std::size_t up(std::size_t n) { return (n + 255) / 256 * 256; }
 
 std::size_t workspace_total(const detail::MuseSparseWorkspace& ws) {
     return 2 * up(ws.row_bytes) + up(ws.score_bytes) + up(ws.list_bytes) + up(ws.count_bytes) +
-           up(ws.acc_bytes) + 2 * up(ws.m_bytes);
+           up(ws.acc_bytes) + 2 * up(ws.m_bytes) + 2 * up(ws.short_row_bytes) +
+           up(ws.short_score_bytes) + up(ws.short_list_bytes) + up(ws.short_count_bytes);
 }
 
 } // namespace
@@ -141,6 +144,15 @@ void muse_sparse_attention(const Tensor& q, const Tensor& gate, const Tensor& po
         launch.ws_acc = static_cast<float*>(workspace.alloc_bytes(ws.acc_bytes).data);
         launch.ws_m   = static_cast<float*>(workspace.alloc_bytes(ws.m_bytes).data);
         launch.ws_l   = static_cast<float*>(workspace.alloc_bytes(ws.m_bytes).data);
+    }
+    if (plan.short_blocks > 0) {
+        launch.short_row_m  = static_cast<float*>(workspace.alloc_bytes(ws.short_row_bytes).data);
+        launch.short_row_l  = static_cast<float*>(workspace.alloc_bytes(ws.short_row_bytes).data);
+        launch.short_scores = static_cast<float*>(workspace.alloc_bytes(ws.short_score_bytes).data);
+        launch.short_lists =
+            static_cast<std::int32_t*>(workspace.alloc_bytes(ws.short_list_bytes).data);
+        launch.short_counts =
+            static_cast<std::int32_t*>(workspace.alloc_bytes(ws.short_count_bytes).data);
     }
     launch.out = &out;
     detail::muse_sparse_attention_launch(launch, stream);

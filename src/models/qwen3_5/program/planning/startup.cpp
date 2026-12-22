@@ -971,11 +971,13 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                 g.local_blocks < 1 || g.local_blocks > limit ||
                 (g.tile_columns != 1 && g.tile_columns != 2 && g.tile_columns != 4 &&
                  g.tile_columns != 8) ||
-                (g.summary_tokens != 16 && g.summary_tokens != 32 && g.summary_tokens != 64)) {
+                (g.summary_tokens != 16 && g.summary_tokens != 32 && g.summary_tokens != 64) ||
+                (g.shortlist_blocks != 0 &&
+                 (g.shortlist_blocks <= g.top_blocks || g.shortlist_blocks > limit))) {
                 throw std::invalid_argument(
                     "sparse global attention: top_blocks in [1,262144], sink_blocks <= 262144, "
-                    "local_blocks in [1,262144], tile_columns in {1,2,4,8} and summary_tokens in "
-                    "{16,32,64} are required");
+                    "local_blocks in [1,262144], tile_columns in {1,2,4,8}, summary_tokens in "
+                    "{16,32,64} and shortlist_blocks 0 or in (top_blocks,262144] are required");
             }
         }
     } else if (options.global_attention.sparse()) {
