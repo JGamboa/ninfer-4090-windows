@@ -89,10 +89,12 @@ to `sum_k W[n,k] x[k,t]`.
   256-weight group per stage in shared memory: 128 bytes of A per row and 256 bytes of B per token
   (A unit index XOR 4 on odd rows, B unit index XOR 1 on odd rows, so the LDS.128 fragment reads
   are bank-conflict free), plus the group's scale/offset words and group sums (4-byte cp.async,
-  two slots). The INT32 group accumulators are seeded with the bit pattern of 1.5*2^23
-  (`0x4B400000`); the group sum is bounded by 256*15*127 < 2^22, so the accumulator reinterpreted
-  as FP32 is exactly `1.5*2^23 + sum` and the fold needs no INT->FP conversion (one FADD removes
-  the constant, then `f += scale * (acc + offset * group_sum)`).
+  two slots). The INT32 group accumulators restart from zero and the fold is
+  `f += scale * (float(acc) + offset * group_sum)`: one I2FP (exact, the sum is below 2^24) and two
+  FFMA per accumulator. On sm_89 every FMA-pipe instruction (FFMA, FADD, FMUL, IMAD) takes issue
+  time from the INT8 MMAs while I2FP and the integer ALU (LOP3, IADD3) barely do (see the
+  instruction-cost table below), so this replaced the former bias seed `0x4B400000` (accumulator
+  read as the FP32 `1.5*2^23 + sum`), whose bias removal was an FADD.
 
   A warp walks a group as 8 passes (one 16-row tile over one 128-weight chunk: 16 MMAs fed from
   registers). The two A vectors of the next pass are loaded at the start of the current one and
@@ -112,7 +114,7 @@ to `sum_k W[n,k] x[k,t]`.
   and every flag of a pass is a compile-time constant, with the first/last groups peeled off the
   loop (a run-time `fold` or `last group` test splits the group into basic blocks and predicates
   the MMAs). Operand addresses are 32-bit byte offsets from the plane bases, one register each
-  instead of a spilled 64-bit pointer per copy. 245 registers, no spills, 98 KB shared memory,
+  instead of a spilled 64-bit pointer per copy. 254 registers, no spills, 98 KB shared memory,
   one CTA per SM.
 
   A partial last row or token tile is shifted back inside the extent and stores only its own
@@ -242,7 +244,8 @@ development; the table is from an idle-GPU run (8% utilization at start).
 * Where the rest goes (standalone harness, gate/up `T=2048`, pure-MMA roof 680 TOPS with 8
   warps): the kernel without its cp.async copies runs at 560, without the barrier and its wait
   at 538, against 489 with both; three FFMA per MMA cost the roof 11% by themselves (an FFMA
-  takes pipe time, I2F/FADD and one LDS.128 per four MMAs do not), which is why the fold is kept
+  takes pipe time; one LDS.128 per four MMAs does not; FADD does too, see the instruction-cost
+  table below), which is why the fold is kept
   in one block per pass instead of being interleaved. ncu: L2 at 60% of its peak throughput, so
   the kernel is not L2 bound; the tensor pipe is about 70% busy.
 * Copy schedule (2026-12-21, RTX 4090, `T=2048`, interleaved A/B of two binaries, two rounds,
@@ -267,9 +270,33 @@ development; the table is from an idle-GPU run (8% utilization at start).
   64 MMAs then a block of N FFMA per warp, half the warps phase-shifted or not) gives 641 / 601 /
   515 / 447 TOPS for N = 64 / 128 / 256 / 512 independently of the shift and of 4, 8 or 16 warps:
   FP32 instructions do not overlap the INT8 MMAs of other warps on the same SM sub-partition, so
-  the fold costs its FP instruction count (3 per accumulator per group, the minimum that keeps the
-  magic-number subtraction exact) wherever it is placed. Accumulator reuse is not a limit: one
-  warp per sub-partition reaches 676 TOPS cycling over 2 accumulators (452 with 1).
+  the fold costs its FP instruction count wherever it is placed. Accumulator reuse is not a limit:
+  one warp per sub-partition reaches 676 TOPS cycling over 2 accumulators (452 with 1).
+* Instruction cost next to INT8 MMAs (2026-12-22, microbenchmark: 8 warps, 16 independent
+  accumulator tiles, independent destinations; pure MMA 678 TOPS). TOPS with 1 / 2 / 4 extra
+  instructions per MMA: FFMA 655 / 616 / 545, FADD 651 / 610 / 545, FMUL 650 / 609 / 545 (FADD and
+  FMUL with an immediate 655 / 632 / 560), IMAD 654 / 626 / 602, IADD3 680 / 665 / 660, LOP3
+  680 / 646 / 648; I2FP + LOP3 664 / 638 / 604 and I2FP + FFMA 647 / 604 / 549, i.e. an I2FP costs
+  about a quarter of an FADD. The earlier reading "FADD and I2F are free" was an artifact of a
+  harness with dependent FP chains and dead conversions.
+* Fold with I2FP instead of the bias seed (same session, interleaved A/B of two binaries, two
+  rounds, TOPS before -> after at `T=512 / 1024 / 2048`): q_proj 364/436/486 -> 371/447/496,
+  attention parent 386/447/482 -> 391/453/489, o_proj 313/397/439 -> 317/399/448, gate/up
+  456/485/507 -> 464/495/515, down 381/485/507 -> 388/492/518 (+1..+3%; FLOP-weighted at
+  `T=2048` 496 -> 505). The hot loop goes from 128 FFMA + 64 FADD to 128 FFMA + 64 I2FP per 128
+  MMAs, 254 registers, no spills; results are bit-identical in exact arithmetic (`acc - bias` and
+  `float(acc)` are the same exact value).
+* What is left of the fold (same session): the kernel with the fold removed (results wrong,
+  timing only) runs at 529 / 524 / 476 / 557 / 556 TOPS on the five shapes at `T=2048`, +6..+8%
+  over the I2FP fold, so even a free fold leaves the kernel below 560 and the remaining ~18% to the
+  678 roof lies outside it (copies and barrier, nibble split, address IMADs, prologue/epilogue,
+  waves). Two FFMA per accumulator is the floor for the exact formula: the offset term
+  `offset * group_sum` is unique per (row, token), and computing it once per tile on tensor cores
+  (split BF16/TF32 products over the groups) costs 8..12% of the MMA time, more than its FFMAs.
+  Measured and not kept: a zero seed as a constant (`RZ`: 35 local stores in the kernel), a seed depending on the
+  converted sum or on the offset-adjusted sum so that the scaling FFMAs leave the restart chain
+  (both spill), and `u = fma(scale, acc, -scale*1.5*2^23)` with a precomputed `scale*offset`
+  (exact products, but 16 more FMULs per group and the same FFMA count).
 * Per-CTA fixed cost (16384-row shapes, 16 integer waves, `T=2048`): 421 / 467 / 491 / 490 / 494
   TOPS at K = 2048 / 4096 / 6656 / 13312 / 19968, so a persistent or stream-K kernel could recover
   at most about 1% at K=6656 and about 5% on o_proj (K=4096); not done.

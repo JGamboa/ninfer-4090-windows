@@ -417,11 +417,10 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
         for (int nt = 0; nt < NT; ++nt) { bv[nt][v] = ld_shared(addr + static_cast<unsigned>(nt * 8 * 256)); }
     };
 
-    // The group sum is bounded by 256 * 15 * 127 < 2^22, so seeding the integer accumulators with
-    // the bit pattern of 1.5 * 2^23 makes each of them the exact float 1.5 * 2^23 + sum: the fold
-    // needs no int->float conversion (a quarter-rate instruction) and only one FADD.
-    constexpr int kMagicBits = 0x4B400000;
-    constexpr float kMagic   = 12582912.0F;
+    // The integer accumulators restart from zero; the fold converts each with I2FP (exact: the
+    // group sum is bounded by 256 * 15 * 127 < 2^24). On sm_89 every FP32 instruction (FFMA, FADD,
+    // FMUL) and IMAD takes issue time from the INT8 MMAs, while I2FP and the integer ALU barely do,
+    // so the fold is two FFMAs per accumulator (no FADD removing a magic-number bias).
     float f[MT][NT][4];
     int acc[MT][NT][4];
 #pragma unroll
@@ -431,7 +430,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 f[mt][nt][e]   = 0.0F;
-                acc[mt][nt][e] = kMagicBits;
+                acc[mt][nt][e] = 0;
             }
 
     // Group 0 also runs the fold of its (absent) predecessor, on scale slot 1: zero words make
@@ -457,10 +456,10 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     load_b(1, smem_base + b_frag1);
 
     auto fold_tile = [&](int mt, int nt, float s0, float o0, float s1, float o1, float g0, float g1) {
-        f[mt][nt][0] += s0 * (__int_as_float(acc[mt][nt][0]) - kMagic + o0 * g0);
-        f[mt][nt][1] += s0 * (__int_as_float(acc[mt][nt][1]) - kMagic + o0 * g1);
-        f[mt][nt][2] += s1 * (__int_as_float(acc[mt][nt][2]) - kMagic + o1 * g0);
-        f[mt][nt][3] += s1 * (__int_as_float(acc[mt][nt][3]) - kMagic + o1 * g1);
+        f[mt][nt][0] += s0 * (static_cast<float>(acc[mt][nt][0]) + o0 * g0);
+        f[mt][nt][1] += s0 * (static_cast<float>(acc[mt][nt][1]) + o0 * g1);
+        f[mt][nt][2] += s1 * (static_cast<float>(acc[mt][nt][2]) + o1 * g0);
+        f[mt][nt][3] += s1 * (static_cast<float>(acc[mt][nt][3]) + o1 * g1);
     };
     struct RowScale {
         float s0, o0, s1, o1;
@@ -521,13 +520,14 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
                 const unsigned b1  = bw[(j & 1) * 2 + 1];
                 if (fold && j == 0) {
                     fold_tile(mt, nt, rs.s0, rs.o0, rs.s1, rs.o1, gf[nt][0], gf[nt][1]);
-                    // The seed depends on the folded value, so the fold is scheduled before the
-                    // MMA that overwrites its accumulator; otherwise both accumulator generations
-                    // stay live and the kernel spills registers.
-                    const int c0 = (__float_as_int(f[mt][nt][0]) & opaque_zero) | kMagicBits;
-                    const int c1 = (__float_as_int(f[mt][nt][1]) & opaque_zero) | kMagicBits;
-                    const int c2 = (__float_as_int(f[mt][nt][2]) & opaque_zero) | kMagicBits;
-                    const int c3 = (__float_as_int(f[mt][nt][3]) & opaque_zero) | kMagicBits;
+                    // The zero seed depends on the folded value, so the whole fold is scheduled
+                    // before the MMA that overwrites its accumulator; otherwise both accumulator
+                    // generations stay live and the kernel spills registers (a constant seed, or a
+                    // seed taken from the converted sum or from the offset-adjusted sum, spills).
+                    const int c0 = __float_as_int(f[mt][nt][0]) & opaque_zero;
+                    const int c1 = __float_as_int(f[mt][nt][1]) & opaque_zero;
+                    const int c2 = __float_as_int(f[mt][nt][2]) & opaque_zero;
+                    const int c3 = __float_as_int(f[mt][nt][3]) & opaque_zero;
                     mma_s8_from(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3], a0, a1,
                                 a2, a3, b0, b1, c0, c1, c2, c3);
                 } else {
