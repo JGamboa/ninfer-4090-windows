@@ -378,9 +378,14 @@ struct TextCase {
     bool validation      = false;
 };
 
-std::vector<TextCase> text_cases(std::uint32_t chunk) {
+// The base grid separates the chunk, token and attention-pair terms at short contexts. Whole root
+// prefills from 16K tokens up to max_context then fix the long-context slope, which decides the
+// largest reuse savings: extrapolating it from the base grid multiplies its error by the context.
+constexpr std::uint32_t kFirstLongRootTokens = 16384;
+
+std::vector<TextCase> text_cases(std::uint32_t chunk, std::uint32_t max_context) {
     if (chunk < 8) { throw std::invalid_argument("prefill chunk is too small for calibration"); }
-    return {
+    std::vector<TextCase> cases{
         {.prefix = 0, .suffix = chunk / 8, .validation = false},
         {.prefix = 0, .suffix = chunk / 2, .validation = false},
         {.prefix = 0, .suffix = chunk, .validation = false},
@@ -394,6 +399,15 @@ std::vector<TextCase> text_cases(std::uint32_t chunk) {
         {.prefix = 2 * chunk, .suffix = 3 * chunk / 2, .validation = true},
         {.prefix = 6 * chunk, .suffix = chunk / 2, .validation = true},
     };
+    // A request also needs one output position.
+    for (std::uint64_t root = kFirstLongRootTokens; root < max_context; root *= 2U) {
+        cases.push_back({.suffix = static_cast<std::uint32_t>(root), .validation = false});
+        const std::uint64_t between = root + root / 2U;
+        if (between < max_context) {
+            cases.push_back({.suffix = static_cast<std::uint32_t>(between), .validation = true});
+        }
+    }
+    return cases;
 }
 
 std::uint64_t attention_pairs(std::uint32_t prefix, std::uint32_t suffix) {
@@ -446,8 +460,9 @@ PromptInput image_prompt(int dimension) {
 
 ArtifactProfile inspect_artifact(const std::filesystem::path& artifact_path) {
     const std::filesystem::path path = existing_input_path(artifact_path);
-    ninfer::artifact::Reader reader(path);
-    return ArtifactProfile{.path = path};
+    const ninfer::artifact::Reader reader(path);
+    return ArtifactProfile{.path       = path,
+                           .has_vision = reader.directory().components.contains("vision")};
 }
 
 TransferSuiteResult measure_context_transfers(const MeasurementOptions& options) {
@@ -465,7 +480,7 @@ TransferSuiteResult measure_context_transfers(const MeasurementOptions& options)
 
 PrefillSuiteResult measure_prefill(const ArtifactProfile& artifact,
                                    const MeasurementOptions& options) {
-    const std::vector<TextCase> cases = text_cases(options.prefill_chunk);
+    const std::vector<TextCase> cases = text_cases(options.prefill_chunk, options.max_context);
     std::uint32_t required_context    = 0;
     std::set<std::uint32_t> root_lengths;
     for (const TextCase& test : cases) {
@@ -477,9 +492,13 @@ PrefillSuiteResult measure_prefill(const ArtifactProfile& artifact,
         throw std::invalid_argument("prefill calibration grid requires max_context >= " +
                                     std::to_string(required_context));
     }
-    const std::vector<TokenId> corpus = load_corpus(options.corpus);
-    if (corpus.size() < required_context) {
-        throw std::invalid_argument("token corpus is shorter than the prefill calibration grid");
+    // Prefill work does not depend on the token values, so a corpus shorter than the longest root
+    // repeats.
+    std::vector<TokenId> corpus   = load_corpus(options.corpus);
+    const std::size_t corpus_size = corpus.size();
+    corpus.reserve(std::max<std::size_t>(corpus_size, required_context));
+    while (corpus.size() < required_context) {
+        corpus.push_back(corpus[corpus.size() - corpus_size]);
     }
 
     EngineOptions engine_options;
@@ -490,9 +509,10 @@ PrefillSuiteResult measure_prefill(const ArtifactProfile& artifact,
     engine_options.max_concurrency       = 1;
     engine_options.max_pending_requests  = 1;
     engine_options.prefill_chunk         = options.prefill_chunk;
-    engine_options.kv_cache              = KvCacheStorage::BFloat16;
+    engine_options.kv_cache              = options.kv_cache;
+    engine_options.global_attention      = options.global_attention;
     engine_options.speculative.backend   = SpeculativeBackend::None;
-    engine_options.enable_vision         = true;
+    engine_options.enable_vision         = artifact.has_vision;
     engine_options.use_cuda_graph        = true;
     engine_options.context_cache.enabled = false;
     engine_options.context_cache.host_state_slots       = 0;
@@ -556,6 +576,8 @@ PrefillSuiteResult measure_prefill(const ArtifactProfile& artifact,
             .timing          = summarize_samples(std::move(samples)),
         });
     }
+
+    if (!artifact.has_vision) { return result; }
 
     struct VisionCase {
         int dimension;

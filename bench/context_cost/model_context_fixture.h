@@ -20,6 +20,7 @@ enum class TransferDirection : std::uint8_t {
 
 struct ArtifactProfile {
     std::filesystem::path path;
+    bool has_vision = false;
 };
 
 struct MeasurementOptions {
@@ -28,9 +29,11 @@ struct MeasurementOptions {
     int device                  = 0;
     std::uint32_t max_context   = 8192;
     std::uint32_t prefill_chunk = 1024;
+    KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     int transfer_warmup         = 2;
     int transfer_repetitions    = 9;
     int prefill_repetitions     = 5;
+    GlobalAttentionOptions global_attention;
 };
 
 struct TransferMeasurement {

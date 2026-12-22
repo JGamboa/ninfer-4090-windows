@@ -308,18 +308,41 @@ void test_resolution_and_atomic_upserts() {
                    measured.model.prefill.token_ns_q32 == 375'800'765'711'778,
                "measured bindings did not select their compiled prefill cost");
 
-        // Muse Glimmer on the RTX 4090: a 213,600-token root prefill measured 72 s. The estimate
-        // decides whether reuse is worth a pressure plan, so it has to stay near the measurement.
-        const auto muse = ninfer::runtime::resolve_context_machine_cost({
-            .hardware_class    = "nvidia-geforce-rtx-4090-sm89",
-            .prefill_signature = "cd5eb984d7551c4f342ba3fa03bbf69384b63633e15e5d75259d83468b644cf2",
-        });
-        const std::uint64_t muse_root_ns = muse.model.prefill_ns(
-            ninfer::runtime::make_prefill_work(0, 213'600, 0, 0, 1024));
-        expect(muse.summary.prefill_source == ninfer::ContextCostPresetSource::CompiledDefault &&
-                   muse.summary.transfer_source == ninfer::ContextCostPresetSource::GenericDefault &&
-                   muse_root_ns > 65'000'000'000ULL && muse_root_ns < 80'000'000'000ULL,
-               "Muse Glimmer 4090 prefill cost does not match its measurement");
+        // Muse Glimmer on the RTX 4090, root prefill seconds measured with ninfer_bench outside the
+        // calibration. The estimate decides whether reuse is worth a pressure plan, so it has to
+        // stay near the measurement in both global-attention modes and at both prefill chunks.
+        struct MusePoint {
+            const char* signature;
+            std::uint32_t tokens;
+            std::uint32_t chunk;
+            double seconds;
+        };
+
+        constexpr const char* kMuseExact =
+            "cd5eb984d7551c4f342ba3fa03bbf69384b63633e15e5d75259d83468b644cf2";
+        constexpr const char* kMuseSparse =
+            "1f9e9877ce9eec62aca03c161cb4a255422326a897376045754d1e8c78c88197";
+        for (const MusePoint& point : std::array{
+                 MusePoint{kMuseExact, 16'384, 2048, 2.26},
+                 MusePoint{kMuseExact, 65'536, 1024, 11.76},
+                 MusePoint{kMuseExact, 196'608, 2048, 49.48},
+                 MusePoint{kMuseSparse, 16'384, 2048, 2.25},
+                 MusePoint{kMuseSparse, 65'536, 1024, 10.01},
+                 MusePoint{kMuseSparse, 196'608, 2048, 28.24},
+             }) {
+            const auto muse = ninfer::runtime::resolve_context_machine_cost({
+                .hardware_class    = "nvidia-geforce-rtx-4090-sm89",
+                .prefill_signature = point.signature,
+            });
+            const auto work =
+                ninfer::runtime::make_prefill_work(0, point.tokens, 0, 0, point.chunk);
+            const double predicted = static_cast<double>(muse.model.prefill_ns(work)) / 1.0e9;
+            using Source           = ninfer::ContextCostPresetSource;
+            expect(muse.summary.prefill_source == Source::CompiledDefault &&
+                       muse.summary.transfer_source == Source::GenericDefault &&
+                       predicted > 0.88 * point.seconds && predicted < 1.12 * point.seconds,
+                   "Muse Glimmer 4090 prefill cost does not match its measurement");
+        }
 
         const ninfer::runtime::ContextCostIdentity unknown{
             .hardware_class    = "unmeasured-machine",

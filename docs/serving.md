@@ -908,7 +908,8 @@ The table lists executable defaults. The startup example selects a long-context 
 
 Context-cost coefficients resolve once at startup from generic defaults, matching compiled values,
 and optional transfer or prefill entries from `--context-cost-presets FILE`. Prefill entries match
-the hardware and a signature derived from the actual Text/Vision configuration, bindings and Uses.
+the hardware and a signature derived from the actual Text/Vision configuration, bindings, Uses and
+global-attention mode.
 A new representation without a matching measurement uses generic prefill coefficients. A malformed
 file aborts startup; the operational context-cost record and JSONL `server_start` identify the
 selected source.

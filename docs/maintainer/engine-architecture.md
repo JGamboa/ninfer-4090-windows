@@ -580,7 +580,8 @@ ResourceManager 与完成所有 request response。内部不变量错误不能�
 顺序互斥的 scratch 取峰值，跨阶段仍活跃的数据计入完整存活期。Vision handoff 保留至 Text
 及所选 MTP 的最后消费者，speculative pending features 和 verify records 保留至对应提交边界。
 
-Prefill 成本按硬件类别与实际 Text/Vision 配置、绑定、Use 派生的 `prefill_signature` 选择测量值，
+Prefill 成本按硬件类别与实际 Text/Vision 配置、绑定、Use 及 global attention 模式（exact/sparse）
+派生的 `prefill_signature` 选择测量值，
 没有匹配值时使用通用成本。成本用于规划选择，物理可行性仍由 Program 的实际布局与占用决定。
 
 Serve warmup 使用同一个公共 Engine 执行路径，但其 request-level context cache 固定关闭。Warmup 可以建立

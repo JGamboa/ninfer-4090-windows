@@ -104,8 +104,9 @@ It has two independent suites:
   vary bytes and operation count to represent StateImage components and identify device bandwidth.
   It uses synthetic non-compressible buffers and never inspects an artifact or loads a model.
 - `prefill` loads one artifact through the public Engine and measures its Text/Vision recomputation
-  cost under the canonical BF16/no-spec configuration. Its result is keyed only by hardware class
-  and the actual Text/Vision `prefill_signature`.
+  cost without speculation, by default with BF16 KV. Its result is keyed only by hardware class and
+  the `prefill_signature` of the actual Text/Vision model and global-attention mode. An artifact
+  without a Vision component is fitted on Text alone and its preset keeps the generic Vision terms.
 
 The runtime models are:
 
@@ -146,6 +147,26 @@ Measure prefill separately when the GPU has room for the artifact:
   --corpus bench/fixtures/bench_corpus.ids \
   --json profiles/bench/qwen3_6_27b_prefill_cost.json \
   --preset-out profiles/bench/context_cost_presets.json
+```
+
+The base grid reaches 6.5 chunks of context. When `--max-context` exceeds 16384 the suite also
+measures whole root prefills at 16K, 24K, 32K, 48K tokens and so on below it, the intermediate
+lengths held out. Use that for a model served with long prompts: the attention-pair term decides the
+value of a deep checkpoint, and a slope extrapolated from 13K tokens is not evidence at 200K. A
+corpus shorter than the longest root repeats.
+
+Muse Glimmer is measured in the configuration it is served in, INT4 global KV, once per
+global-attention mode, because exact prefill is quadratic in the context and sparse prefill is
+almost linear (`--sparse-attention` budgets share one signature):
+
+```bash
+for mode in exact sparse; do
+  ./build/bench/ninfer_context_cost_bench \
+    --suite prefill --artifact out/muse_glimmer_1_5_int4_dflash2.ninfer \
+    --kv-dtype int4 --global-attention $mode --prefill-chunk 2048 --max-context 200704 \
+    --prefill-reps 3 --json profiles/bench/muse_${mode}_prefill_cost.json \
+    --preset-out profiles/bench/context_cost_presets.json
+done
 ```
 
 `--suite all` performs transfer first, releases its fixtures, then loads the artifact for prefill.

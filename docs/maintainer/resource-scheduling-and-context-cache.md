@@ -677,8 +677,10 @@ AttentionPairs = B\,S+\frac{S(S+1)}{2}
 其中 \(B\) 是已复用 prefix tokens，\(S\) 是剩余 suffix tokens。Vision item/patch work 使用同一
 startup-resolved machine model 的独立分量。
 
-Transfer 系数按硬件选择，prefill 系数按硬件与实际 Text/Vision config、绑定结构和 Use 生成的
-`prefill_signature` 选择。签名不使用 checkpoint/release 名称，也不包含权重数值。两组系数独立
+Transfer 系数按硬件选择，prefill 系数按硬件与实际 Text/Vision config、绑定结构、Use 和 global
+attention 模式生成的 `prefill_signature` 选择。Block-sparse global attention 的单 token prefill 成本
+几乎不随 context 增长，而 exact 的 attention-pair 项使总成本呈二次增长，因此两种模式分别标定；sparse 的
+block 预算不进入签名。签名不使用 checkpoint/release 名称，也不包含权重数值。两组系数独立
 解析；没有匹配的标定时使用对应的通用系数。成本只影响可行方案之间的排序，不是加载或执行门槛。
 
 ### 8.3 Portfolio value 与 future loss
