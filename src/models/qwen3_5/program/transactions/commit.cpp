@@ -336,6 +336,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                 }
             }
 
+            bind_sequence_kv(sequence); // this lane's Program-wide KV table rows
             std::uint32_t cursor = base;
             while (cursor < end) {
                 const std::uint32_t count           = std::min(prefill_chunk, end - cursor);

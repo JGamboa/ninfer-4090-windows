@@ -1015,6 +1015,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     if (staged.pending_capture_offer != 0) {
         throw std::logic_error("prefill cannot advance while a capture offer is pending");
     }
+    // The KV table rows of a Prefill step are Program-wide Device scalars, and other lanes are
+    // admitted between the steps of a staged Prefill: bind this lane's rows again for each step.
+    bind_sequence_kv(sequence);
     const runtime::BeginSummary summary{.prompt_tokens        = staged.prompt_tokens,
                                         .reused_prompt_tokens = staged.base,
                                         .prefix_reuse_path    = staged.reuse};

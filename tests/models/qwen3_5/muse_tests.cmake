@@ -53,3 +53,11 @@ ninfer_add_test(ninfer_saved_prefix_test
   LIBRARIES ninfer_engine ninfer_core
   NEEDS_SOURCE_DIR)
 set_tests_properties(ninfer_saved_prefix_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# A request's tokens do not depend on the lanes whose Prefill steps run between its own (skips
+# without NINFER_MUSE_DFLASH2_ARTIFACT).
+ninfer_add_test(ninfer_muse_concurrent_prefill_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_muse_concurrent_prefill.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime ninfer_core ninfer::json
+  NEEDS_SOURCE_DIR)
+set_tests_properties(ninfer_muse_concurrent_prefill_test PROPERTIES SKIP_RETURN_CODE 77)
