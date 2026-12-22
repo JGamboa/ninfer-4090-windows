@@ -4,9 +4,10 @@ add_library(ninfer_runtime_support STATIC
   engine/context_cache/context_cost_defaults.cpp
   engine/kv_capacity.cpp
   engine/public_types.cpp
+  engine/saved_prefix_store.cpp
 )
 ninfer_internal_includes(ninfer_runtime_support)
-target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core PRIVATE ninfer::json)
+target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core PRIVATE ninfer_artifact ninfer::json)
 
 # Public Engine and common contracts; model execution remains in the model layer.
 add_library(ninfer_engine STATIC

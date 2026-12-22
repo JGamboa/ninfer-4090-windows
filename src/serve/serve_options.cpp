@@ -95,6 +95,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-long-anchors-per-continuation N] [--auto-long-anchors N] "
            "[--anchor-interval-tokens N] "
            "[--request-log-jsonl FILE] [--slot-save-path DIR] [--auto-save-evicted] "
+           "[--prefix-save-path DIR [--prefix-save-mib N]] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8] [--kv-host [--kv-host-cache-blocks N] [--kv-host-stage-blocks N]] "
            "[--global-attention exact|sparse [--sparse-attention top=N,sink=N,local=N,...]] "
@@ -139,6 +140,14 @@ std::string serve_usage_text(const char* argv0) {
            "       --auto-save-evicted spills an involuntarily evicted session back to the "
            "slot file it was last saved to or restored from, before the eviction destroys it "
            "(requires --slot-save-path; explicit erase never auto-saves)\n"
+           "       --prefix-save-path keeps the shared prefixes of leading instructions and tools "
+           "in DIR, so the first request after a restart restores its prefix from disk instead of "
+           "prefilling it; a file from another model or configuration, or a damaged one, is "
+           "never used (disabled when omitted)\n"
+           "       --prefix-save-mib bounds the prefix files in DIR, least recently used deleted "
+           "first (default " +
+           std::to_string(kDefaultPrefixSaveBytes / (1024ULL * 1024ULL)) +
+           ")\n"
            "       --model-id overrides the artifact metadata.name reported by the server\n"
            "       Responses state is process-local and bounded to 1024 records / 256 MiB by "
            "default\n"
@@ -178,6 +187,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     bool default_max_tokens_explicit = false;
     bool kv_capacity_explicit        = false;
     bool context_capacity_explicit   = false;
+    bool prefix_save_mib_explicit    = false;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         options.help_requested = true;
         return options;
@@ -323,6 +333,19 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.slot_save_path.empty()) {
                 throw std::invalid_argument("--slot-save-path must not be empty");
             }
+        } else if (arg == "--prefix-save-path") {
+            options.prefix_save_path = require_value("--prefix-save-path");
+            if (options.prefix_save_path.empty()) {
+                throw std::invalid_argument("--prefix-save-path must not be empty");
+            }
+        } else if (arg == "--prefix-save-mib") {
+            const std::uint64_t mib =
+                parse_u64(require_value("--prefix-save-mib"), "prefix-save-mib");
+            if (mib == 0 || mib > std::numeric_limits<std::uint64_t>::max() / (1ULL << 20)) {
+                throw std::invalid_argument("--prefix-save-mib is out of range");
+            }
+            options.prefix_save_bytes = mib << 20;
+            prefix_save_mib_explicit  = true;
         } else if (arg == "--response-store-max-records") {
             const int records = parse_nonnegative_int(require_value("--response-store-max-records"),
                                                       "response-store-max-records");
@@ -432,6 +455,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.auto_save_evicted && options.slot_save_path.empty()) {
         throw std::invalid_argument("--auto-save-evicted requires --slot-save-path");
+    }
+    if (prefix_save_mib_explicit && options.prefix_save_path.empty()) {
+        throw std::invalid_argument("--prefix-save-mib requires --prefix-save-path");
+    }
+    if (!options.allow_prefix_reuse && !options.prefix_save_path.empty()) {
+        throw std::invalid_argument("--prefix-save-path cannot be combined with --no-prefix-reuse");
     }
     if (!options.allow_prefix_reuse) {
         if (context_capacity_explicit) {

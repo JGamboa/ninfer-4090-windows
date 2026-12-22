@@ -8,6 +8,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/request_record.h"
+#include "runtime/engine/saved_prefix_store.h"
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
@@ -65,8 +66,10 @@ public:
     using ResourceInspection = typename ResourceManagement::Inspection;
     using Clock              = std::chrono::steady_clock;
 
+    // `saved_prefixes` keeps structural shared prefixes on disk; it is null when the Engine has no
+    // directory for them, and outlives the core otherwise.
     EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options,
-               ContextMachineCostModel context_cost)
+               ContextMachineCostModel context_cost, SavedPrefixStore* saved_prefixes)
         : instance_(instance), device_(device), max_context_(options.max_context),
           max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
@@ -81,7 +84,8 @@ public:
                      options.context_cache.max_shared_prefixes.value(),
                      options.context_cache.enabled,
                      options.context_cache.max_long_anchors_per_continuation.value_or(0),
-                     std::move(context_cost)) {
+                     std::move(context_cost)),
+          saved_prefixes_(saved_prefixes) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0 ||
             prefill_chunk_ == 0 || decode_share_percent_ > kMaximumDecodeSharePercent) {
@@ -106,6 +110,14 @@ public:
         // session's file.
         resources_.set_slot_release_observer(
             [this](std::uint32_t slot) { clear_slot_session(slot); });
+        if (saved_prefixes_ != nullptr) {
+            saved_prefixes_->set_load_callback([this] {
+                request_admission_check();
+                // The lock orders this with the worker's decision to sleep.
+                { std::lock_guard lock(queue_mutex_); }
+                queue_cv_.notify_one();
+            });
+        }
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
@@ -127,6 +139,7 @@ public:
     }
 
     ~EngineCore() noexcept {
+        if (saved_prefixes_ != nullptr) { saved_prefixes_->set_load_callback({}); }
         {
             std::lock_guard lock(queue_mutex_);
             stopping_ = true;
@@ -414,6 +427,109 @@ public:
     }
 
 private:
+    // A saved prefix is loaded only when it covers at least this much more than what is resident.
+    static constexpr std::uint32_t kMinimumSavedPrefixGainTokens = 1024;
+
+    [[nodiscard]] static double seconds_since(Clock::time_point started) {
+        return std::chrono::duration<double>(Clock::now() - started).count();
+    }
+
+    [[nodiscard]] static SavedPrefixKey
+    saved_prefix_key(const models::qwen3_5::PrefixShortlistKey& key) noexcept {
+        return {.digests      = key.digests,
+                .frontier     = key.frontier,
+                .identity_tag = key.identity_tag};
+    }
+
+    // Copies a just-published prefix to host memory, at a boundary with no open transaction; the
+    // store writes it in the background. Losing the save costs one later prefill.
+    void save_shared_prefix(std::uint32_t slot) {
+        if (saved_prefixes_ == nullptr) { return; }
+        const auto prefix = resources_.shared_prefix(slot);
+        if (prefix.handle == nullptr) {
+            throw std::logic_error("published shared prefix is not catalogued");
+        }
+        const SavedPrefixKey key = saved_prefix_key(prefix.key);
+        if (!saved_prefixes_->wants(key)) { return; }
+        const Clock::time_point started = Clock::now();
+        try {
+            auto snapshot = instance_.program->save_shared_prefix(*prefix.handle,
+                                                                  saved_prefixes_->binding());
+            saved_prefixes_->save(key, std::move(snapshot.bytes), seconds_since(started));
+        } catch (const std::exception& error) {
+            saved_prefixes_->report_save_failure(key, error.what());
+        }
+    }
+
+    // True while a saved prefix that this request would reuse is on its way from disk. The first
+    // call that finds one starts the load; the request is planned after it lands or fails.
+    [[nodiscard]] bool awaits_saved_prefix(const std::shared_ptr<Request>& request) {
+        if (saved_prefixes_ == nullptr || !request->options.execution.allow_prefix_reuse) {
+            return false;
+        }
+        if (request->saved_prefix) { return saved_prefixes_->loading(*request->saved_prefix); }
+        if (!resources_.has_vacant_shared_prefix()) { return false; }
+        const auto& base = *request->base_plan;
+        const auto found = saved_prefixes_->find(
+            resources_.deepest_resident_prefix(base) + kMinimumSavedPrefixGainTokens,
+            [&](std::uint32_t frontier) -> std::optional<SavedPrefixKey> {
+                if (frontier >= base.summary().prompt_tokens) { return std::nullopt; }
+                const auto key = base.prefix_shortlist_key(frontier);
+                return key ? std::optional(saved_prefix_key(*key)) : std::nullopt;
+            });
+        if (!found || !instance_.program->can_restore_shared_prefix(found->frontier)) {
+            return false;
+        }
+        request->saved_prefix = found;
+        saved_prefixes_->load(*found);
+        return true;
+    }
+
+    // Publishes the prefixes that finished loading. Waits for a boundary where the Program can
+    // take one: no open transaction or state fork, and an idle lane, without which no request
+    // could be admitted anyway.
+    void adopt_loaded_prefixes() {
+        if (saved_prefixes_ == nullptr || instance_.program->has_context_transaction() ||
+            instance_.program->has_unsettled_state_fork() ||
+            std::all_of(slots_.begin(), slots_.begin() + max_concurrency_,
+                        [](const auto& request) { return request != nullptr; })) {
+            return;
+        }
+        while (const std::optional<LoadedPrefix> prefix = saved_prefixes_->take_loaded()) {
+            const Clock::time_point started = Clock::now();
+            try {
+                const models::qwen3_5::PrefixShortlistKey expected{
+                    .digests      = prefix->key.digests,
+                    .frontier     = prefix->key.frontier,
+                    .identity_tag = prefix->key.identity_tag};
+                auto restored =
+                    resources_.has_vacant_shared_prefix()
+                        ? instance_.program->restore_shared_prefix(
+                              prefix->snapshot(), saved_prefixes_->binding(), expected)
+                        : std::optional<models::qwen3_5::SharedPrefixPublication>{};
+                if (restored) {
+                    try {
+                        resources_.adopt_restored_shared_prefix(std::move(restored->handle),
+                                                                restored->summary);
+                    } catch (...) {
+                        (void)instance_.program->release_shared_prefix(std::move(restored->handle));
+                        throw;
+                    }
+                    saved_prefixes_->report_restored(*prefix, seconds_since(started));
+                } else {
+                    saved_prefixes_->report_not_restored(*prefix,
+                                                         "no free capacity for the prefix");
+                }
+            } catch (const std::invalid_argument& error) {
+                saved_prefixes_->report_rejected(*prefix, error.what());
+            } catch (const std::exception& error) {
+                saved_prefixes_->report_not_restored(*prefix, error.what());
+            }
+            request_admission_check();
+            publish_runtime_stats();
+        }
+    }
+
     void require_settled_slot(std::uint32_t slot) const {
         if (slot >= resources_.catalog_capacity()) {
             throw std::invalid_argument("slot id is outside the retained-session catalog");
@@ -1893,6 +2009,9 @@ private:
                     }
                     capture->capture_pending = false;
                     capture->model_state     = capture->post_capture_state;
+                    if (terminal.structural_prefix_slot) {
+                        save_shared_prefix(*terminal.structural_prefix_slot);
+                    }
                     request_admission_check();
                     publish_runtime_stats();
                     return AdmissionProgress::ControlProgress;
@@ -2034,6 +2153,10 @@ private:
                 control_progress = true;
                 continue;
             }
+            if (awaits_saved_prefix(head)) {
+                return control_progress ? AdmissionProgress::ControlProgress
+                                        : AdmissionProgress::None;
+            }
             auto head_inspection = inspect_admission(head, allowance);
             if (head_inspection.readiness == Readiness::PermanentlyInfeasible) {
                 (void)remove_pending_error(
@@ -2171,6 +2294,7 @@ private:
             control_progress = true;
             return std::nullopt;
         }
+        if (awaits_saved_prefix(candidate)) { return std::nullopt; }
         auto inspection = inspect_admission(candidate, allowance);
         if (inspection.readiness == Readiness::PermanentlyInfeasible) {
             (void)remove_pending_error(
@@ -2336,7 +2460,10 @@ private:
                         active = active || slots_[lane] != nullptr;
                     }
                     if (!active) {
-                        queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+                        queue_cv_.wait(lock, [&] {
+                            return stopping_ || !pending_.empty() ||
+                                   (saved_prefixes_ != nullptr && saved_prefixes_->has_loaded());
+                        });
                     }
                 }
                 if (stopping_) {
@@ -2356,6 +2483,7 @@ private:
                 const bool have_pending       = expire_pending_requests();
                 (void)progress_context_transaction(have_pending);
                 (void)settle_terminal_requests(boundary);
+                adopt_loaded_prefixes();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary, boundary);
                 RoundMembership membership =
@@ -2495,6 +2623,7 @@ private:
     // that drains it lives in Engine::Impl. Guarded by execution_mutex_.
     std::string eviction_model_binding_;
     std::function<void(std::string, models::qwen3_5::RetainedSessionSnapshot&&)> eviction_sink_;
+    SavedPrefixStore* const saved_prefixes_;
     // Fork-local session persistence, guarded by execution_mutex_: the session file each slot
     // is bound to (spill target on eviction) and the digest/checkpoint cache that keeps stats
     // publication from hashing a deep ledger every unit.

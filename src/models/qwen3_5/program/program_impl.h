@@ -64,6 +64,10 @@ enum class RewriteCheckpointDisposition : std::uint8_t {
     DropOptional,
 };
 
+// One host snapshot (session_snapshot.cpp), before writing and after validation.
+struct SnapshotSource;
+struct ParsedSnapshot;
+
 struct PreparedCaptureBacking {
     std::vector<TokenId> ledger;
     qwen3_5::detail::ResidentPrefixIdentity prefix_identity;
@@ -685,6 +689,13 @@ public:
     save_continuation(const ContinuationHandle& continuation, std::string_view model_binding);
     [[nodiscard]] ContinuationHandle restore_continuation(std::span<const std::uint8_t> snapshot,
                                                           std::string_view model_binding);
+    // The same snapshot for one catalogued shared prefix: its frontier is the session endpoint.
+    [[nodiscard]] qwen3_5::RetainedSessionSnapshot
+    save_shared_prefix(const SharedPrefixHandle& prefix, std::string_view model_binding);
+    [[nodiscard]] bool can_restore_shared_prefix(std::uint32_t frontier) const noexcept;
+    [[nodiscard]] std::optional<SharedPrefixPublication>
+    restore_shared_prefix(std::span<const std::uint8_t> snapshot, std::string_view model_binding,
+                          const qwen3_5::PrefixShortlistKey& expected);
     [[nodiscard]] qwen3_5::SessionSnapshotTraffic session_snapshot_traffic() const noexcept {
         return snapshot_traffic_;
     }
@@ -692,6 +703,20 @@ public:
     qwen3_5::SessionSnapshotTraffic snapshot_traffic_;
 
 private:
+    [[nodiscard]] qwen3_5::RetainedSessionSnapshot write_snapshot(const SnapshotSource& source,
+                                                                  std::string_view model_binding);
+    [[nodiscard]] ParsedSnapshot parse_snapshot(std::span<const std::uint8_t> snapshot,
+                                                std::string_view model_binding) const;
+    [[nodiscard]] bool snapshot_kv_fits(std::uint32_t text_pages,
+                                        std::uint32_t backend_pages) const noexcept;
+    [[nodiscard]] std::optional<std::int32_t> idle_execution_row() const noexcept;
+    [[nodiscard]] std::optional<StateImageHandle>
+    stage_snapshot_image(const std::uint8_t* payload);
+    [[nodiscard]] std::optional<KVAddressSpaceHandle>
+    stage_snapshot_kv(KVAddressSpaceStore& addresses, DeviceKVPagePool& pool,
+                      std::uint32_t page_count, std::uint32_t committed,
+                      const HostKVPageLayout& layout, const std::uint8_t* payload,
+                      std::int32_t row, std::uint64_t& h2d_pages, std::uint64_t& h2d_bytes);
     void advance_resource_revision() noexcept {
         if (++resource_revision_.value == 0) { ++resource_revision_.value; }
     }

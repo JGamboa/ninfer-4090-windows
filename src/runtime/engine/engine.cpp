@@ -8,6 +8,7 @@
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/saved_prefix_store.h"
 #include "runtime/engine/slot_spill_guard.h"
 
 #ifdef _WIN32
@@ -178,6 +179,27 @@ std::string slot_model_binding(const LoadSummary& load) {
     return binding;
 }
 
+// Identifies everything outside the snapshot's own configuration block (KV dtype and geometry,
+// draft backend, StateImage layout) that the stored K/V and states depend on. Saved prefixes are
+// reused without anyone asking for it, so unlike slot files they are bound to the exact artifact
+// and to the approximations and chunking that produced them.
+std::string saved_prefix_binding(const LoadSummary& load, const std::string& artifact_identity,
+                                 std::uint32_t prefill_chunk,
+                                 const GlobalAttentionOptions& attention) {
+    std::ostringstream binding;
+    binding << slot_model_binding(load) << "\nartifact=" << artifact_identity
+            << "\nprefill_chunk=" << prefill_chunk << "\nglobal_attention=";
+    if (attention.sparse()) {
+        binding << "sparse,top=" << attention.top_blocks << ",sink=" << attention.sink_blocks
+                << ",local=" << attention.local_blocks << ",tile=" << attention.tile_columns
+                << ",summary=" << attention.summary_tokens
+                << ",shortlist=" << attention.shortlist_blocks;
+    } else {
+        binding << "exact";
+    }
+    return binding.str();
+}
+
 } // namespace
 
 class Engine::Impl {
@@ -199,8 +221,16 @@ public:
         if (options.purpose == EnginePurpose::CausalScoring) {
             core = std::make_unique<ScoringCore>(*active, device);
         } else {
+            if (!options.prefix_save_path.empty()) {
+                saved_prefixes = std::make_unique<runtime::SavedPrefixStore>(
+                    options.prefix_save_path,
+                    saved_prefix_binding(load, constructed.artifact_identity,
+                                         active->prefill_chunk, options.global_attention),
+                    options.prefix_save_bytes, options.prefix_save_listener);
+            }
             core = std::make_unique<GenerationCore>(*active, device, options,
-                                                    std::move(constructed.context_cost));
+                                                    std::move(constructed.context_cost),
+                                                    saved_prefixes.get());
         }
         if (options.auto_save_evicted) {
             std::visit(
@@ -275,6 +305,8 @@ public:
     std::unique_ptr<runtime::ModelInstance> active;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
+    // Outlives the core, whose worker uses it; its destructor finishes the queued writes.
+    std::unique_ptr<runtime::SavedPrefixStore> saved_prefixes;
     Core core;
 
     std::mutex writer_mutex;

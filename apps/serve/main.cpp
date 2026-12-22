@@ -161,13 +161,14 @@ int main(int argc, char** argv) {
                      "long anchors cover mid-history divergence, sized by "
                      "--max-long-anchors-per-continuation and placed by --auto-long-anchors");
     }
-    if (!options.slot_save_path.empty()) {
+    for (const auto& [option, path] :
+         {std::pair{"--slot-save-path", &options.slot_save_path},
+          std::pair{"--prefix-save-path", &options.prefix_save_path}}) {
+        if (path->empty()) { continue; }
         std::error_code directory_error;
-        std::filesystem::create_directories(options.slot_save_path, directory_error);
-        if (directory_error ||
-            !std::filesystem::is_directory(options.slot_save_path, directory_error)) {
-            logger->error("--slot-save-path is not a usable directory: {}",
-                          quote_log_value(options.slot_save_path));
+        std::filesystem::create_directories(*path, directory_error);
+        if (directory_error || !std::filesystem::is_directory(*path, directory_error)) {
+            logger->error("{} is not a usable directory: {}", option, quote_log_value(*path));
             return 1;
         }
     }

@@ -6,6 +6,7 @@
 #include "runtime/contract/resources.h"
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/generation_budget.h"
+#include "runtime/engine/saved_prefix_store.h"
 
 #include <atomic>
 #include <chrono>
@@ -183,6 +184,8 @@ struct RequestRecord {
     std::optional<FinishReason> terminal_reason;
 
     std::optional<BasePlan> base_plan;
+    // The saved prefix this request asked to have loaded from disk; it asks at most once.
+    std::optional<SavedPrefixKey> saved_prefix;
     std::uint64_t remaining_service_work = 0;
     std::uint64_t backfill_epoch         = 0;
     BackfillClass backfill_class         = BackfillClass::None;

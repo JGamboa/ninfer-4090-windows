@@ -646,4 +646,20 @@ with 400 `slot_restore_failed` ("session snapshot KV configuration does not matc
 restarted sparse server restores it in 0.79 s, and the next turn reuses 123,734 of 123,754 prompt
 tokens and returns the same greedy answer as the same turn on the original server.
 
+Shared prefixes across restarts (`--prefix-save-path`), `run_serve_multi_agent.py --scenario shared`
+with 4 agents, 64 output tokens and a 191,278-token prefix, server flags `--max-context 262144
+--max-concurrency 4 --kv-dtype int4 --spec dflash2 --draft-tokens 7 --host-kv-mib 4096 --kv-capacity
+auto --global-attention sparse` (automatic unit 1024). Every row is one new server process:
+
+| Start | TTFT of the 4 agents | Prefix file |
+|---|---|---|
+| without the option | 29.55-29.97 s | - |
+| first start with the option | 29.97-30.39 s | saved: 941 MiB, Device copy 0.295 s, write 0.58 s |
+| restart, file dropped from the OS cache | 0.84-1.28 s | restored: read 0.50 s, upload 0.099 s |
+| restart, file in the OS cache | 0.63-1.07 s | restored: read 0.30 s, upload 0.091 s |
+
+`ninfer_saved_prefix_test` compares greedy tokens: a restored prefix gives the output of the resident
+one. A cold prefill is not the reference, because sparse selections depend on where the prefill
+starts.
+
 Not covered: `--auto-save-evicted` in sparse mode.

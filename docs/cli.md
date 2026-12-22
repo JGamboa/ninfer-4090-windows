@@ -314,7 +314,8 @@ extent, not the sum of Text, Vision scratch, and Vision output allocations. Text
 `min(--prefill-chunk,--max-context)`; Vision keeps the existing 32,768-token aggregate prompt budget
 but plans Device execution for the registered 16,384-token maximum single item. Requests perform no
 project-owned device allocation or growth. Context-cache capacity controls are intentionally absent
-from this one-request interface; the persistent Engine and server routes own cross-request reuse and
-optional Host backing.
+from this one-request interface; the persistent Engine and server routes own cross-request reuse,
+optional Host backing and shared prefixes kept on disk (`ninfer-serve --prefix-save-path`,
+[serving.md](serving.md#shared-prefixes-across-restarts)).
 
 All weight, sequence, workspace, and graph allocations are released when the Engine is destroyed.

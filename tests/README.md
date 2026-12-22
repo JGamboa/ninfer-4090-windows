@@ -129,6 +129,15 @@ NINFER_TEST_ARTIFACT=$PWD/out/qwen3_6_27b.ninfer \
   ctest --test-dir build -R ninfer_qwen3_5_prefix_real_test --output-on-failure
 ```
 
+The saved-prefix integration test restarts the Engine inside one process and compares a prefix
+restored from disk with the resident one, then checks a damaged file and other configurations. CTest
+runs it with DFlash2 and sparse attention on the artifact in `NINFER_MUSE_DFLASH2_ARTIFACT`; any
+other generation artifact is selected on the command line:
+
+```bash
+build/tests/ninfer_saved_prefix_test out/qwen3_6_27b.ninfer mtp
+```
+
 The causal-scoring integration test uses the same artifact variable and checks a full 1,024-column
 score tile, overlapping target suffixes, and repeated-window State/KV isolation:
 

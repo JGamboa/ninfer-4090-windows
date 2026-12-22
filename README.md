@@ -483,6 +483,9 @@ needs. Custom recipes and every option are in the
 - **Session persistence.** `--slot-save-path DIR` enables llama.cpp-style
   `POST /slots/{id}?action=save|restore|erase`, so a long session survives a server restart
   (a 6.9K-token session restores in about 0.1 s); `--auto-save-evicted` spills evicted sessions.
+  `--prefix-save-path DIR` keeps shared system prompts and tools on disk, so the first request
+  after a restart restores its prefix instead of prefilling it (a 191K-token
+  prefix: first token in under 1 s instead of 30 s).
 - **Observability.** `/monitor` (browser dashboard), `/metrics` (Prometheus, llama.cpp-compatible
   names), `/slots`, llama.cpp-style `timings` on every response, and a per-request JSONL log with
   the prefix-reuse decisions (`--request-log-jsonl FILE`).

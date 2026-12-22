@@ -491,6 +491,21 @@ ContinuationHandle Program::restore_continuation(std::span<const std::uint8_t> s
     return impl_->restore_continuation(snapshot, model_binding);
 }
 
+RetainedSessionSnapshot Program::save_shared_prefix(const SharedPrefixHandle& shared,
+                                                    std::string_view model_binding) {
+    return impl_->save_shared_prefix(shared, model_binding);
+}
+
+bool Program::can_restore_shared_prefix(std::uint32_t frontier) const noexcept {
+    return impl_->can_restore_shared_prefix(frontier);
+}
+
+std::optional<SharedPrefixPublication>
+Program::restore_shared_prefix(std::span<const std::uint8_t> snapshot,
+                               std::string_view model_binding, const PrefixShortlistKey& expected) {
+    return impl_->restore_shared_prefix(snapshot, model_binding, expected);
+}
+
 ContinuationSummary Program::continuation_summary(const ContinuationHandle& continuation) const {
     return impl_->continuation_summary(continuation);
 }

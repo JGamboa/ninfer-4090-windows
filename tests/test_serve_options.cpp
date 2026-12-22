@@ -508,6 +508,29 @@ int main() {
     failures +=
         check(serve_usage_text("ninfer-serve").find("--slot-save-path") != std::string::npos,
               "serve help omits --slot-save-path");
+
+    const ServeOptions prefixes = parse({"ninfer-serve", "model.ninfer", "--prefix-save-path",
+                                         "/var/lib/ninfer/prefixes", "--prefix-save-mib", "2048"});
+    failures += check(defaults.prefix_save_path.empty() &&
+                          prefixes.prefix_save_path == "/var/lib/ninfer/prefixes" &&
+                          prefixes.prefix_save_bytes == 2048ULL << 20,
+                      "--prefix-save-path is not off by default or its options were not applied");
+    failures +=
+        check(serve_usage_text("ninfer-serve").find("--prefix-save-path") != std::string::npos,
+              "serve help omits --prefix-save-path");
+    for (const std::vector<std::string>& rejected :
+         {std::vector<std::string>{"--prefix-save-path", ""},
+          {"--prefix-save-path", "/prefixes", "--prefix-save-mib", "0"},
+          {"--prefix-save-mib", "2048"},
+          {"--prefix-save-path", "/prefixes", "--no-prefix-reuse"}}) {
+        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
+        arguments.insert(arguments.end(), rejected.begin(), rejected.end());
+        bool refused = false;
+        try {
+            (void)parse(arguments);
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "an unusable --prefix-save combination was accepted");
+    }
     bool secret_present    = false;
     bool redaction_present = false;
     for (const std::string& argument : logged.startup_argv) {

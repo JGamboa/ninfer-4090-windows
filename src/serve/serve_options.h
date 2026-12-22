@@ -29,6 +29,8 @@ struct ServeOptions {
     std::optional<std::string> model_id_override; // unset => artifact metadata.name
     std::string request_log_jsonl;                // empty => structured request logging disabled
     std::string slot_save_path;        // empty => /slots save/restore/erase disabled
+    std::string prefix_save_path;      // empty => shared prefixes do not survive a restart
+    std::uint64_t prefix_save_bytes    = kDefaultPrefixSaveBytes;
     std::uint32_t max_context          = 8192;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
     std::uint32_t max_concurrency      = 1;

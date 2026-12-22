@@ -107,8 +107,9 @@ masked-draft backend. A 213,689-token Muse Glimmer session with INT4 KV and DFla
 reuses 213,639 tokens and answers in 0.55 s where the prefill takes 73 s. At 981,428 tokens the
 file is 4,396 MiB, saves in 3.8 s and restores in 3.5 s, and the next turn answers in 1.5 s
 where the prefill takes 1,002 s. A snapshot holds one
-conversation: a shared prefix published by the Engine is not part of it, so after a restart a new
-conversation on the same system prompt prefills that prompt once more.
+conversation. The system prompt and tools that several conversations share are kept across restarts
+by [`--prefix-save-path`](#shared-prefixes-across-restarts) instead, without any request to
+`/slots`.
 
 When `--turn-checkpoints` is active, a snapshot also carries the slot's checkpoint ring at
 about 147 MiB per entry (format version 2; a snapshot with an empty ring stays version 1,
@@ -123,6 +124,49 @@ next restore recovers the session at its latest frontier instead of the last exp
 save. Sessions never saved or restored have no binding and are not spilled; an explicit
 `erase` is a deletion request and never auto-saves. The console reports each spill as
 `slot auto-save file=... n_saved=...`.
+
+### Shared prefixes across restarts
+
+`--prefix-save-path DIR` keeps on disk the shared prefixes that the Engine detects by itself: the
+tool definitions and the leading system/developer messages of a prompt (the structural candidates
+of [OpenAI prompt caching](#openai-prompt-caching); every protocol has them). The first request
+after a restart that starts with a saved prefix restores it instead of prefilling it, and reports
+`prefix_reuse_path: shared_stable_prefix` like any other reuse. No request field, slot id or client
+change is involved.
+
+- **Save.** A structural prefix of at least 4,096 tokens is written once, right after the request
+  that computed it publishes it. The state is copied to host memory between two execution units,
+  which pauses the running streams for that long, and a background thread writes the file. A server
+  that is killed later therefore loses nothing; a clean shutdown finishes the writes in progress.
+  Prefixes that end at a client's own breakpoint or at the end of a prompt are not saved.
+- **Restore.** A request that matches a saved prefix at least 1,024 tokens longer than anything
+  still resident waits while a background thread reads the file, and is then planned as usual;
+  requests already running keep decoding. The match uses the content hash in the file name, and the
+  Engine verifies the tokens, positions and media identity exactly before it reuses the state. A
+  restore only takes free capacity: it needs a vacant shared slot (`--max-shared-prefixes`) and
+  free KV pages, and never evicts anything. Without room the request prefills as before. A prefix
+  that was evicted from memory while the server ran is restored the same way.
+- **Compatibility.** A file belongs to one artifact (its container id and size) and one execution
+  configuration: `--kv-dtype`, `--global-attention` with every `--sparse-attention` value, the
+  resolved prefill unit, the draft backend and its state layout, and the snapshot version. Another
+  configuration does not see the file and keeps its own beside it. The automatic prefill unit
+  depends on free GPU memory; pass `--prefill-chunk` to keep it fixed between starts. A file that
+  is damaged, or whose content is not what its name says, is deleted, reported, and replaced by the
+  next save. None of these cases fails a request: it prefills.
+- **Disk space.** `--prefix-save-mib N` (default 16384) bounds all prefix files in DIR, whatever
+  configuration wrote them. Before a write, the files that were saved or restored least recently
+  are deleted until it fits. Only files named `prefix-<tokens>-<hashes>.snapshot` are ever deleted,
+  so DIR may be the `--slot-save-path` directory; do not let two running servers share it.
+
+On an RTX 4090 with Muse Glimmer (INT4 KV, DFlash-2, sparse global attention) and a 191,278-token
+system prompt, the file is 941 MiB. Saving pauses the lanes for 0.30 s and writes for 0.58 s in the
+background; restoring takes 0.4-0.6 s. The first of four simultaneous requests after a restart
+answers in 0.6-0.8 s and the last in 1.1-1.3 s, where the prefill takes 29.6 s. The console reports
+`prefix saved`, `prefix restored`, `prefix file deleted`, `prefix file REJECTED` and
+`prefix save or restore FAILED`, each with the file, its tokens and its bytes.
+
+The files hold the tokens and the attention state of the system prompt: protect DIR like the
+prompts themselves. The option needs prefix reuse, and the DFlash backend is not supported.
 
 `GET /monitor` serves one self-contained page (`src/serve/monitor_page.html`, compiled into the
 server) that polls `GET /monitor/stats` once per second from the same origin, so it needs no
@@ -432,7 +476,9 @@ once and fork it (`prefix_reuse_path: shared_stable_prefix`). The first request 
 prefix publishes it as a shared prefix when its prefill reaches that frontier, provided a shared
 slot is vacant (`--max-shared-prefixes`); any number of later requests fork it concurrently, also
 while the first one is still generating. A request that arrives while another one is still
-prefilling the same prefix waits for that publication instead of recomputing it, so it must be
+prefilling the same prefix waits for that publication instead of recomputing it, and with
+`--prefix-save-path` the published prefix also outlives the server
+([Shared prefixes across restarts](#shared-prefixes-across-restarts)). A waiting request must be
 allowed to wait that long: raise `--pending-timeout-ms` above the prefill time of the longest
 shared prefix (a 200K-token prefix takes about a minute on Muse Glimmer; the default is 30 s).
 These candidates do not count against the four writes and need no request field;
@@ -865,6 +911,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--slot-save-path DIR` | enable `/slots/{id}?action=save\|restore\|erase` session persistence into DIR | disabled |
 | `--turn-checkpoints N` | retained turn checkpoints per slot for mid-history prompt reuse; see [turn-checkpoint-ring.md](turn-checkpoint-ring.md) | `0` |
 | `--auto-save-evicted` | spill an involuntarily evicted session back to its bound slot file; requires `--slot-save-path` | off |
+| `--prefix-save-path DIR` | keep the shared prefixes of system prompts and tools in DIR and restore them after a restart; see [Shared prefixes across restarts](#shared-prefixes-across-restarts) | disabled |
+| `--prefix-save-mib N` | limit of the prefix files in DIR, least recently used deleted first; requires `--prefix-save-path` | `16384` |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8\|fp8\|nvfp4\|k8v4\|rk8v4\|rk4v4\|rk4v4-e8\|rk2v4-e8` | KV-cache storage; rotated and E8-lattice modes trade key/value precision for capacity; `nvfp4` and `k8v4` are upstream sm_120a modes, not available on the RTX 4090 | `bf16` |

@@ -131,6 +131,8 @@ Engine 是请求控制平面，拥有：
 - admission、prefill、decode、control、capture 和 terminal 的编排；
 - 模型提交、输出提交和 response publication 的顺序；
 - Engine-wide failure cleanup；
+- 保存到磁盘的 shared prefixes：何时写入、何时加载以及失败时的回退（文件由 `SavedPrefixStore` 管理，内容
+  由 Program 写入与验证，见[资源调度 4.7 节](resource-scheduling-and-context-cache.md)）；
 - 可供 Gateway 读取的 Engine availability；其事实仍只由 EngineCore 的 failure/lifecycle 状态拥有。
 
 Engine 理解请求、预算、finish reason 和可发布输出，不解释 transformer layer、KV plane 或 allocator。
@@ -613,6 +615,7 @@ checkpoint catalog。
 | Scheduler | `src/runtime/engine/scheduler.h`, `admission_policy.*` |
 | 实例构造与有效期 | `src/runtime/engine/model_instance.*` |
 | ResourceManager 与 materialization planner | `src/runtime/engine/context_cache/` |
+| 跨重启保存的 shared prefixes | `src/runtime/engine/saved_prefix_store.*` |
 | 请求、执行、资源与计时合同 | `src/runtime/contract/` |
 | 模型 config、绑定与只读数据 | `src/models/qwen3_5/config.*`, `load/`, `model.*` |
 | 原生参数与固定模型调用 | `src/models/qwen3_5/execution/` |

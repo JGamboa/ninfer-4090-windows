@@ -269,6 +269,36 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
             }
         };
     }
+    engine_options.prefix_save_path  = options_.prefix_save_path;
+    engine_options.prefix_save_bytes = options_.prefix_save_bytes;
+    if (!options_.prefix_save_path.empty()) {
+        engine_options.prefix_save_listener = [logger = logger_](
+                                                  const ninfer::PrefixSaveEvent& event) {
+            if (!logger) { return; }
+            const std::string file = " file=" + event.path +
+                                     " tokens=" + std::to_string(event.tokens) +
+                                     " bytes=" + std::to_string(event.bytes);
+            const std::string seconds = " file_seconds=" + std::to_string(event.file_seconds) +
+                                        " device_seconds=" + std::to_string(event.device_seconds);
+            switch (event.kind) {
+            case ninfer::PrefixSaveEventKind::Saved:
+                logger->info("{}", "prefix saved" + file + seconds);
+                break;
+            case ninfer::PrefixSaveEventKind::Restored:
+                logger->info("{}", "prefix restored" + file + seconds);
+                break;
+            case ninfer::PrefixSaveEventKind::Evicted:
+                logger->info("{}", "prefix file deleted to stay within --prefix-save-mib" + file);
+                break;
+            case ninfer::PrefixSaveEventKind::Rejected:
+                logger->warn("{}", "prefix file REJECTED and deleted" + file + ": " + event.reason);
+                break;
+            case ninfer::PrefixSaveEventKind::Failed:
+                logger->warn("{}", "prefix save or restore FAILED" + file + ": " + event.reason);
+                break;
+            }
+        };
+    }
     engine_options.kv_cache                 = options_.kv_cache;
     engine_options.global_attention         = options_.global_attention;
     engine_options.kv_host                  = options_.kv_host;

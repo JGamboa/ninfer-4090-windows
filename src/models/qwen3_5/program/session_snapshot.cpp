@@ -42,6 +42,10 @@
 // state inside every saved StateImage is valid up to that frontier; without it a restored
 // DFlash-2 session could not prove that its checkpoints are materializable. Version 3 files are
 // still read when no masked-draft backend is configured, where the field is unused.
+//
+// A shared stable prefix uses the same format: a session whose endpoint is the prefix frontier,
+// with no reply and no other checkpoint. Its digest image is recomputed from the stored identity on
+// both sides, so a restored prefix is known to be the content its shortlist key names.
 
 namespace ninfer::models::qwen3_5::detail {
 namespace {
@@ -159,10 +163,10 @@ private:
 };
 
 template <class T>
-void write_vector(SnapshotWriter& writer, const std::vector<T>& values) {
+void write_vector(SnapshotWriter& writer, std::span<const T> values) {
     static_assert(std::is_trivially_copyable_v<T>);
     writer.pod<std::uint64_t>(values.size());
-    writer.bytes(values.data(), values.size() * sizeof(T));
+    writer.bytes(values.data(), values.size_bytes());
 }
 
 template <class T>
@@ -187,7 +191,7 @@ void write_vision_items(SnapshotWriter& writer, const std::vector<VisionItem>& i
         writer.pod<std::uint64_t>(item.patch_begin);
         writer.pod<std::uint64_t>(item.patch_count);
         writer.bytes(item.content_digest.data(), item.content_digest.size());
-        write_vector(writer, item.timestamps);
+        write_vector(writer, std::span(item.timestamps));
         writer.pod<std::uint32_t>(static_cast<std::uint32_t>(item.token_spans.size()));
         for (const TokenSpan& span : item.token_spans) {
             writer.pod<std::uint64_t>(span.begin);
@@ -338,11 +342,51 @@ std::string ledger_prefix_digest(std::span<const TokenId> ledger) {
 
 // Deterministic across processes on one endianness, which snapshot compatibility already
 // requires.
-std::string ledger_digest(const std::vector<TokenId>& ledger) {
-    return ledger_prefix_digest(std::span<const TokenId>(ledger.data(), ledger.size()));
-}
+std::string ledger_digest(std::span<const TokenId> ledger) { return ledger_prefix_digest(ledger); }
+
+struct SnapshotAnchor {
+    std::uint32_t frontier = 0;
+    std::uint32_t ordinal  = 0;
+    runtime::PrefillWork rebuild_work;
+    std::int32_t image = -1;
+};
 
 } // namespace
+
+// What a snapshot stores, borrowed from the owner being saved. `session` carries the logical
+// frontiers; the writer fills in the KV coverage.
+struct SnapshotSource {
+    std::span<const TokenId> ledger;
+    const ResidentPrefixIdentity& identity;
+    const PrefixShortlistDigests& digests;
+    SnapshotSession session;
+    const SequenceKVBundle& kv;
+    StateImageHandle endpoint;
+    RewriteCheckpoint rewrite;
+    std::optional<StateImageHandle> rewrite_state;
+    std::span<const LongAnchorCheckpoint> anchors;
+};
+
+// A snapshot that passed every check that does not need free capacity. Payload pointers borrow
+// from the snapshot bytes.
+struct ParsedSnapshot {
+    SnapshotSession session;
+    std::vector<TokenId> ledger;
+    std::vector<std::uint8_t> token_types;
+    std::array<std::vector<std::int32_t>, 3> positions;
+    std::vector<VisionItem> vision_items;
+    std::vector<std::uint32_t> rewrite_frontiers;
+    std::vector<std::array<std::uint64_t, 2>> digest_image;
+    RewriteCheckpoint rewrite;
+    std::vector<SnapshotAnchor> anchors;
+    std::int32_t endpoint_image = -1;
+    std::int32_t rewrite_image  = -1;
+    std::vector<const std::uint8_t*> image_payloads;
+    HostKVPageLayout text_layout;
+    const std::uint8_t* text_payload = nullptr;
+    std::optional<HostKVPageLayout> backend_layout;
+    const std::uint8_t* backend_payload = nullptr;
+};
 
 std::uint32_t
 ProgramImpl::continuation_depth(const ContinuationHandle& continuation) const noexcept {
@@ -400,15 +444,6 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
     if (!valid_continuation(continuation)) {
         throw std::invalid_argument("continuation holds no retained session");
     }
-    if (model_binding.size() > 4096) {
-        throw std::invalid_argument("session snapshot model binding is too long");
-    }
-    if (has_context_transaction() || pending_transaction_) {
-        throw std::logic_error("cannot snapshot a session during a resource transaction");
-    }
-    if (speculative_backend == SpeculativeBackend::DFlash) {
-        throw std::invalid_argument("session persistence does not support the DFlash backend");
-    }
     const SequenceState& sequence = continuation_states[ContractAccess::index(continuation)];
 
     const std::size_t tokens = sequence.ledger.size();
@@ -422,13 +457,91 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
         !state_store->valid(sequence.state.read)) {
         throw std::logic_error("retained session state binding is not a settled endpoint");
     }
-    const StateImageHandle state             = sequence.state.read;
+
+    SnapshotSession session;
+    session.tokens                  = static_cast<std::uint32_t>(tokens);
+    session.execution_frontier      = sequence.execution_frontier;
+    session.ledger_frontier         = sequence.ledger_frontier;
+    session.text_kv_valid           = sequence.text_kv_valid;
+    session.mtp_kv_valid            = sequence.mtp_kv_valid;
+    session.rope_delta              = sequence.rope_delta;
+    session.tail_hidden_valid       = sequence.tail_hidden_valid ? 1 : 0;
+    session.rebuild_work            = sequence.rebuild_work;
+    session.rebuild_tail_begin      = sequence.rebuild_tail_begin;
+    session.dflash_context_frontier = sequence.dflash_context_frontier;
+    return write_snapshot(SnapshotSource{.ledger        = sequence.ledger,
+                                         .identity      = sequence.prefix_identity,
+                                         .digests       = sequence.prefix_digests,
+                                         .session       = session,
+                                         .kv            = *sequence.kv,
+                                         .endpoint      = sequence.state.read,
+                                         .rewrite       = sequence.rewrite_checkpoint,
+                                         .rewrite_state = sequence.rewrite_state,
+                                         .anchors       = sequence.long_anchors},
+                          model_binding);
+}
+
+qwen3_5::RetainedSessionSnapshot
+ProgramImpl::save_shared_prefix(const SharedPrefixHandle& prefix, std::string_view model_binding) {
+    if (!valid_shared_prefix(prefix)) {
+        throw std::invalid_argument("shared prefix handle is not catalogued");
+    }
+    const SharedPrefixState& shared = shared_prefix_states[ContractAccess::index(prefix)];
+    if (!shared.kv || !shared.identity || shared.identity->prefix_identity() == nullptr ||
+        shared.frontier == 0 || shared.identity->ledger().size() != shared.frontier) {
+        throw std::logic_error("shared prefix ledger and identity are inconsistent");
+    }
+    // The capture backing may extend past this frontier; the file holds exactly the prefix.
+    const std::span<const TokenId> ledger = shared.identity->ledger();
+    ResidentPrefixIdentity identity       = *shared.identity->prefix_identity();
+    identity.truncate(shared.frontier);
+    PrefixShortlistDigests digests;
+    digests.assign(ledger, identity);
+    if (digests.at(shared.frontier) != shared.identity->shortlist_key.digests) {
+        throw std::logic_error("shared prefix shortlist key does not name its content");
+    }
+
+    SnapshotSession session;
+    session.tokens             = shared.frontier;
+    session.execution_frontier = shared.frontier;
+    session.ledger_frontier    = shared.frontier;
+    session.text_kv_valid      = shared.frontier;
+    session.mtp_kv_valid       = shared.backend_frontier;
+    session.rope_delta         = shared.rope_delta;
+    session.tail_hidden_valid  = shared.tail_hidden_valid ? 1 : 0;
+    session.rebuild_work       = shared.rebuild_work;
+    session.rebuild_tail_begin = shared.frontier;
+    session.dflash_context_frontier =
+        is_masked_draft_backend(speculative_backend) ? shared.frontier : 0U;
+    return write_snapshot(SnapshotSource{.ledger        = ledger,
+                                         .identity      = identity,
+                                         .digests       = digests,
+                                         .session       = session,
+                                         .kv            = *shared.kv,
+                                         .endpoint      = shared.state,
+                                         .rewrite       = {},
+                                         .rewrite_state = std::nullopt,
+                                         .anchors       = {}},
+                          model_binding);
+}
+
+qwen3_5::RetainedSessionSnapshot ProgramImpl::write_snapshot(const SnapshotSource& source,
+                                                             std::string_view model_binding) {
+    if (model_binding.size() > 4096) {
+        throw std::invalid_argument("session snapshot model binding is too long");
+    }
+    if (has_context_transaction() || pending_transaction_) {
+        throw std::logic_error("cannot snapshot a session during a resource transaction");
+    }
+    if (speculative_backend == SpeculativeBackend::DFlash) {
+        throw std::invalid_argument("session persistence does not support the DFlash backend");
+    }
     const StateImageHostLayout& state_layout = state_images->host_layout();
 
     // Checkpoint directory: every checkpoint names one entry in a deduplicated StateImage
     // table (a rewrite checkpoint or anchor may alias the endpoint image).
     std::vector<StateImageHandle> unique_states;
-    unique_states.reserve(2U + sequence.long_anchors.size());
+    unique_states.reserve(2U + source.anchors.size());
     const auto image_index = [&](StateImageHandle handle) -> std::int32_t {
         if (!state_store->valid(handle) ||
             state_store->residency(handle) == StateReplicaResidency::None) {
@@ -440,17 +553,17 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
         unique_states.push_back(handle);
         return static_cast<std::int32_t>(unique_states.size() - 1U);
     };
-    const std::int32_t endpoint_image = image_index(state);
+    const std::int32_t endpoint_image = image_index(source.endpoint);
     std::int32_t rewrite_image        = -1;
-    if (sequence.rewrite_checkpoint.valid) {
-        if (!sequence.rewrite_state) {
+    if (source.rewrite.valid) {
+        if (!source.rewrite_state) {
             throw std::logic_error("retained rewrite checkpoint has no StateImage");
         }
-        rewrite_image = image_index(*sequence.rewrite_state);
+        rewrite_image = image_index(*source.rewrite_state);
     }
     std::vector<std::int32_t> anchor_images;
-    anchor_images.reserve(sequence.long_anchors.size());
-    for (const LongAnchorCheckpoint& anchor : sequence.long_anchors) {
+    anchor_images.reserve(source.anchors.size());
+    for (const LongAnchorCheckpoint& anchor : source.anchors) {
         anchor_images.push_back(image_index(anchor.state));
     }
 
@@ -462,25 +575,25 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
         backend_layout = plan_host_kv_page_layout(backend->page_pool().geometry());
     }
 
-    const KVAddressSpaceHandle text_address = sequence.kv->text;
+    const KVAddressSpaceHandle text_address = source.kv.text;
     const std::uint32_t text_committed = text_kv_addresses->committed_frontier(text_address);
     const std::uint32_t text_pages     = kv_pages_for_frontier(text_committed);
     if (text_pages == 0 || text_pages > text_kv_addresses->mapped_pages(text_address) ||
-        sequence.execution_frontier > text_committed) {
+        source.session.execution_frontier > text_committed) {
         throw std::logic_error("retained session Text KV coverage is inconsistent");
     }
     std::uint32_t backend_committed = 0;
     std::uint32_t backend_pages     = 0;
     if (backend != nullptr) {
-        if (!sequence.kv->backend) {
+        if (!source.kv.backend) {
             throw std::logic_error("retained session has no backend KV address");
         }
-        backend_committed = backend_kv_addresses->committed_frontier(*sequence.kv->backend);
+        backend_committed = backend_kv_addresses->committed_frontier(*source.kv.backend);
         backend_pages     = kv_pages_for_frontier(backend_committed);
-        if (backend_pages > backend_kv_addresses->mapped_pages(*sequence.kv->backend)) {
+        if (backend_pages > backend_kv_addresses->mapped_pages(*source.kv.backend)) {
             throw std::logic_error("retained session backend KV coverage is inconsistent");
         }
-    } else if (sequence.kv->backend) {
+    } else if (source.kv.backend) {
         throw std::logic_error("retained session backend KV address has no backing cache");
     }
 
@@ -501,25 +614,15 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
         config.backend_page_stride = backend_layout->page_stride;
     }
 
-    SnapshotSession session;
-    session.tokens                     = static_cast<std::uint32_t>(tokens);
-    session.execution_frontier         = sequence.execution_frontier;
-    session.ledger_frontier            = sequence.ledger_frontier;
-    session.text_kv_valid              = sequence.text_kv_valid;
-    session.mtp_kv_valid               = sequence.mtp_kv_valid;
-    session.rope_delta                 = sequence.rope_delta;
-    session.tail_hidden_valid          = sequence.tail_hidden_valid ? 1 : 0;
+    SnapshotSession session            = source.session;
     session.text_committed_frontier    = text_committed;
     session.backend_committed_frontier = backend_committed;
     session.text_pages                 = text_pages;
     session.backend_pages              = backend_pages;
-    session.rebuild_work               = sequence.rebuild_work;
-    session.rebuild_tail_begin         = sequence.rebuild_tail_begin;
-    session.dflash_context_frontier    = sequence.dflash_context_frontier;
 
     qwen3_5::RetainedSessionSnapshot snapshot;
     snapshot.tokens         = session.tokens;
-    snapshot.session_digest = ledger_digest(sequence.ledger);
+    snapshot.session_digest = ledger_digest(source.ledger);
     SnapshotWriter writer(snapshot.bytes);
     writer.bytes(kSessionSnapshotMagic, sizeof(kSessionSnapshotMagic));
     writer.pod(kSessionSnapshotVersion);
@@ -527,22 +630,22 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
     writer.bytes(model_binding.data(), model_binding.size());
     write_config(writer, config);
     write_session(writer, session);
-    write_vector(writer, sequence.ledger);
-    write_vector(writer, sequence.prefix_identity.token_types());
+    write_vector(writer, source.ledger);
+    write_vector(writer, std::span(source.identity.token_types()));
     for (std::size_t axis = 0; axis < 3; ++axis) {
-        write_vector(writer, sequence.prefix_identity.position_axis(axis));
+        write_vector(writer, std::span(source.identity.position_axis(axis)));
     }
-    write_vision_items(writer, sequence.prefix_identity.vision_items());
-    write_vector(writer, sequence.prefix_identity.rewrite_execution_frontiers());
-    write_vector(writer, sequence.prefix_digests.image());
+    write_vision_items(writer, source.identity.vision_items());
+    write_vector(writer, std::span(source.identity.rewrite_execution_frontiers()));
+    write_vector(writer, std::span(source.digests.image()));
 
     // Checkpoint directory: rewrite checkpoint, long anchors, and the StateImage table map.
-    writer.pod<std::uint8_t>(sequence.rewrite_checkpoint.valid ? 1 : 0);
-    writer.pod<std::uint8_t>(static_cast<std::uint8_t>(sequence.rewrite_checkpoint.kind));
-    writer.pod<std::uint32_t>(sequence.rewrite_checkpoint.frontier);
-    writer.pod(sequence.rewrite_checkpoint.rebuild_work);
-    writer.pod<std::uint32_t>(static_cast<std::uint32_t>(sequence.long_anchors.size()));
-    for (const LongAnchorCheckpoint& anchor : sequence.long_anchors) {
+    writer.pod<std::uint8_t>(source.rewrite.valid ? 1 : 0);
+    writer.pod<std::uint8_t>(static_cast<std::uint8_t>(source.rewrite.kind));
+    writer.pod<std::uint32_t>(source.rewrite.frontier);
+    writer.pod(source.rewrite.rebuild_work);
+    writer.pod<std::uint32_t>(static_cast<std::uint32_t>(source.anchors.size()));
+    for (const LongAnchorCheckpoint& anchor : source.anchors) {
         writer.pod<std::uint32_t>(anchor.frontier);
         writer.pod<std::uint32_t>(anchor.ordinal);
         writer.pod(anchor.rebuild_work);
@@ -634,7 +737,7 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
                        snapshot_traffic_.main_kv_d2h_pages, snapshot_traffic_.main_kv_d2h_bytes);
     if (backend != nullptr && session.backend_pages != 0) {
         copy_address_pages(*backend_kv_addresses, *backend_kv_pages, backend->page_pool(),
-                           *sequence.kv->backend, session.backend_pages, *backend_layout,
+                           *source.kv.backend, session.backend_pages, *backend_layout,
                            backend_kv_offset, snapshot_traffic_.backend_kv_d2h_pages,
                            snapshot_traffic_.backend_kv_d2h_bytes);
     }
@@ -642,12 +745,8 @@ ProgramImpl::save_continuation(const ContinuationHandle& continuation,
     return snapshot;
 }
 
-ContinuationHandle
-ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
-                                  std::string_view model_binding) {
-    if (has_context_transaction() || pending_transaction_) {
-        throw std::logic_error("cannot restore a session during a resource transaction");
-    }
+ParsedSnapshot ProgramImpl::parse_snapshot(std::span<const std::uint8_t> snapshot,
+                                           std::string_view model_binding) const {
     if (speculative_backend == SpeculativeBackend::DFlash) {
         throw std::invalid_argument("session persistence does not support the DFlash backend");
     }
@@ -684,7 +783,7 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
     const StateImageHostLayout& state_layout = state_images->host_layout();
     const DeviceKVPagePool& text_pool        = text_kv_pages->physical_pool();
     const HostKVPageLayout text_layout       = plan_host_kv_page_layout(text_pool.geometry());
-    qwen3_5::PagedKVCache* backend           = backend_kv_cache();
+    const qwen3_5::PagedKVCache* backend     = backend_kv_cache();
     std::optional<HostKVPageLayout> backend_layout;
     if (backend != nullptr) {
         backend_layout = plan_host_kv_page_layout(backend->page_pool().geometry());
@@ -782,12 +881,6 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
          rewrite_kind_value > static_cast<std::uint8_t>(RewriteCheckpointKind::ResponseReplay))) {
         throw std::invalid_argument("session snapshot rewrite checkpoint is inconsistent");
     }
-    struct SnapshotAnchor {
-        std::uint32_t frontier = 0;
-        std::uint32_t ordinal  = 0;
-        runtime::PrefillWork rebuild_work;
-        std::int32_t image = -1;
-    };
     const std::uint32_t anchor_count = reader.pod<std::uint32_t>();
     if (anchor_count > 64U) {
         throw std::invalid_argument("session snapshot anchor count is out of range");
@@ -832,7 +925,6 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
     for (std::uint32_t index = 0; index < image_count; ++index) {
         image_payloads[index] = reader.payload(state_layout.image_bytes);
     }
-    const std::uint8_t* state_payload = image_payloads[static_cast<std::size_t>(endpoint_image)];
     const std::uint8_t* text_payload =
         reader.payload(config.text_page_stride * session.text_pages);
     const std::uint8_t* backend_payload =
@@ -843,23 +935,119 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
         throw std::invalid_argument("session snapshot has trailing bytes");
     }
 
-    if (text_pool.available_pages() < session.text_pages ||
-        (backend != nullptr &&
-         backend->page_pool().available_pages() < session.backend_pages)) {
-        throw std::invalid_argument(
-            "session snapshot does not fit the free KV capacity; evict other sessions first");
+    ParsedSnapshot parsed;
+    parsed.session           = session;
+    parsed.ledger            = std::move(ledger);
+    parsed.token_types       = std::move(token_types);
+    parsed.positions         = std::move(positions);
+    parsed.vision_items      = std::move(vision_items);
+    parsed.rewrite_frontiers = std::move(rewrite_frontiers);
+    parsed.digest_image      = std::move(digest_image);
+    if (rewrite_valid_flag != 0) {
+        parsed.rewrite = RewriteCheckpoint{
+            .valid        = true,
+            .kind         = static_cast<RewriteCheckpointKind>(rewrite_kind_value),
+            .frontier     = rewrite_frontier,
+            .rebuild_work = rewrite_work,
+        };
     }
+    parsed.anchors         = std::move(anchors);
+    parsed.endpoint_image  = endpoint_image;
+    parsed.rewrite_image   = rewrite_image;
+    parsed.image_payloads  = std::move(image_payloads);
+    parsed.text_layout     = text_layout;
+    parsed.text_payload    = text_payload;
+    parsed.backend_layout  = backend_layout;
+    parsed.backend_payload = backend_payload;
+    return parsed;
+}
 
-    // Page uploads run through a temporarily activated address space, which needs one execution
-    // row; rows are lane-indexed and held only by active requests, so any idle lane's row works.
-    std::optional<std::int32_t> free_row;
+bool ProgramImpl::snapshot_kv_fits(std::uint32_t text_pages,
+                                   std::uint32_t backend_pages) const noexcept {
+    const qwen3_5::PagedKVCache* backend = backend_kv_cache();
+    return text_kv_pages->physical_pool().available_pages() >= text_pages &&
+           (backend == nullptr || backend->page_pool().available_pages() >= backend_pages);
+}
+
+// Page uploads run through a temporarily activated address space, which needs one execution row;
+// rows are lane-indexed and held only by active requests, so any idle lane's row works.
+std::optional<std::int32_t> ProgramImpl::idle_execution_row() const noexcept {
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         if (requests[lane].lifecycle == Lifecycle::Empty &&
             active_continuations[lane] == continuation_capacity) {
-            free_row = static_cast<std::int32_t>(lane);
-            break;
+            return static_cast<std::int32_t>(lane);
         }
     }
+    return std::nullopt;
+}
+
+// A restored image prefers a Device slot and falls back to a HostOnly replica (the shape a demoted
+// checkpoint has) when the Device pool is occupied by other sessions.
+std::optional<StateImageHandle> ProgramImpl::stage_snapshot_image(const std::uint8_t* payload) {
+    const StateImageHostLayout& state_layout = state_images->host_layout();
+    const qwen3_5::HostStateImageConstView view{reinterpret_cast<const std::byte*>(payload),
+                                                &state_layout};
+    std::optional<StateImageHandle> handle = state_store->reserve_reset(device.stream);
+    if (handle) {
+        state_images->copy_from_host(view, state_store->physical_slot(*handle), device.stream);
+        ++snapshot_traffic_.state_h2d_count;
+        snapshot_traffic_.state_h2d_bytes += state_layout.image_bytes;
+        return handle;
+    }
+    return state_store->adopt_host_image(view);
+}
+
+// Maps and fills one address space of a snapshot; it stays active on `row` for the caller.
+// Nullopt when no address space is free.
+std::optional<KVAddressSpaceHandle> ProgramImpl::stage_snapshot_kv(
+    KVAddressSpaceStore& addresses, DeviceKVPagePool& pool, std::uint32_t page_count,
+    std::uint32_t committed, const HostKVPageLayout& layout, const std::uint8_t* payload,
+    std::int32_t row, std::uint64_t& h2d_pages, std::uint64_t& h2d_bytes) {
+    std::optional<KVAddressSpaceHandle> address = addresses.create_inactive();
+    if (!address || page_count == 0) { return address; }
+    try {
+        addresses.activate(*address, page_count, row, device.stream);
+        // ensure_mapped_to_tokens (upstream 03177b91) treats coverage as a lower bound; a fresh
+        // address has no pages, so this maps exactly pages_for(committed).
+        addresses.ensure_mapped_to_tokens(*address, committed, device.stream);
+        if (addresses.mapped_pages(*address) != page_count) {
+            throw std::invalid_argument(
+                "session snapshot KV page count does not match its committed tokens");
+        }
+        addresses.commit_frontier(*address, committed);
+        std::vector<DeviceKVPageHandle> destinations;
+        destinations.reserve(page_count);
+        for (std::uint32_t page = 0; page < page_count; ++page) {
+            destinations.push_back(addresses.physical_page(*address, page));
+        }
+        pool.copy_from_host(
+            reinterpret_cast<const std::byte*>(payload), layout,
+            std::span<const DeviceKVPageHandle>(destinations.data(), destinations.size()),
+            device.stream);
+        h2d_pages += page_count;
+        h2d_bytes += static_cast<std::uint64_t>(page_count) * layout.page_stride;
+    } catch (...) {
+        if (addresses.active(*address)) { addresses.deactivate(*address); }
+        (void)addresses.release(*address);
+        throw;
+    }
+    return address;
+}
+
+ContinuationHandle
+ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
+                                  std::string_view model_binding) {
+    if (has_context_transaction() || pending_transaction_) {
+        throw std::logic_error("cannot restore a session during a resource transaction");
+    }
+    ParsedSnapshot parsed          = parse_snapshot(snapshot, model_binding);
+    const SnapshotSession& session = parsed.session;
+    qwen3_5::PagedKVCache* backend = backend_kv_cache();
+    if (!snapshot_kv_fits(session.text_pages, session.backend_pages)) {
+        throw std::invalid_argument(
+            "session snapshot does not fit the free KV capacity; evict other sessions first");
+    }
+    const std::optional<std::int32_t> free_row = idle_execution_row();
     if (!free_row) {
         throw std::logic_error("session restore requires an idle execution lane");
     }
@@ -871,27 +1059,12 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
     }
 
     std::optional<StateImageHandle> state;
-    std::vector<std::optional<StateImageHandle>> extra_images(image_count);
+    std::vector<std::optional<StateImageHandle>> extra_images(parsed.image_payloads.size());
     std::optional<KVAddressSpaceHandle> text_address;
     std::optional<KVAddressSpaceHandle> backend_address;
     try {
-        // Every restored image prefers a Device slot and falls back to a HostOnly replica (the
-        // shape a demoted checkpoint has) when the Device pool is occupied by other sessions.
-        const auto stage_image = [&](const std::uint8_t* payload)
-            -> std::optional<StateImageHandle> {
-            const qwen3_5::HostStateImageConstView view{
-                reinterpret_cast<const std::byte*>(payload), &state_layout};
-            std::optional<StateImageHandle> handle = state_store->reserve_reset(device.stream);
-            if (handle) {
-                state_images->copy_from_host(view, state_store->physical_slot(*handle),
-                                             device.stream);
-                ++snapshot_traffic_.state_h2d_count;
-                snapshot_traffic_.state_h2d_bytes += state_layout.image_bytes;
-                return handle;
-            }
-            return state_store->adopt_host_image(view);
-        };
-        state = stage_image(state_payload);
+        state = stage_snapshot_image(
+            parsed.image_payloads[static_cast<std::size_t>(parsed.endpoint_image)]);
         if (!state) {
             throw std::invalid_argument(
                 "session snapshot does not fit the free state capacity; evict other sessions "
@@ -904,64 +1077,28 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
             context_cache.max_long_anchors_per_continuation.value_or(0);
         const auto upload_image = [&](std::int32_t index) {
             const auto slot_index = static_cast<std::size_t>(index);
-            if (index == endpoint_image || extra_images[slot_index]) { return; }
-            extra_images[slot_index] = stage_image(image_payloads[slot_index]);
+            if (index == parsed.endpoint_image || extra_images[slot_index]) { return; }
+            extra_images[slot_index] = stage_snapshot_image(parsed.image_payloads[slot_index]);
         };
-        if (rewrite_valid_flag != 0) { upload_image(rewrite_image); }
-        for (const SnapshotAnchor& anchor : anchors) {
+        if (parsed.rewrite.valid) { upload_image(parsed.rewrite_image); }
+        for (const SnapshotAnchor& anchor : parsed.anchors) {
             if (anchor.ordinal <= anchor_capacity) { upload_image(anchor.image); }
         }
 
-        const auto build_address =
-            [&](KVAddressSpaceStore& addresses, DeviceKVPagePool& pool, std::uint32_t page_count,
-                std::uint32_t committed, const HostKVPageLayout& layout,
-                const std::uint8_t* payload, std::uint64_t& h2d_pages,
-                std::uint64_t& h2d_bytes) -> KVAddressSpaceHandle {
-            std::optional<KVAddressSpaceHandle> address = addresses.create_inactive();
-            if (!address) {
-                throw std::invalid_argument(
-                    "session snapshot does not fit the KV address capacity; evict other "
-                    "sessions first");
-            }
-            if (page_count == 0) { return *address; }
-            try {
-                addresses.activate(*address, page_count, *free_row, device.stream);
-                // ensure_mapped_to_tokens (upstream 03177b91) treats coverage as a lower bound;
-                // a fresh address has no pages, so this maps exactly pages_for(committed).
-                addresses.ensure_mapped_to_tokens(*address, committed, device.stream);
-                if (addresses.mapped_pages(*address) != page_count) {
-                    throw std::invalid_argument(
-                        "session snapshot KV page count does not match its committed tokens");
-                }
-                addresses.commit_frontier(*address, committed);
-                std::vector<DeviceKVPageHandle> destinations;
-                destinations.reserve(page_count);
-                for (std::uint32_t page = 0; page < page_count; ++page) {
-                    destinations.push_back(addresses.physical_page(*address, page));
-                }
-                pool.copy_from_host(reinterpret_cast<const std::byte*>(payload), layout,
-                                    std::span<const DeviceKVPageHandle>(destinations.data(),
-                                                                        destinations.size()),
-                                    device.stream);
-                h2d_pages += page_count;
-                h2d_bytes += static_cast<std::uint64_t>(page_count) * layout.page_stride;
-            } catch (...) {
-                if (addresses.active(*address)) { addresses.deactivate(*address); }
-                (void)addresses.release(*address);
-                throw;
-            }
-            return *address;
-        };
-        text_address = build_address(*text_kv_addresses, text_kv_pages->physical_pool(),
-                                     session.text_pages, session.text_committed_frontier,
-                                     text_layout, text_payload,
-                                     snapshot_traffic_.main_kv_h2d_pages,
-                                     snapshot_traffic_.main_kv_h2d_bytes);
+        text_address = stage_snapshot_kv(
+            *text_kv_addresses, text_kv_pages->physical_pool(), session.text_pages,
+            session.text_committed_frontier, parsed.text_layout, parsed.text_payload, *free_row,
+            snapshot_traffic_.main_kv_h2d_pages, snapshot_traffic_.main_kv_h2d_bytes);
         if (backend != nullptr) {
-            backend_address = build_address(
+            backend_address = stage_snapshot_kv(
                 *backend_kv_addresses, backend->page_pool(), session.backend_pages,
-                session.backend_committed_frontier, *backend_layout, backend_payload,
-                snapshot_traffic_.backend_kv_h2d_pages, snapshot_traffic_.backend_kv_h2d_bytes);
+                session.backend_committed_frontier, *parsed.backend_layout, parsed.backend_payload,
+                *free_row, snapshot_traffic_.backend_kv_h2d_pages,
+                snapshot_traffic_.backend_kv_h2d_bytes);
+        }
+        if (!text_address || (backend != nullptr && !backend_address)) {
+            throw std::invalid_argument("session snapshot does not fit the KV address capacity; "
+                                        "evict other sessions first");
         }
         device.synchronize();
 
@@ -980,12 +1117,13 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
         unbind_sequence_kv(sequence);
         sequence.lane = static_cast<std::uint32_t>(*free_row);
 
-        sequence.ledger.assign(ledger.begin(), ledger.end());
+        sequence.ledger.assign(parsed.ledger.begin(), parsed.ledger.end());
         sequence.ngram_observed = 0;
-        sequence.prefix_identity.restore(std::move(token_types), std::move(positions),
-                                         std::move(vision_items), std::move(rewrite_frontiers));
+        sequence.prefix_identity.restore(
+            std::move(parsed.token_types), std::move(parsed.positions),
+            std::move(parsed.vision_items), std::move(parsed.rewrite_frontiers));
         sequence.prefix_identity.reserve(static_cast<std::size_t>(capacity) + 1ULL);
-        sequence.prefix_digests.restore(std::move(digest_image));
+        sequence.prefix_digests.restore(std::move(parsed.digest_image));
         sequence.prefix_digests.reserve(static_cast<std::size_t>(capacity) + 1ULL);
         sequence.execution_frontier       = session.execution_frontier;
         sequence.ledger_frontier          = session.ledger_frontier;
@@ -1012,22 +1150,18 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
         }
         const auto resolve_image =
             [&](std::int32_t index) -> std::optional<StateImageHandle> {
-            if (index == endpoint_image) { return sequence.state.read; }
+            if (index == parsed.endpoint_image) { return sequence.state.read; }
             return extra_images[static_cast<std::size_t>(index)];
         };
-        if (rewrite_valid_flag != 0) {
-            if (const std::optional<StateImageHandle> handle = resolve_image(rewrite_image)) {
+        if (parsed.rewrite.valid) {
+            if (const std::optional<StateImageHandle> handle =
+                    resolve_image(parsed.rewrite_image)) {
                 sequence.rewrite_state      = *handle;
-                sequence.rewrite_checkpoint = RewriteCheckpoint{
-                    .valid        = true,
-                    .kind         = static_cast<RewriteCheckpointKind>(rewrite_kind_value),
-                    .frontier     = rewrite_frontier,
-                    .rebuild_work = rewrite_work,
-                };
+                sequence.rewrite_checkpoint = parsed.rewrite;
                 state_store->retain_checkpoint_reference(*handle);
             }
         }
-        for (const SnapshotAnchor& anchor : anchors) {
+        for (const SnapshotAnchor& anchor : parsed.anchors) {
             if (anchor.ordinal > anchor_capacity) { continue; }
             const std::optional<StateImageHandle> handle = resolve_image(anchor.image);
             if (!handle) { continue; }
@@ -1079,6 +1213,149 @@ ProgramImpl::restore_continuation(std::span<const std::uint8_t> snapshot,
             if (image) { (void)state_store->release(*image); }
         }
         if (slot_index) { release_continuation_slot_best_effort(*slot_index); }
+        throw;
+    }
+}
+
+bool ProgramImpl::can_restore_shared_prefix(std::uint32_t frontier) const noexcept {
+    if (frontier == 0 || frontier > capacity ||
+        std::none_of(shared_prefix_slots.begin(), shared_prefix_slots.end(),
+                     [](const SharedPrefixSlot& slot) {
+                         return slot.role == SharedPrefixSlotRole::Free;
+                     })) {
+        return false;
+    }
+    const std::uint32_t pages = kv_pages_for_frontier(frontier);
+    return snapshot_kv_fits(pages, backend_kv_cache() == nullptr ? 0U : pages);
+}
+
+std::optional<SharedPrefixPublication>
+ProgramImpl::restore_shared_prefix(std::span<const std::uint8_t> snapshot,
+                                   std::string_view model_binding,
+                                   const qwen3_5::PrefixShortlistKey& expected) {
+    if (has_context_transaction() || pending_transaction_) {
+        throw std::logic_error("cannot restore a shared prefix during a resource transaction");
+    }
+    ParsedSnapshot parsed          = parse_snapshot(snapshot, model_binding);
+    const SnapshotSession& session = parsed.session;
+    const std::uint32_t frontier   = session.tokens;
+    // MTP publishes one column less than its address space holds: the column at the frontier waits
+    // for the token that follows the prefix.
+    const std::uint32_t backend_frontier = backend_frontier_at(speculative_backend, frontier);
+    if (frontier != expected.frontier || session.execution_frontier != frontier ||
+        session.text_kv_valid != frontier || session.text_committed_frontier != frontier ||
+        session.mtp_kv_valid != backend_frontier ||
+        session.backend_committed_frontier < backend_frontier ||
+        session.backend_committed_frontier > frontier ||
+        session.rebuild_work.tokens != frontier || parsed.rewrite.valid ||
+        !parsed.anchors.empty() ||
+        (is_masked_draft_backend(speculative_backend) &&
+         session.dflash_context_frontier != frontier)) {
+        throw std::invalid_argument("session snapshot does not hold the expected shared prefix");
+    }
+    auto backing    = std::make_shared<PreparedCaptureBacking>();
+    backing->ledger = std::move(parsed.ledger);
+    backing->prefix_identity.restore(std::move(parsed.token_types), std::move(parsed.positions),
+                                     std::move(parsed.vision_items),
+                                     std::move(parsed.rewrite_frontiers));
+    PrefixShortlistDigests digests;
+    digests.assign(backing->ledger, backing->prefix_identity);
+    auto identity           = std::make_shared<PreparedCaptureIdentity>();
+    identity->backing       = std::move(backing);
+    identity->rebuild_work  = session.rebuild_work;
+    identity->shortlist_key = qwen3_5::PrefixShortlistKey{
+        .digests      = digests.at(frontier),
+        .frontier     = frontier,
+        .identity_tag = capture_identity_tag(speculative_backend, proposal_head, kv_storage),
+    };
+    if (identity->shortlist_key != expected || digests.image() != parsed.digest_image) {
+        throw std::invalid_argument("shared prefix snapshot does not hold its named content");
+    }
+
+    const std::optional<std::int32_t> free_row = idle_execution_row();
+    if (!free_row || !can_restore_shared_prefix(frontier)) { return std::nullopt; }
+    const auto index = static_cast<std::uint32_t>(std::distance(
+        shared_prefix_slots.begin(),
+        std::find_if(shared_prefix_slots.begin(), shared_prefix_slots.end(),
+                     [](const SharedPrefixSlot& slot) {
+                         return slot.role == SharedPrefixSlotRole::Free;
+                     })));
+
+    qwen3_5::PagedKVCache* backend = backend_kv_cache();
+    std::optional<StateImageHandle> state;
+    std::optional<KVAddressSpaceHandle> text_address;
+    std::optional<KVAddressSpaceHandle> backend_address;
+    const auto release_staging = [&]() noexcept {
+        try {
+            device.synchronize();
+        } catch (...) {}
+        const auto release_address = [](KVAddressSpaceStore* addresses,
+                                        std::optional<KVAddressSpaceHandle>& address) {
+            if (!address) { return; }
+            if (addresses->active(*address)) { addresses->deactivate(*address); }
+            (void)addresses->release(*address);
+            address.reset();
+        };
+        release_address(backend_kv_addresses.get(), backend_address);
+        release_address(text_kv_addresses.get(), text_address);
+        if (state) { (void)state_store->release(*state); }
+    };
+    try {
+        state = stage_snapshot_image(
+            parsed.image_payloads[static_cast<std::size_t>(parsed.endpoint_image)]);
+        if (!state) { return std::nullopt; }
+        text_address = stage_snapshot_kv(
+            *text_kv_addresses, text_kv_pages->physical_pool(), session.text_pages, frontier,
+            parsed.text_layout, parsed.text_payload, *free_row,
+            snapshot_traffic_.main_kv_h2d_pages, snapshot_traffic_.main_kv_h2d_bytes);
+        if (backend != nullptr) {
+            backend_address = stage_snapshot_kv(
+                *backend_kv_addresses, backend->page_pool(), session.backend_pages,
+                session.backend_committed_frontier, *parsed.backend_layout, parsed.backend_payload,
+                *free_row, snapshot_traffic_.backend_kv_h2d_pages,
+                snapshot_traffic_.backend_kv_h2d_bytes);
+        }
+        if (!text_address || (backend != nullptr && !backend_address)) {
+            release_staging();
+            return std::nullopt;
+        }
+        device.synchronize();
+
+        // The shape publish_active_capture leaves behind: an immutable image with this owner's
+        // checkpoint reference, and inactive address spaces protected up to their frontier.
+        if (state_store->role(*state) == StateImageRole::ActiveMutable) {
+            state_store->freeze(*state);
+        }
+        text_kv_addresses->deactivate(*text_address);
+        text_kv_addresses->set_checkpoint_requirement(*text_address, frontier);
+        if (backend_address) {
+            if (backend_kv_addresses->active(*backend_address)) {
+                backend_kv_addresses->deactivate(*backend_address);
+            }
+            backend_kv_addresses->set_checkpoint_requirement(*backend_address, backend_frontier);
+        }
+        SharedPrefixState restored{
+            .kv       = SequenceKVBundle{.text = *text_address, .backend = backend_address},
+            .state    = *state,
+            .identity = std::move(identity),
+            .frontier = frontier,
+            .backend_frontier  = backend_frontier,
+            .rope_delta        = session.rope_delta,
+            .tail_hidden_valid = session.tail_hidden_valid != 0,
+            .rebuild_work      = session.rebuild_work,
+        };
+        qwen3_5::SharedPrefixSummary summary = shared_prefix_summary(restored);
+        state_store->retain_checkpoint_reference(*state);
+        shared_prefix_states[index]     = std::move(restored);
+        shared_prefix_slots[index].role = SharedPrefixSlotRole::Catalogued;
+        advance_resource_revision();
+        return SharedPrefixPublication{
+            .handle  = ContractAccess::make_shared_prefix(this, index,
+                                                          shared_prefix_slots[index].generation),
+            .summary = std::move(summary),
+        };
+    } catch (...) {
+        release_staging();
         throw;
     }
 }

@@ -7,6 +7,7 @@
 #include "runtime/engine/kv_capacity.h"
 
 #include <memory>
+#include <string>
 
 namespace ninfer::runtime {
 
@@ -34,6 +35,8 @@ struct ConstructedModel {
     std::unique_ptr<ModelInstance> instance;
     LoadSummary load;
     ContextMachineCostModel context_cost;
+    // Container id and size of the loaded file set; a new conversion has a new id.
+    std::string artifact_identity;
 };
 
 [[nodiscard]] ConstructedModel construct_model(const EngineOptions& options, DeviceContext& device);
