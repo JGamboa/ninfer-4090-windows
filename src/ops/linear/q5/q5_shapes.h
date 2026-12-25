@@ -22,4 +22,9 @@ namespace ninfer::ops::detail {
 [[nodiscard]] Q5Launch select_q5_dense_n512_k2048(std::int32_t tokens);
 [[nodiscard]] Q5Launch select_q5_dense_n2048_k4096(std::int32_t tokens);
 
+// Qwen3.5-4B H=2560 dense projections (every row count) and its MLP down projection.
+[[nodiscard]] Q5Launch select_q5_dense_k2560(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_dense_n2560_k9216(std::int32_t tokens);
+[[nodiscard]] Q5Launch select_q5_dense_n2560_k20480(std::int32_t tokens);
+
 } // namespace ninfer::ops::detail

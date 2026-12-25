@@ -183,7 +183,16 @@ int q5_a16_conformance() {
                                    DenseShape{8192, 2048, 317U, Comparison::Sampled},
                                    DenseShape{4096, 2048, 331U, Comparison::Full},
                                    DenseShape{512, 2048, 337U, Comparison::Full},
-                                   DenseShape{2048, 4096, 347U, Comparison::Full}}) {
+                                   DenseShape{2048, 4096, 347U, Comparison::Full},
+                                   // Qwen3.5-4B (H=2560).
+                                   DenseShape{9216, 2560, 353U, Comparison::Sampled},
+                                   DenseShape{8192, 2560, 359U, Comparison::Sampled},
+                                   DenseShape{4096, 2560, 367U, Comparison::Full},
+                                   DenseShape{1024, 2560, 373U, Comparison::Full},
+                                   DenseShape{2560, 4096, 379U, Comparison::Full},
+                                   DenseShape{2560, 9216, 383U, Comparison::Sampled},
+                                   // The DFlash feature projection of Qwen3.5-4B.
+                                   DenseShape{2560, 20480, 389U, Comparison::Sampled}}) {
         failures += run_shape("Q5_A16", ActivationCompute::A16, make_q5_g64_fp16_weight,
                               {shape.n, shape.k, shape.seed, shape.comparison, false, dense});
     }

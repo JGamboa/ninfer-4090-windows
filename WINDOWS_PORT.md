@@ -44,6 +44,9 @@ This is a downstream port. Full credit to the original authors:
   Qwen4 PLE IQ4_NL table (`tools/artifact/formats.py`, `tools/artifact/codecs/iq4_nl.py`,
   `tools/convert/quantization/iq4_nl.py`). Table and layout only, written for this tree; the
   llama.cpp commit is not pinned (no checkout on this machine).
+- **[z-lab/Qwen3.5-4B-DFlash](https://huggingface.co/z-lab/Qwen3.5-4B-DFlash)** (Z-Lab and Modal) —
+  Apache-2.0, revision `9a1996cc`: the DFlash draft weights for Qwen3.5-4B. Weights and
+  configuration only; none of its code is used.
 
 All original work remains under the Apache-2.0 license of the upstream projects. This
 port only adds Windows-compatibility shims; it does not change the engine's algorithms,
@@ -1625,3 +1628,88 @@ greedy, KV fp8, one binary on/off, median of three: decode 189.5 -> 199.4 tok/s 
 178.2 -> 187.2 (+5.0 %) after the 8K prompt, byte-identical text. MTP verify rounds (2 or 3 columns) lose
 5-8 % with it, so it launches only in a call of one column. That explains about 15 % of the 185 -> 250 tok/s
 gap to ninfer-all (+10 of 65 tok/s); the rest is elsewhere.
+
+## Native Qwen3.5-4B (hidden 2560) (2026-12-25)
+
+Text only, on branch `feat/qwen35-4b` (the DFlash draft is described below). Recipe `qwen3_5_4b`: every text
+projection in Q5, embedding and output head in Q6, norms, convolution and GDN A/B in BF16. No code
+from other repositories.
+
+What the 4B needed that no 27B/35B/Qwen4 route covered:
+
+- Q5 Linear `[1024|4096|8192|9216, 2560]`, `[2560, 4096|9216]`; Q6 head `[248320, 2560]`.
+- Attention and GDN input parents `[10240, 2560]` and `[12288, 2560]` (A16 only).
+- LinearAdd and LinearSwiGLU as composed routes (projection into workspace, then residual add or
+  SiLU product); there are no fused kernels at this width.
+- GDN gating `[32, 2560]`.
+- Full attention with 16 query heads over 4 KV heads (27B is 24/4, 35B is 16/2), with its own warp
+  layout for 5 and 6 columns in the int8 KV kernels.
+
+`tokenizer_config.json` of the abliterated checkpoint lacks `add_bos_token: false`, which the
+frontend requires. Its `generation_config.json` also names only `<|endoftext|>` as end of turn, so
+answers ran past `<|im_end|>` and tool calls came back as text; convert with
+`--resource generation_config.json=PATH` holding `"eos_token_id": [248046, 248044]`.
+
+Measured on the RTX 4090 with `huihui-ai/Huihui-Qwen3.5-4B-abliterated`, `--max-context 32768`,
+against the same checkpoint zero-padded to the 27B widths (`tools/convert/qwen35_pad27b.py`):
+
+| | native | padded |
+|---|---|---|
+| artifact | 3.4 GB | 9.6 GB |
+| GPU memory serving | 5.1 GB | 10.8 GB |
+| decode, 600 tokens, one request | 243 tok/s | 99 tok/s |
+| prefill, 9354 tokens | ~11.4k tok/s | ~5.2k tok/s |
+
+Eight concurrent requests: ~700 tok/s aggregate at 5.8 GB (padded: ~520 tok/s, 11.8 GB). Some
+greedy answers differ from the single-request ones at both widths (the batched routes round
+differently); each single request repeats exactly.
+
+Verified: 28 affected op tests plus the softmax attention suite (with the new 16/4 geometry) pass.
+
+### 8-bit activations for prefill (`qwen3_5_4b_a8`, 2026-12-25)
+
+The recipe `qwen3_5_4b_a8` grants `AllowA8` on the text projections. No new kernels: from 129
+columns the input parents, the MLP gate/up and the two composed residual projections run the
+existing dense Q5/Q6 A8 GEMM (`qdense_project_a8`); decode stays A16.
+
+| | `qwen3_5_4b` | `qwen3_5_4b_a8` |
+|---|---|---|
+| prefill, 9354 tokens, `ninfer-serve` | 10.9-11.7k tok/s | 21.0-22.1k tok/s |
+| decode, 600 tokens | 243 tok/s | 243 tok/s |
+| GPU memory, `--max-context 32768` | 5.1 GB | 5.1 GB |
+| quick perplexity, bf16 KV | 8.4248 | 8.4084 |
+| long-context box question, 18 cases | 18/18 | 18/18 |
+
+Known limit: the composed MLP route below 129 columns rounds gate and up to BF16 before the SiLU
+product; on an outlier-heavy activation fixture one element exceeds the fused-kernel max-error
+bound by 1.4 %.
+
+### DFlash draft (`--components text,dflash`, 2026-12-25)
+
+The draft (6 layers, H=2560, 32/8 heads of 128, sliding window 4096 and one full layer, eight
+target taps) is stored in Q5. It needed: Q5 Linear `[2560, 20480]` for the feature projection, the
+three-output Q5 attention input parent `[6144, 2560]`, two plain Linears for the context K/V (no
+paired Q5 kernel), and the 24-layer GDN replay fold geometry, which speculation on this target
+needs whatever the draft.
+
+Measured with `ninfer-serve --max-context 32768`, one request at a time, greedy, abliterated
+target (the draft was trained against the official 4B); tok/s:
+
+| | no draft | `--draft-tokens 4` | `7` | `15` |
+|---|---|---|---|---|
+| math answer | 232 | 403 | 335 | 332 |
+| Python class | 243 | 430 | 388 | 388 |
+| repeat code with an edit | 236 | 514 | 534 | 681 |
+| English essay | 244 | 241 | 179 | 150 |
+| Spanish story | 243 | 204 | 140 | 117 |
+
+Use `--draft-tokens 4`, and no draft for prose or several users: 12 mixed requests with four lanes
+ran at 464-470 tok/s with the draft against 567-587 without. Prefill is unchanged (about 21k
+tok/s). GPU memory grows from 5.1 to 5.8 GB (four lanes: 5.4 to 6.7 GB).
+
+Greedy text with the draft is not identical to greedy text without it (the verify widths round
+differently). Scored by `ninfer-perplexity` on prompt plus answer, the mean NLL of the drafted
+answers is within 0.023 nats of the plain ones, in both directions.
+
+Verified: the Q5 Linear, attention input projection and GDN replay fold tests with the new shapes,
+and the converter tests. `test_engine_dflash_real` was not run: it requires the 35B and Vision.

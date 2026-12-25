@@ -48,6 +48,15 @@ struct Bf16Gdn35Geometry {
     static constexpr int kBlockN = 64;
 };
 
+// Qwen3.5-4B: the 35B head count and token tile over a 2560-wide input (40 K tiles, so split-K is
+// limited to 8, 4, 2 or unsplit).
+struct Bf16Gdn4bGeometry {
+    static constexpr int kHeads  = 32;
+    static constexpr int kHidden = 2560;
+    static constexpr int kBlockN = 64;
+};
+
+static_assert(Bf16Gdn4bGeometry::kHidden % kBf16GdnBlockK == 0);
 static_assert(Bf16Gdn27Geometry::kHidden % kBf16GdnBlockK == 0);
 static_assert(Bf16Gdn35Geometry::kHidden % kBf16GdnBlockK == 0);
 

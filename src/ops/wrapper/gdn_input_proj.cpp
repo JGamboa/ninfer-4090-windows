@@ -280,17 +280,24 @@ void require_q8_rowsplit(const Weight& weight, std::int32_t rows, const char* la
     }
 }
 
-// Q5/Q6 RowSplit G64 parent of the H=2048 GDN input projection (rows: query, key, value, z).
-void require_dense_rowsplit(const Weight& weight, std::int32_t rows, const char* label) {
+// Q5/Q6 RowSplit G64 parent of the H=2048 or H=2560 GDN input projection (rows: query, key, value, z).
+void require_dense_rowsplit(const Weight& weight, std::int32_t rows, std::int32_t hidden,
+                            const char* label) {
     if (!detail::qdense_is_dense_qtype(weight.qtype) || weight.layout != QuantLayout::RowSplit ||
         weight.scale_dtype != DType::FP16 || weight.group_size != 64 || weight.group != 64 ||
-        weight.ndim != 2 || weight.n != rows || weight.k != 2048 || weight.shape[0] != rows ||
-        weight.shape[1] != 2048 || weight.padded_shape[0] != rows ||
-        weight.padded_shape[1] != 2048 || weight.qhigh == nullptr || weight.high_plane_bytes == 0 ||
+        weight.ndim != 2 || weight.n != rows || weight.k != hidden || weight.shape[0] != rows ||
+        weight.shape[1] != hidden || weight.padded_shape[0] != rows ||
+        weight.padded_shape[1] != hidden || weight.qhigh == nullptr ||
+        weight.high_plane_bytes == 0 ||
         !aligned_to(weight.qdata, 16) || !aligned_to(weight.qhigh, 16) ||
         !aligned_to(weight.scales, 4)) {
         throw std::invalid_argument(std::string("gdn_input_proj: invalid ") + label);
     }
+}
+
+// H=2048, or the H=2560 of a Qwen3.5-4B Q5/Q6 parent.
+std::int32_t dense_hidden(const Weight& weight) noexcept {
+    return weight.k == 2560 && detail::qdense_is_dense_qtype(weight.qtype) ? 2560 : 2048;
 }
 
 void validate_policy(LinearPolicy policy) {
@@ -359,7 +366,7 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         return;
     }
 
-    constexpr std::int32_t kHidden  = 2048;
+    const std::int32_t kHidden      = dense_hidden(weight);
     constexpr std::int32_t kQkvRows = 8192;
     constexpr std::int32_t kZRows   = 4096;
     constexpr std::int32_t kRows    = kQkvRows + kZRows;
@@ -368,7 +375,7 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     require_matrix(z, kZRows, cols, "z");
     require_single_parent_nonoverlap(x, qkv, z);
     if (detail::qdense_is_dense_qtype(weight.qtype)) {
-        require_dense_rowsplit(weight, kRows, "query/key/value/z weight");
+        require_dense_rowsplit(weight, kRows, kHidden, "query/key/value/z weight");
         Tensor* outputs[] = {&qkv, &z};
         if (workspace != nullptr && detail::qdense_a8_admits(weight.qtype, cols, policy)) {
             detail::qdense_project_a8(x, weight, outputs, 2, *workspace, stream);
@@ -588,7 +595,7 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         return;
     }
 
-    constexpr std::int32_t kHidden    = 2048;
+    const std::int32_t kHidden        = dense_hidden(weight);
     constexpr std::int32_t kQueryRows = 2048;
     constexpr std::int32_t kKeyRows   = 2048;
     constexpr std::int32_t kValueRows = 4096;
@@ -597,7 +604,7 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
     const ConvGeometry geometry       = require_snapshot_input(x, kHidden);
     const bool dense                  = detail::qdense_is_dense_qtype(weight.qtype);
     if (dense) {
-        require_dense_rowsplit(weight, kChannels + kZRows, "query/key/value/z weight");
+        require_dense_rowsplit(weight, kChannels + kZRows, kHidden, "query/key/value/z weight");
     } else {
         require_q8_rowsplit(weight, kChannels + kZRows, "query/key/value/z weight");
     }
@@ -789,7 +796,7 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
         return;
     }
 
-    constexpr std::int32_t kHidden    = 2048;
+    const std::int32_t kHidden        = dense_hidden(weight);
     constexpr std::int32_t kQueryRows = 2048;
     constexpr std::int32_t kKeyRows   = 2048;
     constexpr std::int32_t kValueRows = 4096;
@@ -798,7 +805,7 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
     const ConvGeometry geometry       = require_record_input(x, kHidden);
     const bool dense                  = detail::qdense_is_dense_qtype(weight.qtype);
     if (dense) {
-        require_dense_rowsplit(weight, kChannels + kZRows, "query/key/value/z weight");
+        require_dense_rowsplit(weight, kChannels + kZRows, kHidden, "query/key/value/z weight");
     } else {
         require_q8_rowsplit(weight, kChannels + kZRows, "query/key/value/z weight");
     }
@@ -912,7 +919,8 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
     if (parent_qtype == QType::T5_G128_FP16 && parent_rows == 16384 && input_rows == 5120) {
         return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
     }
-    if (detail::qdense_is_dense_qtype(parent_qtype) && parent_rows == 12288 && input_rows == 2048) {
+    if (detail::qdense_is_dense_qtype(parent_qtype) && parent_rows == 12288 &&
+        (input_rows == 2048 || input_rows == 2560)) {
         (void)linear_workspace_capacity_bytes(parent_qtype, 8192, input_rows, policy, min_tokens,
                                               max_tokens);
         (void)linear_workspace_capacity_bytes(parent_qtype, 4096, input_rows, policy, min_tokens,
@@ -985,7 +993,8 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width) {
     validate_policy(policy);
     require_snapshot_capacity_domain(batch_size, min_width, max_width);
-    if (detail::qdense_is_dense_qtype(parent_qtype) && parent_rows == 12288 && input_rows == 2048) {
+    if (detail::qdense_is_dense_qtype(parent_qtype) && parent_rows == 12288 &&
+        (input_rows == 2048 || input_rows == 2560)) {
         (void)gdn_input_proj_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows, policy,
                                                       batch_size * min_width,
                                                       batch_size * max_width);
@@ -1047,7 +1056,8 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width) {
     validate_policy(policy);
     require_record_capacity_domain(batch_size, min_width, max_width);
-    if (detail::qdense_is_dense_qtype(parent_qtype) && parent_rows == 12288 && input_rows == 2048) {
+    if (detail::qdense_is_dense_qtype(parent_qtype) && parent_rows == 12288 &&
+        (input_rows == 2048 || input_rows == 2560)) {
         (void)gdn_input_proj_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows, policy,
                                                       batch_size * min_width,
                                                       batch_size * max_width);

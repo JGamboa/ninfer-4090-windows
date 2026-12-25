@@ -586,9 +586,9 @@ int run_q8_target() {
 // kA8G64MinTokens on, which the oracle applies, so the A16 criterion still holds (Q5 and Q6).
 int run_dense_target_case(DevicePackedWeight& parent, std::int32_t tokens, bool replay,
                           ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
-    constexpr std::int32_t kHidden = 2048;
+    const std::int32_t kHidden     = parent.view().k;
     constexpr std::int32_t kQRows  = 4096;
-    constexpr std::int32_t kKvRows = 512;
+    const std::int32_t kKvRows     = kHidden == 2560 ? 1024 : 512;
     const QType qtype              = parent.view().qtype;
     const bool a8 = ops::allows_a8(policy) &&
                     tokens >= kA8G64MinTokens;
@@ -600,7 +600,7 @@ int run_dense_target_case(DevicePackedWeight& parent, std::int32_t tokens, bool 
     Tensor x(input.p, DType::BF16, {kHidden, tokens}), q = query.tensor(), g = gate.tensor(),
                                                        k = key.tensor(), v = value.tensor();
     const auto capacity = ops::attn_input_proj_workspace_capacity_bytes(
-        qtype, 9216, kHidden, policy, tokens, tokens);
+        qtype, parent.view().n, kHidden, policy, tokens, tokens);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
     DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
     DeviceContext device;
@@ -688,6 +688,19 @@ int run_dense_target() {
         }
         failures += run_dense_target_case(parent, 193, true, ops::LinearPolicy::AllowA8);
     }
+    // Qwen3.5-4B parent [10240, 2560], Q5 and A16 only.
+    DevicePackedWeight small(
+        quantized_weight::make_patterned_weight(QType::Q5_G64_FP16, 10240, 2560, 229U));
+    for (const std::int32_t tokens : {1, 2, 6, 7, 8, 9, 16, 17, 33, 64, 65, 113, 129, 1024}) {
+        failures += run_dense_target_case(small, tokens, false);
+    }
+    for (const std::int32_t tokens : {1, 6, 65}) {
+        failures += run_dense_target_case(small, tokens, true);
+    }
+    for (const std::int32_t tokens : {1, 128, 129, 130, 257, 1024}) {
+        failures += run_dense_target_case(small, tokens, false, ops::LinearPolicy::AllowA8);
+    }
+    failures += run_dense_target_case(small, 193, true, ops::LinearPolicy::AllowA8);
     return failures;
 }
 
@@ -736,7 +749,7 @@ int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char*
         else
             launch();
         cuda_synchronize(stream);
-        const std::string suffix = " Q8 " + std::string(profile) +
+        const std::string suffix = " QKV " + std::string(profile) +
                                    " A16 T=" + std::to_string(tokens) +
                                    (graph_replay ? " graph phase=" + std::to_string(phase) : "");
         failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation,
@@ -775,6 +788,20 @@ int run_q8_dflash2() {
         failures += run_q8_qkv_case(parent, kHidden, "DFlash2", tokens);
     for (int tokens : {1, 8, 16, 48, 49, 53, 54, 63, 64, 65, 96, 97, 112, 127, 128, 129})
         failures += run_q8_qkv_case(parent, kHidden, "DFlash2", tokens, true, 31);
+    return failures;
+}
+
+// The Q5 [6144,2560] parent of the Qwen3.5-4B DFlash draft: every proposal width of one to eight
+// lanes (16 columns each) is below 129; context append adds longer prefill chunks.
+int run_q5_draft() {
+    constexpr int kHidden = 2560;
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::Q5_G64_FP16, 6144, kHidden, 317U));
+    int failures = 0;
+    for (const int tokens : {1, 2, 8, 9, 15, 16, 17, 32, 33, 64, 65, 112, 113, 128, 129, 1024})
+        failures += run_q8_qkv_case(parent, kHidden, "Q5 draft", tokens);
+    for (const int tokens : {16, 128})
+        failures += run_q8_qkv_case(parent, kHidden, "Q5 draft", tokens, true, 31);
     return failures;
 }
 
@@ -829,6 +856,7 @@ int main(int argc, char** argv) {
         failures += run_q8_companion();
     }
     failures += run_q8_dflash2();
+    failures += run_q5_draft();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " attn_input_proj\n";
     return failures == 0 ? 0 : 1;
 }

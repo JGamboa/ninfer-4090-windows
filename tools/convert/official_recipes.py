@@ -212,6 +212,35 @@ def qwen3_6_27b_a8_mtp_q4q5(model, recipe, sources):
     _mtp_layer_q4q5(model, recipe, sources)
 
 
+def qwen3_5_4b(model, recipe, sources):
+    """Qwen3.5-4B (hidden 2560): every text projection in Q5, the GDN control A/B in BF16.
+
+    The engine registers Q5/Q6 routes only at this width, so a Q4/Q5 mix is not available, and
+    the DFlash draft, when selected, is stored in Q5 as well."""
+    if "num_experts" in model.config or model.config.get("hidden_size") != 2560:
+        raise ValueError("this official recipe requires the Qwen3.5-4B Dense geometry")
+    _optional(model, recipe)
+    for name, parameter in model.parameters.items():
+        if name.startswith("dflash/") and parameter.projection and name not in recipe.aliases:
+            _assign(recipe, name, Q5)
+    _assign(recipe, "text/token_embedding", Q6)
+    _assign(recipe, "text/output_head", Q6)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/layers/") or not parameter.projection:
+            continue
+        if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
+            continue
+        _assign(recipe, name, Q5)
+
+
+def qwen3_5_4b_a8(model, recipe, sources):
+    """`qwen3_5_4b` with AllowA8 on the inputs of the text layers' projections."""
+    qwen3_5_4b(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if name.startswith("text/layers/") and name.endswith(_PREFILL_A8):
+            recipe.assign(name, activation_policy="AllowA8")
+
+
 def qwen3_6_35b_a3b(model, recipe, sources):
     if "num_experts" not in model.config:
         raise ValueError("this official recipe requires Qwen3.5 MoE mathematics")
@@ -590,6 +619,8 @@ def _bonsai2_27b_mtp(layer):
 
 
 RECIPES = {
+    "qwen3_5_4b": qwen3_5_4b,
+    "qwen3_5_4b_a8": qwen3_5_4b_a8,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_a8_mtp_q4q5": qwen3_6_27b_a8_mtp_q4q5,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,

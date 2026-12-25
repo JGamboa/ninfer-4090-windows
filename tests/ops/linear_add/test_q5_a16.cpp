@@ -41,6 +41,14 @@ int q5_a16_conformance() {
         ninfer::test::linear_add::run_shape("Q5_A16 LinearAdd", WeightFormat::Q5G64F16S,
                                             ShapeCase{5120, 17408, 409U, kK17408RouteStarts,
                                                       kInteriors, kK17408GraphTokens, false, 512});
+    // Qwen3.5-4B outputs (H=2560): the projection + residual-add route.
+    constexpr std::array<std::int32_t, 4> k4bRouteStarts{9, 17, 33, 113};
+    constexpr std::array<std::int32_t, 4> k4bGraphTokens{1, 8, 65, 129};
+    for (const std::int32_t k : {4096, 9216}) {
+        failures += ninfer::test::linear_add::run_shape(
+            "Q5_A16 LinearAdd", WeightFormat::Q5G64F16S,
+            ShapeCase{2560, k, 431U, k4bRouteStarts, kInteriors, k4bGraphTokens});
+    }
     return failures;
 }
 

@@ -30,6 +30,7 @@ struct Geometry {
 constexpr Geometry kQwen27{"qwen3_6_27b", 5120, 48, false};
 constexpr Geometry kQwen38Parent{"qwen3_8_27b_parent", 5120, 48, true};
 constexpr Geometry kQwen35{"qwen3_6_35b_a3b", 2048, 32, true};
+constexpr Geometry kQwen354b{"qwen3_5_4b", 2560, 32, true};
 
 constexpr ReductionCriterion kGdnProjectionFp32{/*relative_l2=*/1.4e-6,
                                                 /*gross_absolute=*/5.0e-7,
@@ -541,6 +542,16 @@ int main() {
     for (int tokens : {2, 8, 15, 127, 128, 1024, 1025, 2048, 2049, 4097})
         failures += run_norm_projection_case(kQwen35, tokens, 0x7800u + tokens, norm_execution,
                                              tokens == 15);
+
+    // Qwen3.5-4B [32,2560]: split-K 8/4/2 and unsplit, both sides of each boundary.
+    failures += verify_workspace_capacity_contract(kQwen354b, {1, 1536, 1537, 3072, 3073, 6144});
+    for (const std::int32_t tokens : {1, 2, 7, 64, 65, 1536, 1537, 3072, 3073, 6144, 6145}) {
+        failures += run_projection_case(kQwen354b, tokens,
+                                        0x9000u + static_cast<std::uint32_t>(tokens), execution);
+    }
+    for (const int tokens : {1, 2, 8, 17, 64, 129, 1537}) {
+        failures += run_norm_projection_case(kQwen354b, tokens, 0x9800u + tokens, norm_execution);
+    }
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_gating_proj correctness\n";
     return failures == 0 ? 0 : 1;

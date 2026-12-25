@@ -127,6 +127,7 @@ struct Geometry {
 constexpr Geometry kGeometries[] = {
     {"d256-h24-kv4", 24, 4},
     {"d256-h16-kv2", 16, 2},
+    {"d256-h16-kv4", 16, 4},
 };
 
 ops::AttentionHeadGeometry op_geometry(const Geometry& geometry) {
@@ -2441,6 +2442,9 @@ int run_quantized_batch_cases(KvCacheStorage storage, std::uint32_t seed) {
                                 {7, 0, 5, 2, 6, 1, 4, 3},
                                 MappingPattern::Fragmented,
                                 seed + 3u});
+    failures += run_batch_case(
+        kGeometries[2], storage,
+        {6, {0, 63, 127, 2048}, {1, 6, 0, 3}, {2, 0, 3, 1}, MappingPattern::Fragmented, seed + 5u});
     if (storage == KvCacheStorage::Nvfp4Group16) {
         failures += run_batch_case(kGeometries[0], storage,
                                    {12,

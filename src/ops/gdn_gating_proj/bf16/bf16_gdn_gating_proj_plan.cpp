@@ -53,6 +53,14 @@ constexpr std::array<RouteSpec, 5> k35Routes{{
     {{4097, kAnyCols}, Bf16GdnGatingScheduleId::MmaUnsplit},
 }};
 
+// Qwen3.5-4B [32,2560]: cooperative split-K within the 35B resident budget, then unsplit.
+constexpr std::array<RouteSpec, 4> k4bRoutes{{
+    {{1, 1536}, Bf16GdnGatingScheduleId::MmaCooperativeSplit8},
+    {{1537, 3072}, Bf16GdnGatingScheduleId::MmaCooperativeSplit4},
+    {{3073, 6144}, Bf16GdnGatingScheduleId::MmaCooperativeSplit2},
+    {{6145, kAnyCols}, Bf16GdnGatingScheduleId::MmaUnsplit},
+}};
+
 template <std::size_t N>
 constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes,
                                  std::int32_t last) noexcept {
@@ -66,6 +74,7 @@ constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes,
 
 static_assert(catalog_is_closed(k27Routes, kAnyCols));
 static_assert(catalog_is_closed(k35Routes, kAnyCols));
+static_assert(catalog_is_closed(k4bRoutes, kAnyCols));
 
 // Device-wide resident-CTA budgets for the sm_89 build: the per-SM occupancy measured on sm_86
 // carries over unchanged (identical register counts and per-SM limits), scaled from 82 to the
@@ -122,6 +131,8 @@ static_assert(catalog_is_resident(k27Routes, 128, 3, resident_ctas_27),
               "a 27B cooperative route exceeds the sm_89 resident-CTA budget at its upper bound");
 static_assert(catalog_is_resident(k35Routes, 64, 2, resident_ctas_35),
               "a 35B cooperative route exceeds the sm_89 resident-CTA budget at its upper bound");
+static_assert(catalog_is_resident(k4bRoutes, 64, 2, resident_ctas_35),
+              "a 4B cooperative route exceeds the sm_89 resident-CTA budget at its upper bound");
 
 bool is_27(const Bf16GdnGatingProblem& problem) noexcept {
     return problem.heads == 48 && problem.input_rows == 5120;
@@ -129,6 +140,10 @@ bool is_27(const Bf16GdnGatingProblem& problem) noexcept {
 
 bool is_35(const Bf16GdnGatingProblem& problem) noexcept {
     return problem.heads == 32 && problem.input_rows == 2048;
+}
+
+bool is_4b(const Bf16GdnGatingProblem& problem) noexcept {
+    return problem.heads == 32 && problem.input_rows == 2560;
 }
 
 bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
@@ -150,7 +165,7 @@ bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
 }
 
 std::int32_t mma_tile_cols(const Bf16GdnGatingProblem& problem) noexcept {
-    return is_35(problem) ? 64 : 128;
+    return is_35(problem) || is_4b(problem) ? 64 : 128;
 }
 
 std::int32_t schedule_split_k(Bf16GdnGatingScheduleId schedule) {
@@ -179,6 +194,12 @@ std::int32_t schedule_split_k(Bf16GdnGatingScheduleId schedule) {
 bool candidate_is_legal(Bf16GdnGatingScheduleId schedule,
                         const Bf16GdnGatingProblem& problem) noexcept {
     if (!bf16_gdn_gating_admits(problem)) { return false; }
+    if (is_4b(problem)) {
+        return schedule == Bf16GdnGatingScheduleId::MmaCooperativeSplit8 ||
+               schedule == Bf16GdnGatingScheduleId::MmaCooperativeSplit4 ||
+               schedule == Bf16GdnGatingScheduleId::MmaCooperativeSplit2 ||
+               schedule == Bf16GdnGatingScheduleId::MmaUnsplit;
+    }
     if (is_27(problem)) {
         switch (schedule) {
         case Bf16GdnGatingScheduleId::GemvPairedRows:
@@ -241,8 +262,15 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     auto scratch_scope = ws.scope();
     DeviceSpan scratch{};
     if (plan.workspace_bytes != 0) { scratch = ws.alloc_bytes(plan.workspace_bytes); }
+    const auto launch_4b = [&](std::int32_t split_k) {
+        return bf16_gdn_gating_proj_4b_mma_launch(
+            split_k, plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g,
+            beta, execution.multiprocessor_count, execution.stream);
+    };
     const auto launch_unsplit = [&] {
-        if (is_35(problem)) {
+        if (is_4b(problem)) {
+            (void)launch_4b(1);
+        } else if (is_35(problem)) {
             bf16_gdn_gating_proj_35_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
                                                        A_log, dt_bias, g, beta, execution.stream);
         } else {
@@ -253,6 +281,10 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     const auto finish_cooperative = [&](bool launched) {
         if (!launched) { launch_unsplit(); }
     };
+    if (is_4b(problem) && plan.schedule != Bf16GdnGatingScheduleId::MmaUnsplit) {
+        finish_cooperative(launch_4b(schedule_split_k(plan.schedule)));
+        return;
+    }
 
     switch (plan.schedule) {
     case Bf16GdnGatingScheduleId::GemvPairedRows:
@@ -378,7 +410,7 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
 
 bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept {
     if (problem.cols < 1) { return false; }
-    return is_27(problem) || is_35(problem);
+    return is_27(problem) || is_35(problem) || is_4b(problem);
 }
 
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
@@ -408,6 +440,12 @@ Bf16GdnGatingPlan bf16_gdn_gating_resolve_plan(const Bf16GdnGatingProblem& probl
                 return bf16_gdn_gating_resolve_candidate(route.schedule, problem);
             }
         }
+    } else if (is_4b(problem)) {
+        for (const RouteSpec& route : k4bRoutes) {
+            if (route.cols.contains(problem.cols)) {
+                return bf16_gdn_gating_resolve_candidate(route.schedule, problem);
+            }
+        }
     } else {
         for (const RouteSpec& route : k35Routes) {
             if (route.cols.contains(problem.cols)) {
@@ -426,6 +464,7 @@ std::size_t bf16_gdn_gating_capacity_workspace_bytes(std::int32_t heads, std::in
     const Bf16GdnGatingProblem base{heads, input_rows, 1};
     (void)bf16_gdn_gating_resolve_plan({heads, input_rows, min_cols});
     (void)bf16_gdn_gating_resolve_plan({heads, input_rows, max_cols});
+    if (is_4b(base)) { return route_capacity(k4bRoutes, base, min_cols, max_cols); }
     return is_27(base) ? route_capacity(k27Routes, base, min_cols, max_cols)
                        : route_capacity(k35Routes, base, min_cols, max_cols);
 }
