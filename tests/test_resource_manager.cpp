@@ -1425,7 +1425,8 @@ FakePressurePlanningSession::construction_target(const Cursor& cursor) {
         return same_target(other, cursor.target);
     });
     if (found == targets_.end()) {
-        if (targets_.size() >= candidates_.size() + 1U + 4096U) { return std::nullopt; }
+        if (targets_.size() >=
+                candidates_.size() + ninfer::runtime::kMandatoryMaximalTargets + 4096U) { return std::nullopt; }
         auto target           = cursor.target;
         target.stable_ordinal = static_cast<std::uint32_t>(targets_.size());
         targets_.push_back(std::move(target));
@@ -1682,7 +1683,8 @@ FakePressurePlanningSession::commit_expansion(FakePreparedPressureExpansion&& pr
             "fake prepared expansion is stale");
     if (program_->pressure_optional_target_capacity) {
         const std::size_t maximum =
-            candidates_.size() + 1U + *program_->pressure_optional_target_capacity;
+            candidates_.size() + ninfer::runtime::kMandatoryMaximalTargets +
+            *program_->pressure_optional_target_capacity;
         if (prepared.new_count > maximum - std::min(maximum, targets_.size())) {
             throw std::length_error("prepared pressure expansion exceeds the target arena");
         }
@@ -3556,6 +3558,80 @@ void test_complete_search_against_small_exhaustive_oracle() {
     }
 }
 
+// Time never advances, so only the target and work budgets bound the search.
+struct FrozenSearchClock {
+    using duration   = std::chrono::steady_clock::duration;
+    using time_point = std::chrono::steady_clock::time_point;
+    [[nodiscard]] static time_point now() noexcept { return time_point{std::chrono::seconds{1}}; }
+};
+
+// Optional search may use its whole target budget on top of both mandatory maximal targets: the
+// Root fallback and the reusable source's own.
+void test_full_optional_budget_fits_beside_both_mandatory_targets() {
+    using Planner = ninfer::runtime::MaterializationPlanner<FakeModelContract, FrozenSearchClock>;
+
+    // Six owners with two preserving alternatives fill the optional budget exactly.
+    constexpr std::size_t owner_count = 6;
+    {
+        FakeProgram program;
+        program.required_pressure_actions         = owner_count;
+        program.private_pressure_alternatives     = 2;
+        program.pressure_optional_target_capacity = 4096;
+
+        FakeAdmissionCandidate root, reuse;
+        set_fake_machine_costs(root.identity.machine_work, 75'000'000'000ULL, 75'000'000'000ULL);
+        set_fake_machine_costs(reuse.identity.machine_work, 100'000'000, 100'000'000);
+        reuse.private_source_id                          = 1000;
+        reuse.value.reusable_prompt_tokens               = 48;
+        reuse.identity.machine_work.reused_prompt_tokens = 48;
+        for (auto* candidate : {&root, &reuse}) {
+            candidate->identity.physical_status =
+                ninfer::runtime::MaterializationPhysicalStatus::Infeasible;
+            candidate->identity.expandable = true;
+        }
+        const std::array candidates{
+            Planner::CandidateInput{.candidate = &root, .id = {.value = 0}},
+            Planner::CandidateInput{.candidate = &reuse, .id = {.value = 1}, .stable_ordinal = 1}};
+
+        std::vector<FakeContinuationHandle> handles;
+        std::vector<const FakeContinuationHandle*> owners;
+        std::vector<PlanningOwnerId> ids;
+        std::vector<ninfer::runtime::MaterializationOwnerPolicy> policies;
+        std::vector<ninfer::runtime::MaterializationCheckpointPolicy> checkpoints;
+        handles.reserve(owner_count);
+        for (std::uint32_t owner = 0; owner < owner_count; ++owner) {
+            handles.emplace_back(owner + 1U, 0U);
+            owners.push_back(&handles.back());
+            ids.push_back({.value = owner});
+            policies.push_back({.owner = ids.back(), .private_retention_weight = 4});
+            checkpoints.push_back({.owner      = ids.back(),
+                                   .checkpoint = {.kind     = CheckpointKind::SessionEndpoint,
+                                                  .frontier = 16,
+                                                  .ordinal  = 0},
+                                   .rebuild_ns = 75'000'000'000ULL});
+        }
+        const auto inputs = [&]() -> Planner::PressureInputs {
+            return {.private_owners    = owners,
+                    .private_owner_ids = ids,
+                    .owner_policy      = policies,
+                    .checkpoint_policy = checkpoints};
+        };
+        const auto goal = [](PlanningCandidateId, PrivateSourceMode,
+                             std::span<const ninfer::runtime::PressureOwnerOutcome>)
+            -> std::optional<Planner::LogicalGoal> {
+            return Planner::LogicalGoal{.publication_slot = 0};
+        };
+
+        Planner planner;
+        auto allowance     = ninfer::runtime::PlanningAllowance::boundary(0);
+        allowance.limit_ns = 60'000'000'000ULL;
+        const auto result = planner.plan(program, FakePreparedPrompt{}, test_cost_model(),
+                                         candidates, 0, inputs, goal, Planner::Clock::now(),
+                                         allowance);
+        require(result && result->plan, "full optional search lost its mandatory fallback");
+    }
+}
+
 // N agents share one long prefix. Every Device slot is taken, so neither Root nor the shared
 // source is admissible without pressure, and other lanes are runnable. `allowance` decides how
 // much optional search the planner gets.
@@ -3782,6 +3858,8 @@ int main() {
              test_shared_capture_subtracts_private_transition_loss);
     run_test("shared capture committed target budget",
              test_shared_capture_budget_bounds_committed_canonical_targets);
+    run_test("full optional target budget",
+             test_full_optional_budget_fits_beside_both_mandatory_targets);
     run_test("equal lower-bound tie-break",
              test_equal_lower_bound_does_not_short_circuit_tie_break);
     run_test("machine cost is selection-only",

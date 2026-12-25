@@ -136,11 +136,11 @@ public:
         }
         queue_.clear();
         pending_.clear();
-        const std::size_t frontier_capacity = candidates.size() + 1U + kTargetBudget;
+        const std::size_t frontier_capacity = candidates.size() + kMandatoryMaximalTargets + kTargetBudget;
         queue_.reserve(frontier_capacity);
         pending_.reserve(frontier_capacity);
         identity_costs_.clear();
-        target_ledger_.reset(candidates.size() + 1U + kTargetBudget);
+        target_ledger_.reset(candidates.size() + kMandatoryMaximalTargets + kTargetBudget);
 
         // The mandatory root-maximal fallback does not count as an ordinary feasible seed.
         std::vector<bool> candidate_seeded(candidates.size(), false);

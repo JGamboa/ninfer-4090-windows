@@ -44,6 +44,9 @@ This is a downstream port. Full credit to the original authors:
   Qwen4 PLE IQ4_NL table (`tools/artifact/formats.py`, `tools/artifact/codecs/iq4_nl.py`,
   `tools/convert/quantization/iq4_nl.py`). Table and layout only, written for this tree; the
   llama.cpp commit is not pinned (no checkout on this machine).
+- **xploit9** ([issue #10](https://github.com/JGamboa/ninfer-4090-windows/issues/10)) — diagnosed
+  that the pressure planner's target table was one entry short when a reuse source gets its own
+  maximal target (`kMandatoryMaximalTargets`).
 
 All original work remains under the Apache-2.0 license of the upstream projects. This
 port only adds Windows-compatibility shims; it does not change the engine's algorithms,

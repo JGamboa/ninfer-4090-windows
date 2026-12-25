@@ -21,6 +21,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -2421,9 +2422,21 @@ private:
         publish_runtime_stats();
     }
 
+    // The stop is permanent and clients only see a generic error, so the reason is printed here.
+    static void report_engine_stop(const std::exception_ptr& error) noexcept {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception& exception) {
+            std::fprintf(stderr, "ninfer: engine stopped, restart required: %s\n", exception.what());
+        } catch (...) {
+            std::fprintf(stderr, "ninfer: engine stopped, restart required: unknown exception\n");
+        }
+    }
+
     // The worker holds execution_mutex_ across the failing operation and this cleanup, so no
     // Program introspection can observe a partially cleared physical state.
     void fail_all_locked(std::exception_ptr error) noexcept {
+        report_engine_stop(error);
         std::deque<std::shared_ptr<Request>> pending;
         {
             std::lock_guard lock(queue_mutex_);

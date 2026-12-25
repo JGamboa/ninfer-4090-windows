@@ -10,6 +10,12 @@ namespace ninfer::runtime {
 // Session-local indexed membership for opaque Program target ordinals. Storage is acquired when a
 // bounded search begins; discovering, assessing, and expanding targets performs no allocation and
 // no linear handle scan.
+// Targets assessed outside the optional search budget, beside one identity target per candidate:
+// the Root-maximal fallback and the maximal target of the cheapest reusable source. A target table
+// sized for one of them is one entry short when the optional search spends its whole budget.
+// Diagnosed by xploit9 in JGamboa/ninfer-4090-windows#10.
+inline constexpr std::size_t kMandatoryMaximalTargets = 2U;
+
 class BoundedTargetLedger {
 public:
     static constexpr std::uint8_t Discovered = 1U;

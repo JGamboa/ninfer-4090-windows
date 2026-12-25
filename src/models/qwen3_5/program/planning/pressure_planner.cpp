@@ -1,4 +1,5 @@
 #include "models/qwen3_5/program/planning/pressure_planner.h"
+#include "runtime/engine/context_cache/resource_search.h"
 
 namespace ninfer::models::qwen3_5::detail {
 
@@ -77,8 +78,8 @@ PressurePlanningSessionImpl::PressurePlanningSessionImpl(
     }
 
     candidate_options.resize(candidates.size());
-    const std::size_t maximum_targets =
-        candidates.size() + 1U + planning_detail::kOptionalTargetCapacity;
+    const std::size_t maximum_targets = candidates.size() + runtime::kMandatoryMaximalTargets +
+                                        planning_detail::kOptionalTargetCapacity;
     const std::size_t maximum_successors_per_owner =
         11U + owner.context_cache.max_long_anchors_per_continuation.value_or(0);
     if (!owners.empty() &&
@@ -316,7 +317,8 @@ std::uint32_t PressurePlanningSessionImpl::intern_target(std::uint32_t selected_
         existing->root_maximal = existing->root_maximal || root_maximal;
         return static_cast<std::uint32_t>(existing - targets.data());
     }
-    const std::size_t maximum = candidates.size() + 1U + planning_detail::kOptionalTargetCapacity;
+    const std::size_t maximum = candidates.size() + runtime::kMandatoryMaximalTargets +
+                                planning_detail::kOptionalTargetCapacity;
     if (targets.size() >= maximum || targets.size() == targets.capacity() ||
         choices.size() > target_choice_arena.capacity() - target_choice_arena.size() ||
         target_choice_arena.size() > std::numeric_limits<std::uint32_t>::max() ||
@@ -638,7 +640,8 @@ std::optional<qwen3_5::PressureTargetHandle> PressurePlanningSessionImpl::constr
     const qwen3_5::PressureConstructionCursor& cursor) {
     auto& slot = construction_slot(cursor);
     if (!find_target(slot.candidate_index, slot.choices) &&
-        targets.size() >= candidates.size() + 1U + planning_detail::kOptionalTargetCapacity) {
+        targets.size() >= candidates.size() + runtime::kMandatoryMaximalTargets +
+                              planning_detail::kOptionalTargetCapacity) {
         return std::nullopt;
     }
     const auto index = intern_target(slot.candidate_index, slot.choices);
@@ -1232,7 +1235,8 @@ PressurePlanningSessionImpl::commit_expansion(qwen3_5::PreparedPressureExpansion
         prepared.parent_index_ >= targets.size()) {
         throw std::logic_error("prepared pressure expansion is stale");
     }
-    const std::size_t maximum = candidates.size() + 1U + planning_detail::kOptionalTargetCapacity;
+    const std::size_t maximum = candidates.size() + runtime::kMandatoryMaximalTargets +
+                                planning_detail::kOptionalTargetCapacity;
     if (prepared_new_count > maximum - std::min(maximum, targets.size())) {
         throw std::length_error("prepared pressure expansion exceeds the target arena");
     }
