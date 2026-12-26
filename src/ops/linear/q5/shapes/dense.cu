@@ -63,4 +63,36 @@ Q5Launch select_q5_dense_n2048_k4096(std::int32_t tokens) {
     return select_dense<4096, 16>(tokens);
 }
 
+// ---- Qwen3.5-4B (H=2560) ----------------------------------------------------------------------
+// The split-K kernels give each of four warps whole 256-column slabs, so they need a K that is a
+// multiple of 1024. At K=2560 one column takes the one-warp-per-row decode kernel and two or
+// more take the row-split tiles.
+namespace {
+template <std::int32_t Unused = 0>
+void launch_h2560_decode(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    if (qdense_decode_linear_supported(x, weight)) {
+        qdense_decode_linear(x, weight, out, stream);
+        return;
+    }
+    launch_q5_simt_r8_c8(x, weight, out, stream); // an unaligned activation column
+}
+} // namespace
+
+Q5Launch select_q5_dense_k2560(std::int32_t tokens) {
+    if (tokens == 1) return launch_h2560_decode<>;
+    if (tokens <= 8) return launch_q5_simt_r8_c8;
+    if (tokens <= 16) return launch_q5_mma_r64_c16;
+    if (tokens <= 32) return launch_q5_mma_r64_c32_s3;
+    if (tokens <= 112) return launch_q5_mma_r64_c64;
+    return launch_q5_mma_r64_c128;
+}
+
+// The MLP down projection [2560,9216].
+Q5Launch select_q5_dense_n2560_k9216(std::int32_t tokens) { return select_dense<9216, 9>(tokens); }
+
+// The DFlash draft's feature projection: eight captured 2560-wide target layers to [2560].
+Q5Launch select_q5_dense_n2560_k20480(std::int32_t tokens) {
+    return select_dense<20480, 9>(tokens);
+}
+
 } // namespace ninfer::ops::detail

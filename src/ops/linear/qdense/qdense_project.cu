@@ -91,8 +91,9 @@ template <int K, class Store>
 void launch_store(const Tensor& x, const Weight& parent, const Store& store, cudaStream_t stream) {
     select_segmented(x.ne[1], [&](auto token_tag) {
         constexpr int kT = decltype(token_tag)::value;
-        if constexpr (kT == 1) {
-            launch_decode<K, 1, 8>(x, parent, store, stream);
+        if constexpr (kT == 1 || K % 1024 != 0) {
+            // The split-K kernels need K in multiples of 1024 (Qwen3.5-4B: 2560).
+            launch_decode<K, kT, 8>(x, parent, store, stream);
         } else if (parent.qtype == QType::Q5_G64_FP16) {
             launch_store_q5<K, kT>(x, parent, store, stream);
         } else {
@@ -103,8 +104,8 @@ void launch_store(const Tensor& x, const Weight& parent, const Store& store, cud
 
 void require_gdn_parent(const Tensor& x, const Weight& parent, std::int32_t channels,
                         const Tensor& z) {
-    if (!qdense_is_dense_qtype(parent.qtype) || parent.k != 2048 ||
-        parent.n != channels + z.ne[0] || x.ne[0] != 2048 || x.ne[1] < 1 ||
+    if (!qdense_is_dense_qtype(parent.qtype) || (parent.k != 2048 && parent.k != 2560) ||
+        parent.n != channels + z.ne[0] || x.ne[0] != parent.k || x.ne[1] < 1 ||
         x.ne[1] > kMaxSegmentedT || x.ne[2] != 1 || x.ne[3] != 1 || !x.is_contiguous() ||
         z.ne[1] != x.ne[1] || !z.is_contiguous() || z.dtype != DType::BF16) {
         throw std::invalid_argument("dense Q5/Q6 GDN conv projection: invalid operands");
@@ -135,7 +136,11 @@ void qdense_gdn_conv_snapshot(const Tensor& x, const Weight& parent, const Tenso
          SnapshotHistoryPublish{state, static_cast<const std::int32_t*>(snapshot_base_slots.data),
                                 channels}},
         static_cast<__nv_bfloat16*>(z.data), channels, static_cast<std::int32_t>(z.ne[0])};
-    launch_store<2048>(x, parent, store, stream);
+    if (parent.k == 2560) {
+        launch_store<2560>(x, parent, store, stream);
+    } else {
+        launch_store<2048>(x, parent, store, stream);
+    }
 }
 
 void qdense_gdn_conv_record(const Tensor& x, const Weight& parent, const Tensor& conv_weight,
@@ -155,7 +160,11 @@ void qdense_gdn_conv_record(const Tensor& x, const Weight& parent, const Tensor&
          RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data), channels,
                              static_cast<std::int32_t>(x.ne[1])}},
         static_cast<__nv_bfloat16*>(z.data), channels, static_cast<std::int32_t>(z.ne[0])};
-    launch_store<2048>(x, parent, store, stream);
+    if (parent.k == 2560) {
+        launch_store<2560>(x, parent, store, stream);
+    } else {
+        launch_store<2048>(x, parent, store, stream);
+    }
 }
 
 
@@ -220,6 +229,10 @@ void qdense_project(const Tensor& x, const Weight& parent, Tensor* const* output
         launch_store<2048>(x, parent, store, stream);
         return;
     }
+    if (count > 1 && tokens <= kMaxSegmentedT && parent.k == 2560) {
+        launch_store<2560>(x, parent, store, stream);
+        return;
+    }
 
     std::int32_t begin = 0;
     for (std::int32_t i = 0; i < count; ++i) {
@@ -237,14 +250,19 @@ bool qdense_decode_linear_supported(const Tensor& x, const Weight& weight) noexc
     return x.ne[1] == 1 &&
            (reinterpret_cast<std::uintptr_t>(x.data) & 0xfu) == 0 &&
            qdense_is_dense_qtype(weight.qtype) && weight.layout == QuantLayout::RowSplit &&
-           weight.n == 2048 && weight.k == 4096 && weight.padded_shape[1] == 4096 &&
+           (((weight.n == 2048 || weight.n == 2560) && weight.k == 4096) || weight.k == 2560) &&
+           weight.padded_shape[1] == weight.k &&
            weight.qdata != nullptr && weight.qhigh != nullptr && weight.scales != nullptr;
 }
 
 void qdense_decode_linear(const Tensor& x, const Weight& weight, Tensor& out,
                           cudaStream_t stream) {
     const QDenseContiguousStore store{static_cast<__nv_bfloat16*>(out.data), weight.n};
-    launch_decode<4096, 1, 16>(x, weight, store, stream);
+    if (weight.k == 2560) {
+        launch_decode<2560, 1, 16>(x, weight, store, stream);
+    } else {
+        launch_decode<4096, 1, 16>(x, weight, store, stream);
+    }
 }
 
 void qdense_hyper_inject(const Tensor& x, const Weight& weight, const Tensor& inject,

@@ -272,7 +272,9 @@ void validate_profile(const Profile& profile) {
                        profile.input_rows == 5120 && profile.output_rows == 17408;
     const bool fp8 = profile.qtype == QType::FP8_E4M3FN_ROW_BF16 && profile.gate_up_rows == 34816 &&
                      profile.input_rows == 5120 && profile.output_rows == 17408;
-    if ((!q4 && !q8_companion && !q8_dflash2 && !nvfp4 && !fp8) ||
+    const bool q5_4b = profile.qtype == QType::Q5_G64_FP16 && profile.gate_up_rows == 18432 &&
+                       profile.input_rows == 2560 && profile.output_rows == 9216;
+    if ((!q4 && !q8_companion && !q8_dflash2 && !nvfp4 && !fp8 && !q5_4b) ||
         profile.gate_up_rows != 2 * profile.output_rows) {
         throw std::invalid_argument("linear_swiglu test: profile is not registered");
     }
@@ -282,7 +284,9 @@ void validate_profile(const Profile& profile) {
          profile.activation_compute != ActivationCompute::A8) ||
         (q4 && profile.activation_compute != ActivationCompute::A16 &&
          profile.activation_compute != ActivationCompute::A8G64) ||
-        (!nvfp4 && !fp8 && !q4 && profile.activation_compute != ActivationCompute::A16)) {
+        (q5_4b && profile.activation_compute != ActivationCompute::A16 &&
+         profile.activation_compute != ActivationCompute::A8G64) ||
+        (!nvfp4 && !fp8 && !q4 && !q5_4b && profile.activation_compute != ActivationCompute::A16)) {
         throw std::invalid_argument("linear_swiglu test: invalid activation-compute profile");
     }
 }

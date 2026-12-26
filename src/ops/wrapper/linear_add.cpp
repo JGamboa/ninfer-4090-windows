@@ -12,6 +12,9 @@
 #include "ops/linear_add/q5/q5_linear_add_plan.h"
 #include "ops/linear_add/q8/q8_linear_add_plan.h"
 #include "ops/linear/t5/t5_project.h"
+#include "ops/linear/q5/q5_dispatch.h"
+#include "ops/linear/qdense/qdense_project.h"
+#include "ninfer/ops/residual_add.h"
 
 #include <cstdint>
 #include <stdexcept>
@@ -81,6 +84,13 @@ void validate_policy(LinearPolicy policy) {
     throw std::invalid_argument("linear_add: invalid compute policy");
 }
 
+// Q5 parents of a 2560-wide residual (Qwen3.5-4B) have no fused LinearAdd kernel: they project
+// into the workspace with the Linear route (or, from the A8 widths on under AllowA8, the dense A8
+// route) and add it to the residual.
+bool q5_composed(std::int32_t output_rows, std::int32_t input_rows) noexcept {
+    return output_rows == 2560 && (input_rows == 4096 || input_rows == 9216);
+}
+
 } // namespace
 
 std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
@@ -113,6 +123,12 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
         return 0;
     }
     if (qtype == QType::Q5_G64_FP16) {
+        if (q5_composed(output_rows, input_rows)) {
+            WorkspaceLayoutBuilder layout;
+            (void)layout.alloc(DType::BF16, {output_rows, max_tokens});
+            return layout.peak_bytes(1) +
+                   detail::qdense_a8_workspace_bytes(qtype, input_rows, max_tokens, policy);
+        }
         return detail::q5_linear_add_capacity_workspace_bytes(output_rows, input_rows, input_rows,
                                                               policy, min_tokens, max_tokens);
     }
@@ -190,6 +206,18 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
 
     if (w.qtype == QType::Q5_G64_FP16) {
         require_q5(w);
+        if (q5_composed(w.n, w.k)) {
+            auto scope       = ws.scope();
+            Tensor projected = ws.alloc(DType::BF16, {w.n, t});
+            if (detail::qdense_a8_admits(w.qtype, t, policy)) {
+                Tensor* outputs[] = {&projected};
+                detail::qdense_project_a8(x, w, outputs, 1, ws, stream);
+            } else {
+                detail::q5_dispatch(x, w, projected, LinearPolicy::A16Only, stream);
+            }
+            residual_add(projected, residual_out, stream);
+            return;
+        }
         const bool supported_shape = (w.n == 5120 && w.k == 17408) || (w.n == 5120 && w.k == 6144);
         if (!supported_shape) { throw std::invalid_argument("linear_add: unsupported Q5 shape"); }
         if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||

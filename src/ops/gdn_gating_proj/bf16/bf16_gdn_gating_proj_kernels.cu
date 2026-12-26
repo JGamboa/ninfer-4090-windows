@@ -266,7 +266,8 @@ constexpr std::int32_t cooperative_resident_ctas_per_sm() noexcept {
         // 512 threads; registers and 40-KiB shared memory admit two resident CTAs per SM.
         return 2;
     } else {
-        static_assert(std::is_same_v<Geometry, Bf16Gdn35Geometry>);
+        static_assert(std::is_same_v<Geometry, Bf16Gdn35Geometry> ||
+                      std::is_same_v<Geometry, Bf16Gdn4bGeometry>);
         static_assert(SplitK == 32 || SplitK == 16 || SplitK == 8 || SplitK == 4 || SplitK == 2);
         // BN64 split-32 is register-limited to two resident CTAs per SM. The remaining
         // specializations admit four. These are kernel facts, not a device-wide SM-count policy.
@@ -448,6 +449,35 @@ void bf16_gdn_gating_proj_small_t_split10_launch(const Tensor& x, const Weight& 
         static_cast<const float*>(dt_bias.data), static_cast<float*>(g.data),
         static_cast<float*>(beta.data), t);
     CUDA_CHECK(cudaGetLastError());
+}
+
+bool bf16_gdn_gating_proj_4b_mma_launch(std::int32_t split_k, Bf16GdnGatingTokenVariant variant,
+                                        const Tensor& x, const Weight& a_weight,
+                                        const Weight& b_weight, const Tensor& A_log,
+                                        const Tensor& dt_bias, void* workspace, Tensor& g,
+                                        Tensor& beta, std::int32_t multiprocessor_count,
+                                        cudaStream_t stream) {
+    for (const Weight* w : {&a_weight, &b_weight}) {
+        if (w->n != Bf16Gdn4bGeometry::kHeads || w->k != Bf16Gdn4bGeometry::kHidden) {
+            throw std::invalid_argument("gdn_gating_proj: weights require contiguous BF16 [32,2560]");
+        }
+    }
+    const auto launch = [&](auto split) {
+        return launch_bf16_prefill_mma<Bf16Gdn4bGeometry, decltype(split)::value, 8>(
+            variant, x, nullptr, 0.0F, nullptr, a_weight, b_weight, A_log, dt_bias, workspace, g,
+            beta, stream, multiprocessor_count);
+    };
+    switch (split_k) {
+    case 8:
+        return launch(std::integral_constant<int, 8>{});
+    case 4:
+        return launch(std::integral_constant<int, 4>{});
+    case 2:
+        return launch(std::integral_constant<int, 2>{});
+    case 1:
+        return launch(std::integral_constant<int, 1>{});
+    }
+    throw std::invalid_argument("gdn_gating_proj: unsupported 4B split-K");
 }
 
 bool bf16_gdn_gating_proj_mma_split8_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,

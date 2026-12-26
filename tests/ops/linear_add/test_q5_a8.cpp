@@ -24,6 +24,12 @@ int q5_a8_conformance() {
             "Q5_A8 LinearAdd", WeightFormat::Q5G64F16S,
             ShapeCase{5120, k, seed, kRouteStarts, kInteriors, kGraphTokens, false, 0, true});
     }
+    // Qwen3.5-4B outputs (H=2560): the projection (dense A8 from 129 columns) + residual add.
+    for (const auto& [k, seed] : {std::pair{4096, 421U}, std::pair{9216, 431U}}) {
+        failures += ninfer::test::linear_add::run_shape(
+            "Q5_A8 LinearAdd", WeightFormat::Q5G64F16S,
+            ShapeCase{2560, k, seed, kRouteStarts, kInteriors, kGraphTokens, false, 0, true});
+    }
     return failures;
 }
 

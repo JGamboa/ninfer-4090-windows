@@ -127,12 +127,19 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                         k == std::vector<std::uint64_t>{512, 2048} && third == q && fourth == k
                   : q == std::vector<std::uint64_t>{2048, 2048} && k == q &&
                         third == std::vector<std::uint64_t>{4096, 2048} && fourth == third;
-    require(dense || moe, "input projection: unsupported logical projection geometry");
+    // Qwen3.5-4B (H=2560): single Q5 parents only.
+    const bool small =
+        attention ? q == std::vector<std::uint64_t>{4096, 2560} &&
+                        k == std::vector<std::uint64_t>{1024, 2560} && third == q && fourth == k
+                  : q == std::vector<std::uint64_t>{2048, 2560} && k == q &&
+                        third == std::vector<std::uint64_t>{4096, 2560} && fourth == third;
+    require(dense || moe || small, "input projection: unsupported logical projection geometry");
     const auto joined = concatenate_rows(inputs);
     if (contiguous(joined)) {
         auto result       = single(inputs);
         const auto format = result.weight.qtype;
         const bool supported =
+            (small && format == QType::Q5_G64_FP16) ||
             (moe && (format == QType::Q8_G32_FP16 || format == QType::Q6_G64_FP16 ||
                      format == QType::Q5_G64_FP16)) ||
             (dense && (format == QType::NVFP4 || format == QType::FP8_E4M3FN_ROW_BF16 ||
@@ -163,14 +170,16 @@ SingleProjectionWeight prepare_attn_input_proj_weights(const WeightInput& query,
                                                        const WeightInput& value) {
     const auto& q = matrix(query);
     require((q == std::vector<std::uint64_t>{4096, 2048} ||
+             q == std::vector<std::uint64_t>{4096, 2560} ||
              q == std::vector<std::uint64_t>{4096, 5120}) &&
                 matrix(key) == std::vector<std::uint64_t>{1024, q[1]} &&
                 matrix(value) == matrix(key),
             "QKV input projection: unsupported logical geometry");
     const std::array inputs{query, key, value};
     auto result = single(inputs);
-    require(result.weight.qtype == QType::Q8_G32_FP16,
-            "QKV input projection: native form requires Q8");
+    // H=2560 (the Qwen3.5-4B draft) is stored in Q5, the only dense format registered there.
+    require(result.weight.qtype == (q[1] == 2560 ? QType::Q5_G64_FP16 : QType::Q8_G32_FP16),
+            "QKV input projection: unsupported native format");
     return result;
 }
 
@@ -190,7 +199,8 @@ ProjectionWeights prepare_gdn_input_proj_weights(const WeightInput& query, const
 ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a, const WeightInput& b) {
     const auto& shape = matrix(a);
     require(shape == matrix(b) && (shape == std::vector<std::uint64_t>{48, 5120} ||
-                                   shape == std::vector<std::uint64_t>{32, 2048}),
+                                   shape == std::vector<std::uint64_t>{32, 2048} ||
+                                   shape == std::vector<std::uint64_t>{32, 2560}),
             "GDN control: unsupported A/B geometry");
     const std::array inputs{a, b};
     if (contiguous(concatenate_rows(inputs))) {

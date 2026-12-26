@@ -57,6 +57,10 @@ GdnControlParentGeometry require_bf16_parent(const Weight& parent) {
         require_bf16_weight(parent, 64, 2048, "ab_weight");
         return {.input_rows = 2048, .heads = 32};
     }
+    if (parent.n == 64 && parent.k == 2560) {
+        require_bf16_weight(parent, 64, 2560, "ab_weight");
+        return {.input_rows = 2560, .heads = 32};
+    }
     throw std::invalid_argument("gdn_gating_proj: unsupported ab_weight geometry");
 }
 

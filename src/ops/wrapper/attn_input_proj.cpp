@@ -189,10 +189,13 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
         return;
     }
 
-    constexpr std::int32_t kHidden = 2048;
+    // H=2048 (Q8 or Q5/Q6 parents) with 512 K/V rows, or the H=2560 Q5/Q6 parent of Qwen3.5-4B
+    // with 1024.
+    const bool h2560 = weight.k == 2560 && detail::qdense_is_dense_qtype(weight.qtype);
+    const std::int32_t kHidden     = h2560 ? 2560 : 2048;
     constexpr std::int32_t kQRows  = 4096;
-    constexpr std::int32_t kKvRows = 512;
-    constexpr std::int32_t kRows   = 9216;
+    const std::int32_t kKvRows     = h2560 ? 1024 : 512;
+    const std::int32_t kRows       = 2 * (kQRows + kKvRows);
     const std::int32_t cols        = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
     require_matrix(x, kHidden, cols, "x");
@@ -290,10 +293,11 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
         return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
     case QType::Q5_G64_FP16:
     case QType::Q6_G64_FP16:
-        if (parent_rows != 9216 || input_rows != 2048) {
+        if (!(parent_rows == 9216 && input_rows == 2048) &&
+            !(parent_rows == 10240 && input_rows == 2560)) {
             throw std::invalid_argument("attn_input_proj workspace: unsupported Q5/Q6 profile");
         }
-        for (const std::int32_t rows : {4096, 512}) {
+        for (const std::int32_t rows : {4096, parent_rows / 2 - 4096}) {
             (void)linear_workspace_capacity_bytes(parent_qtype, rows, input_rows, policy,
                                                   min_tokens, max_tokens);
         }
@@ -374,13 +378,21 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
     const std::int32_t hidden      = x.ne[0];
     const std::int32_t cols        = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
-    if (hidden != 2048 && hidden != 5120) {
-        throw std::invalid_argument("attn_input_proj: unsupported Q8 Q/K/V profile");
+    // The Q5 parent of the Qwen3.5-4B DFlash draft (H=2560); every other draft stores Q8.
+    const bool q5 = hidden == 2560 && query_key_value_weight.qtype == QType::Q5_G64_FP16;
+    if (!q5 && hidden != 2048 && hidden != 5120) {
+        throw std::invalid_argument("attn_input_proj: unsupported Q/K/V profile");
     }
     require_matrix(x, hidden, cols, "x");
     require_matrix(q, kQRows, cols, "q");
     require_matrix(k, kKvRows, cols, "k");
     require_matrix(v, kKvRows, cols, "v");
+    if (q5) {
+        require_dense_rowsplit(query_key_value_weight, kRows, hidden, "query/key/value weight");
+        Tensor* outputs[] = {&q, &k, &v};
+        detail::qdense_project(x, query_key_value_weight, outputs, 3, stream);
+        return;
+    }
     require_q8_rowsplit(query_key_value_weight, kRows, hidden, "query/key/value weight");
 
     detail::q8_attn_input_dispatch(x, query_key_value_weight, q, k, v, stream);

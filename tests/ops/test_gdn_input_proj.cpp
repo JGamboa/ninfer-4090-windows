@@ -358,7 +358,7 @@ int run_q8() {
 // which the oracle applies, so the A16 criterion still holds (Q5 and Q6 alike).
 int run_dense_case(DevicePackedWeight& parent, QType qtype, std::int32_t tokens, bool replay,
                    ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
-    constexpr std::int32_t kHidden      = 2048;
+    const std::int32_t kHidden          = parent.view().k;
     constexpr std::int32_t kQkvRows     = 8192;
     constexpr std::int32_t kZRows       = 4096;
     const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 521U + tokens);
@@ -439,6 +439,21 @@ int run_dense() {
         }
         failures += run_dense_case(parent, qtype, 193, true, ops::LinearPolicy::AllowA8);
     }
+    // Qwen3.5-4B parent [12288, 2560], Q5 and A16 only.
+    DevicePackedWeight small(
+        quantized_weight::make_patterned_weight(QType::Q5_G64_FP16, 12288, 2560, 541U));
+    for (const std::int32_t tokens : {1, 2, 6, 7, 8, 9, 16, 17, 33, 64, 65, 129, 193}) {
+        failures += run_dense_case(small, QType::Q5_G64_FP16, tokens, false);
+    }
+    for (const std::int32_t tokens : {1, 6, 65}) {
+        failures += run_dense_case(small, QType::Q5_G64_FP16, tokens, true);
+    }
+    for (const std::int32_t tokens : {1, 128, 129, 130, 257, 1024}) {
+        failures += run_dense_case(small, QType::Q5_G64_FP16, tokens, false,
+                                   ops::LinearPolicy::AllowA8);
+    }
+    failures +=
+        run_dense_case(small, QType::Q5_G64_FP16, 193, true, ops::LinearPolicy::AllowA8);
     return failures;
 }
 

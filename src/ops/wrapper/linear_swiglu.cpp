@@ -1,8 +1,12 @@
 #include "core/weight.h"
+#include "core/layout.h"
 #include "ninfer/ops/linear_swiglu.h"
 
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/linear/q5/q5_dispatch.h"
+#include "ops/linear/qdense/qdense_project.h"
+#include "ninfer/ops/silu_mul.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
@@ -28,6 +32,12 @@ void validate_policy(LinearPolicy policy) {
     throw std::invalid_argument("linear_swiglu: invalid compute policy");
 }
 
+// The Qwen3.5-4B gate/up parent [18432,2560] in Q5 has no fused kernel: the gate rows project into
+// the workspace, the up rows into the output (both in one dense A8 launch from the A8 widths on
+// under AllowA8), and SiLU(gate) * up is taken in place.
+constexpr std::int32_t kComposedGateUpRows = 18432;
+constexpr std::int32_t kComposedInputRows  = 2560;
+
 } // namespace
 
 std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
@@ -37,6 +47,13 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     validate_policy(policy);
     if (min_tokens <= 0 || max_tokens < min_tokens || (gate_up_rows % 2) != 0) {
         throw std::invalid_argument("linear_swiglu workspace: invalid profile or token interval");
+    }
+    if (qtype == QType::Q5_G64_FP16 && gate_up_rows == kComposedGateUpRows &&
+        input_rows == kComposedInputRows) {
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {gate_up_rows / 2, max_tokens});
+        return layout.peak_bytes(1) +
+               detail::qdense_a8_workspace_bytes(qtype, input_rows, max_tokens, policy);
     }
     if (qtype == QType::Q8_G32_FP16) {
         (void)detail::q8_linear_swiglu_resolve_plan(
@@ -78,8 +95,13 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     const bool q8_shape = x.ne[0] == 2048 && out.ne[0] == 6144 && gate_up_weight.n == 12288 &&
                           gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 12288 &&
                           gate_up_weight.padded_shape[1] == 2048;
+    const bool composed = x.ne[0] == kComposedInputRows &&
+                          out.ne[0] == kComposedGateUpRows / 2 &&
+                          gate_up_weight.n == kComposedGateUpRows &&
+                          gate_up_weight.k == kComposedInputRows &&
+                          gate_up_weight.qtype == QType::Q5_G64_FP16;
     if (t <= 0 || x.ne[2] != 1 || x.ne[3] != 1 || out.ne[1] != t || out.ne[2] != 1 ||
-        out.ne[3] != 1 || (!large_shape && !q8_shape)) {
+        out.ne[3] != 1 || (!large_shape && !q8_shape && !composed)) {
         throw std::invalid_argument("linear_swiglu: invalid tensor shape");
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
@@ -87,6 +109,22 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     }
     if (!aligned_to(x.data, 16) || !aligned_to(out.data, 16)) {
         throw std::invalid_argument("linear_swiglu: x/out must be non-null and 16-byte aligned");
+    }
+
+    if (composed) {
+        const Weight gate = detail::qdense_row_segment(gate_up_weight, 0, out.ne[0]);
+        const Weight up   = detail::qdense_row_segment(gate_up_weight, out.ne[0], out.ne[0]);
+        auto scope        = ws.scope();
+        Tensor projected  = ws.alloc(DType::BF16, {out.ne[0], t});
+        if (detail::qdense_a8_admits(gate_up_weight.qtype, t, policy)) {
+            Tensor* outputs[] = {&projected, &out};
+            detail::qdense_project_a8(x, gate_up_weight, outputs, 2, ws, stream);
+        } else {
+            detail::q5_dispatch(x, gate, projected, LinearPolicy::A16Only, stream);
+            detail::q5_dispatch(x, up, out, LinearPolicy::A16Only, stream);
+        }
+        silu_mul(projected, out, out, stream);
+        return;
     }
 
     const bool common_row_split =

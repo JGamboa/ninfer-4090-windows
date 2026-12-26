@@ -772,6 +772,10 @@ int main() {
     failures += run_case({30, 32, 8192}, 6, 1, {6}, 1841U);
     failures += run_case({30, 32, 8192}, 6, 2, {2, 5}, 1851U);
     failures += run_case({30, 32, 8192}, 16, 8, {0, 1, 2, 3, 16, 7, 12, 5}, 1861U);
+    // Qwen3.5-4B
+    failures += run_case({24, 32, 8192}, 2, 1, {2}, 1871U);
+    failures += run_case({24, 32, 8192}, 6, 2, {2, 5}, 1873U);
+    failures += run_case({24, 32, 8192}, 16, 8, {0, 1, 2, 3, 16, 7, 12, 5}, 1877U);
     failures += run_record_fold_rounds();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_replay_fold\n";
     return failures == 0 ? 0 : 1;

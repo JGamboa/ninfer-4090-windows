@@ -256,9 +256,16 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                     key_raw.view({dimension(config.attention.key_width()), layer_columns});
                 Tensor value_flat =
                     value.view({dimension(config.attention.key_width()), layer_columns});
-                ops::linear_pair(layer_context, weight.context_key.weight,
-                                 weight.context_value.weight, key_flat, value_flat,
-                                 state.execution.device.stream);
+                if (weight.context_key.weight.qtype == QType::Q8_G32_FP16) {
+                    ops::linear_pair(layer_context, weight.context_key.weight,
+                                     weight.context_value.weight, key_flat, value_flat,
+                                     state.execution.device.stream);
+                } else { // the Q5 draft of Qwen3.5-4B has no paired kernel
+                    project(layer_context, weight.context_key, key_flat, state.execution.work,
+                            state.execution.device.stream);
+                    project(layer_context, weight.context_value, value_flat, state.execution.work,
+                            state.execution.device.stream);
+                }
                 Tensor key = layer_roots.key.view({dimension(config.attention.head_dim),
                                                    dimension(config.attention.num_key_value_heads),
                                                    layer_columns});

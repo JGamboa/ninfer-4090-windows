@@ -38,5 +38,6 @@ __host__ __device__ constexpr int causal_small_t_wave_splits(int splits) {
 
 using CausalD256H24Kv4 = CausalAttentionGeometry<24, 4, 1>;
 using CausalD256H16Kv2 = CausalAttentionGeometry<16, 2, 2>;
+using CausalD256H16Kv4 = CausalAttentionGeometry<16, 4, 1>; // Qwen3.5-4B
 
 } // namespace ninfer::ops

@@ -94,7 +94,7 @@ void causal_attention_small_t_nvfp4_launch_for(
     Tensor& partial_l, Tensor& out, cudaStream_t stream) {
     const auto logical_capacity = static_cast<std::int32_t>(envelope.max_visible_keys);
     const auto splits           = causal_attention_split_capacity(
-        Geometry::QHeads, invocation.width, cache.storage, envelope, invocation.batch_size);
+        Geometry::QHeads, Geometry::KVHeads, invocation.width, cache.storage, envelope, invocation.batch_size);
 
     const auto launch_partial = [&]<int Tokens, bool MultiBatch, bool Masked>() {
         launch_nvfp4_partial<Geometry, Tokens, MultiBatch, Masked>(
@@ -192,6 +192,12 @@ void causal_attention_small_t_nvfp4_launch(
             partial_l, out, stream);
         return;
     }
+    if (cache.num_kv_heads == CausalD256H16Kv4::KVHeads) {
+        causal_attention_small_t_nvfp4_launch_for<CausalD256H16Kv4>(q, input, positions, scale, cache,
+                                                                invocation, envelope, partial_acc,
+                                                                partial_m, partial_l, out, stream);
+        return;
+    }
     causal_attention_small_t_nvfp4_launch_for<CausalD256H16Kv2>(q, input, positions, scale, cache,
                                                                 invocation, envelope, partial_acc,
                                                                 partial_m, partial_l, out, stream);
@@ -217,6 +223,12 @@ void causal_attention_cached_small_t_nvfp4_launch(const Tensor& q, const Tensor&
         causal_attention_small_t_nvfp4_launch_for<CausalD256H24Kv4>(
             q, input, positions, scale, batch_cache, invocation, envelope, partial_acc, partial_m,
             partial_l, out, stream);
+        return;
+    }
+    if (cache.num_kv_heads == CausalD256H16Kv4::KVHeads) {
+        causal_attention_small_t_nvfp4_launch_for<CausalD256H16Kv4>(
+        q, input, positions, scale, batch_cache, invocation, envelope, partial_acc, partial_m,
+        partial_l, out, stream);
         return;
     }
     causal_attention_small_t_nvfp4_launch_for<CausalD256H16Kv2>(
